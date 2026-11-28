@@ -48,6 +48,17 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     private const HFS_KEPT_BLOCKS = [[0x2000, 0x2FFF], [0xF900, 0xFAFF]];
 
     /**
+     * The most of .env getEnvironment() reads looking for APP_ENV: 64 KiB,
+     * far beyond any real .env, so a .env linked to an endless stream
+     * (/dev/zero) or grown huge cannot exhaust memory_limit - a fatal no
+     * handler can turn into a result (#119). An APP_ENV past it, or on a
+     * line it cuts in two, goes unread and the parent's answer stands; a
+     * line that ends exactly at it is whole and is read. getEnvironment()
+     * reads one byte more to tell the two apart.
+     */
+    private const ENV_FILE_READ_LIMIT = 65536;
+
+    /**
      * canonicalSources(), once built.
      *
      * @var array<string, string>|null
@@ -1833,10 +1844,38 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         // a base path of '0' as no base path at all.
         if ($this->basePath !== '') {
             $envFile = PathHelper::join($this->basePath, '.env');
-            if (file_exists($envFile)) {
-                $content = file_get_contents($envFile);
-                // Use [^\s#"']+ so hyphenated names like "local-test" are captured in full
-                if ($content !== false && preg_match('/^APP_ENV\s*=\s*["\']?([^\s#"\']+)["\']?/m', $content, $matches)) {
+            // Fenced: shouldRun() reaches here before analyze()'s try, and a
+            // host handler may throw on any warning whatever error_reporting()
+            // says - a base outside open_basedir warns on file_exists(), an
+            // unreadable .env on file_get_contents() (#119). Either way the
+            // .env goes unread and the parent's answer stands. Only a regular
+            // file (is_file() follows symlinks) is read: opening a FIFO blocks
+            // until a writer comes, and a directory or device is no .env. The
+            // read stops at ENV_FILE_READ_LIMIT.
+            if (self::quietly(static fn (): bool => is_file($envFile))) {
+                // One byte past the limit, to tell a line the limit cuts in two
+                // from one that ends exactly there.
+                $content = self::quietly(static fn (): string|false => file_get_contents($envFile, false, null, 0, self::ENV_FILE_READ_LIMIT + 1));
+
+                // Past the limit, the content is cut back to it. A last line the
+                // next byte continues is dropped, so an APP_ENV cut in two goes
+                // unread rather than read as its first bytes. A next byte of
+                // "\n" or "\r" ends that line (an LF or CRLF just past the
+                // limit, or a CRLF it splits), so it is kept.
+                if ($content !== false && strlen($content) > self::ENV_FILE_READ_LIMIT) {
+                    $next = $content[self::ENV_FILE_READ_LIMIT];
+                    $content = substr($content, 0, self::ENV_FILE_READ_LIMIT);
+
+                    if ($next !== "\n" && $next !== "\r") {
+                        $lastNewline = strrpos($content, "\n");
+                        $content = $lastNewline === false ? '' : substr($content, 0, $lastNewline);
+                    }
+                }
+
+                // Use [^\s#"']+ so hyphenated names like "local-test" are captured in full.
+                // The whitespace around '=' is horizontal only ([^\S\r\n]*): \s* crossed
+                // the line end, so an empty APP_ENV read the next line as its value.
+                if ($content !== false && preg_match('/^APP_ENV[^\S\r\n]*=[^\S\r\n]*["\']?([^\s#"\']+)["\']?/m', $content, $matches)) {
                     // Apply environment mapping, consistent with parent::getEnvironment()
                     return $this->applyEnvironmentMapping($matches[1]);
                 }
