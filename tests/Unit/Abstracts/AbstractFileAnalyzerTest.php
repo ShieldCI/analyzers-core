@@ -830,6 +830,356 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame('local', $analyzer->exposedGetEnvironment());
     }
 
+    // =========================================================================
+    // Reading APP_ENV the way phpdotenv does - ShieldCI/analyzers-core#174
+    //
+    // A single regex over the file read APP_ENV differently from the loader
+    // Laravel boots with. Every expectation below is what phpdotenv 5.7
+    // (immutable repository, safeLoad) gives the same file; 'production' is
+    // the parent's default, so it means "no APP_ENV read from the file".
+    // =========================================================================
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function dotenvFilesAndTheirAppEnv(): array
+    {
+        $bs = chr(92);
+        $ff = chr(12);
+        $vt = chr(11);
+        $nul = chr(0);
+
+        return [
+            // Controls.
+            'plain' => ["APP_ENV=local\n", 'local'],
+            'single-quoted' => ["APP_ENV='local'\n", 'local'],
+            'spaces around =' => ["APP_ENV = local\n", 'local'],
+            'CRLF with quoted values' => ["APP_NAME=\"My App\"\r\nAPP_ENV=\"local\"\r\nAPP_DEBUG=true\r\n", 'local'],
+            'commented-out line' => ["#APP_ENV=local\nAPP_ENV=staging\n", 'staging'],
+            'empty value' => ["APP_ENV=\n", 'production'],
+            'empty quoted value' => ["APP_ENV=\"\"\n", 'production'],
+            'multi-line value before APP_ENV' => ["KEY=\"a\nb\"\nAPP_ENV=staging\n", 'staging'],
+            'undefined variable stays literal' => ["APP_ENV=\${SHIELDCI_174_UNDEFINED}\n", '${SHIELDCI_174_UNDEFINED}'],
+            'a bare dollar stays literal' => ["APP_ENV=lo\$cal\$\n", 'lo$cal$'],
+            'an empty name stays literal' => ["APP_ENV=\${}x\n", '${}x'],
+            'default syntax is not supported' => ["SHIELDCI_174_STAGE=local\nAPP_ENV=\${SHIELDCI_174_STAGE:-x}\n", '${SHIELDCI_174_STAGE:-x}'],
+
+            // The rows of #174.
+            'export prefix' => ["export APP_ENV=local\n", 'local'],
+            'indented' => ["  APP_ENV=local\n", 'local'],
+            'last definition wins' => ["APP_ENV=local\nAPP_ENV=production\n", 'production'],
+            'double-quoted with a space' => ["APP_ENV=\"local test\"\n", 'local test'],
+            'interpolated' => ["SHIELDCI_174_STAGE=local\nAPP_ENV=\${SHIELDCI_174_STAGE}\n", 'local'],
+            'UTF-8 BOM' => ["\xEF\xBB\xBFAPP_ENV=local\n", 'local'],
+            'CR-only line ends' => ["APP_DEBUG=true\rAPP_ENV=local\r", 'local'],
+
+            // Comments.
+            'comment after a space' => ["APP_ENV=local # comment\n", 'local'],
+            'comment with no space' => ["APP_ENV=local#x\n", 'local'],
+            'comment after a double-quoted value' => ["APP_ENV=\"local\" # c\n", 'local'],
+            'hash inside quotes is no comment' => ["APP_ENV=\"local#x\"\n", 'local#x'],
+
+            // Quotes and escapes.
+            'single quotes do not interpolate' => ["SHIELDCI_174_STAGE=local\nAPP_ENV='\${SHIELDCI_174_STAGE}'\n", '${SHIELDCI_174_STAGE}'],
+            'single quotes keep backslashes' => ["APP_ENV='lo{$bs}ncal'\n", "lo{$bs}ncal"],
+            'double-quoted escapes' => ["APP_ENV=\"lo{$bs}\"c{$bs}{$bs}al{$bs}t\"\n", "lo\"c{$bs}al\t"],
+            'escaped dollar does not interpolate' => ["SHIELDCI_174_STAGE=local\nAPP_ENV=\"{$bs}\${SHIELDCI_174_STAGE}\"\n", '${SHIELDCI_174_STAGE}'],
+            'quoted name' => ["\"APP_ENV\"=local\n", 'local'],
+
+            // Interpolation.
+            'interpolated inside double quotes' => ["SHIELDCI_174_STAGE=local\nAPP_ENV=\"\${SHIELDCI_174_STAGE}-2\"\n", 'local-2'],
+            'only earlier definitions interpolate' => ["APP_ENV=\${SHIELDCI_174_STAGE}\nSHIELDCI_174_STAGE=local\n", '${SHIELDCI_174_STAGE}'],
+            'a later redefinition does not reach back' => ["SHIELDCI_174_STAGE=staging\nAPP_ENV=\${SHIELDCI_174_STAGE}\nSHIELDCI_174_STAGE=local\n", 'staging'],
+            'a cleared variable stays literal' => ["SHIELDCI_174_STAGE=local\nSHIELDCI_174_STAGE\nAPP_ENV=\${SHIELDCI_174_STAGE}\n", '${SHIELDCI_174_STAGE}'],
+            'APP_ENV interpolates its own earlier value' => ["APP_ENV=local\nAPP_ENV=\${APP_ENV}-2\n", 'local-2'],
+
+            // Multi-line double-quoted values.
+            'APP_ENV inside a multi-line value is no line' => ["KEY=\"a\nAPP_ENV=local\n\"\n", 'production'],
+            'APP_ENV inside a multi-line value with escaped quotes' => ["KEY=\"a{$bs}\"\nAPP_ENV=local\nb\"\nAPP_ENV=staging\n", 'staging'],
+            'a lone quote closes a multi-line value' => ["KEY=\"a\nAPP_ENV=local\n\"\nAPP_ENV=staging\n", 'staging'],
+            'a multi-line value never closed' => ["KEY=\"a\nAPP_ENV=local\n", 'production'],
+            'a hash before =" starts no multi-line value' => ["# KEY=\"a\nAPP_ENV=local\n", 'local'],
+            'APP_ENV itself multi-line' => ["APP_ENV=\"lo\ncal\"\n", "lo\ncal"],
+
+            // Entries phpdotenv rejects contribute no value (#174).
+            'unquoted value with whitespace' => ["APP_ENV=local test\n", 'production'],
+            'unquoted value with whitespace after a good one' => ["APP_ENV=staging\nAPP_ENV=local test\n", 'staging'],
+            'text after a closing quote' => ["APP_ENV=\"local\"x\n", 'production'],
+            'unknown escape' => ["APP_ENV=\"lo{$bs}qcal\"\n", 'production'],
+            'unterminated single quote' => ["APP_ENV='local\n", 'production'],
+            // A space after '=' starts no multi-line value, so the quote stays open.
+            'unterminated double quote' => ["APP_ENV= \"local\n", 'production'],
+            'unterminated escape' => ["APP_ENV= \"local{$bs}\n", 'production'],
+            'invalid name' => ["APP-ENV=local\nAPP_ENV=staging\n", 'staging'],
+            'equals with no name' => ["=local\nAPP_ENV=staging\n", 'staging'],
+            'bare APP_ENV clears it' => ["APP_ENV=local\nAPP_ENV\n", 'production'],
+            'indented bare name is invalid' => ["APP_ENV=local\n  APP_ENV\n", 'local'],
+
+            // trim() leaves "\f" on a value, and phpdotenv takes a leading
+            // run of whitespace as part of it; "\v" and "\0" are trimmed.
+            'form feed before the value' => ['APP_ENV=' . $ff . "local\n", $ff . 'local'],
+            'form feed alone' => ['APP_ENV=' . $ff . "\n", $ff],
+            'form feed before a quote' => ['APP_ENV=' . $ff . "\"local\"\n", $ff . '"local"'],
+            'form feed and spaces before the value' => ['APP_ENV=' . $ff . " \tlocal\n", $ff . " \tlocal"],
+            'form feed after the value' => ["APP_ENV=local{$ff}\n", 'local'],
+            'form feed then a comment' => ['APP_ENV=' . $ff . "# c\n", $ff],
+            'vertical tab around the value' => ["APP_ENV={$vt}local{$vt}\n", 'local'],
+            'NUL around the value' => ["APP_ENV={$nul}local{$nul}\n", 'local'],
+            'NUL inside the value' => ["APP_ENV=lo{$nul}cal\n", "lo{$nul}cal"],
+
+            // The host's env() post-processing: one more pair of matching
+            // outer quotes is stripped, and keywords (any case) give no
+            // usable string, so the parent's answer stands.
+            'single quotes inside double quotes' => ["APP_ENV=\"'local'\"\n", 'local'],
+            'double quotes inside single quotes' => ["APP_ENV='\"local\"'\n", 'local'],
+            'only one extra pair is stripped' => ["APP_ENV=\"'\\\"local\\\"'\"\n", '"local"'],
+            'mismatched extra quotes are kept' => ["APP_ENV=\"'local\\\"\"\n", "'local\""],
+            'an extra quote pair around a CR is stripped' => ["APP_ENV=\"'lo{$bs}rcal'\"\n", "lo\rcal"],
+            'an extra quote pair around a line end is kept' => ["APP_ENV=\"'lo{$bs}ncal'\"\n", "'lo\ncal'"],
+            'an extra pair around nothing' => ["APP_ENV=\"''\"\n", 'production'],
+            'null' => ["APP_ENV=local\nAPP_ENV=null\n", 'production'],
+            '(null)' => ["APP_ENV=(null)\n", 'production'],
+            'NULL' => ["APP_ENV=NULL\n", 'production'],
+            'empty' => ["APP_ENV=empty\n", 'production'],
+            '(empty)' => ["APP_ENV=(empty)\n", 'production'],
+            'true' => ["APP_ENV=true\n", 'production'],
+            '(True)' => ["APP_ENV=(True)\n", 'production'],
+            'false' => ["APP_ENV=false\n", 'production'],
+            '(false)' => ["APP_ENV=(false)\n", 'production'],
+            'a keyword inside a word' => ["APP_ENV=nullable\n", 'nullable'],
+            'a quoted keyword is still a keyword' => ["APP_ENV=\"null\"\n", 'production'],
+            'a keyword inside an extra quote pair is not' => ["APP_ENV=\"'null'\"\n", 'null'],
+        ];
+    }
+
+    #[DataProvider('dotenvFilesAndTheirAppEnv')]
+    public function testGetEnvironmentReadsAppEnvAsPhpdotenvDoes(string $env, string $expected): void
+    {
+        file_put_contents($this->testDir . '/.env', $env);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame($expected, $analyzer->exposedGetEnvironment());
+    }
+
+    public function testGetEnvironmentAppliesMappingToAnAppEnvTheOldRegexMissed(): void
+    {
+        file_put_contents($this->testDir . '/.env', "export APP_ENV=local-test\n");
+
+        config(['shieldci.environment_mapping' => ['local-test' => 'local']]);
+
+        try {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($this->testDir);
+
+            $this->assertSame('local', $analyzer->exposedGetEnvironment());
+        } finally {
+            $GLOBALS['__shieldci_test_config'] = [];
+        }
+    }
+
+    /**
+     * phpdotenv's repository is immutable: a variable already in the process
+     * environment beats the file's own definition of it, so ${VAR} reads the
+     * process value - from $_SERVER, $_ENV or getenv(), in that order.
+     */
+    public function testGetEnvironmentInterpolatesFromTheProcessEnvironmentFirst(): void
+    {
+        file_put_contents($this->testDir . '/.env', "SHIELDCI_174_STAGE=local\nAPP_ENV=env-\${SHIELDCI_174_STAGE}\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        try {
+            $_SERVER['SHIELDCI_174_STAGE'] = 'from-server';
+            $_ENV['SHIELDCI_174_STAGE'] = 'from-env';
+            putenv('SHIELDCI_174_STAGE=from-getenv');
+            $this->assertSame('env-from-server', $analyzer->exposedGetEnvironment());
+
+            unset($_SERVER['SHIELDCI_174_STAGE']);
+            $this->assertSame('env-from-env', $analyzer->exposedGetEnvironment());
+
+            unset($_ENV['SHIELDCI_174_STAGE']);
+            $this->assertSame('env-from-getenv', $analyzer->exposedGetEnvironment());
+
+            // A scalar that is no string is read as phpdotenv reads it. Prefixed,
+            // since a bare 'true' or 'false' is no environment name to env().
+            $_SERVER['SHIELDCI_174_STAGE'] = true;
+            $this->assertSame('env-true', $analyzer->exposedGetEnvironment());
+
+            $_SERVER['SHIELDCI_174_STAGE'] = false;
+            $this->assertSame('env-false', $analyzer->exposedGetEnvironment());
+
+            $_SERVER['SHIELDCI_174_STAGE'] = 7;
+            $this->assertSame('env-7', $analyzer->exposedGetEnvironment());
+
+            // A non-scalar is skipped for the next source.
+            $_SERVER['SHIELDCI_174_STAGE'] = ['not', 'scalar'];
+            $this->assertSame('env-from-getenv', $analyzer->exposedGetEnvironment());
+        } finally {
+            unset($_SERVER['SHIELDCI_174_STAGE'], $_ENV['SHIELDCI_174_STAGE']);
+            putenv('SHIELDCI_174_STAGE');
+        }
+
+        // With the process environment clear, the file's own value.
+        $this->assertSame('env-local', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * Which of .env and the process environment decides APP_ENV is out of
+     * scope for #174: the file keeps winning, and its ${APP_ENV} reads the
+     * file's earlier value rather than the process one.
+     */
+    public function testAProcessAppEnvDoesNotOverrideTheFile(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\nAPP_ENV=\${APP_ENV}-2\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $hadServer = array_key_exists('APP_ENV', $_SERVER);
+        $server = $_SERVER['APP_ENV'] ?? null;
+        $getenv = getenv('APP_ENV');
+
+        try {
+            $_SERVER['APP_ENV'] = 'staging';
+            putenv('APP_ENV=staging');
+
+            $this->assertSame('local-2', $analyzer->exposedGetEnvironment());
+        } finally {
+            if ($hadServer) {
+                $_SERVER['APP_ENV'] = $server;
+            } else {
+                unset($_SERVER['APP_ENV']);
+            }
+            putenv(is_string($getenv) ? 'APP_ENV=' . $getenv : 'APP_ENV');
+        }
+    }
+
+    /**
+     * The entry that would pass the expansion budget is the only one
+     * skipped: it spends none of it, so later references still expand.
+     */
+    public function testABudgetOverrunSkipsOnlyThatEntry(): void
+    {
+        file_put_contents($this->testDir . '/.env', 'BIG_R174=' . str_repeat('a', 40000) . "\nX_R174=\${BIG_R174}\${BIG_R174}\nS_R174=local\nAPP_ENV=\${S_R174}\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * A chain whose every link doubles the one before stops expanding at
+     * the budget, and a short reference after it still expands.
+     */
+    public function testADoublingChainLeavesLaterReferencesExpanding(): void
+    {
+        $env = "A0_R174=xxxxxxxx\n";
+
+        for ($i = 1; $i <= 19; ++$i) {
+            $env .= "A{$i}_R174=\${A" . ($i - 1) . '_R174}${A' . ($i - 1) . "_R174}\n";
+        }
+
+        file_put_contents($this->testDir . '/.env', $env . "S_R174=local\nAPP_ENV=\${S_R174}\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * phpdotenv splits a value on PCRE's \s, which by default matches the
+     * ASCII whitespace bytes only. ctype_space() follows LC_CTYPE, and under
+     * a UTF-8 locale takes 0xA0 for a space - the second byte of 'Р' (D0 A0)
+     * and of many other characters - which ended an unquoted value there.
+     */
+    public function testAUtf8CharacterHoldingAnA0ByteDoesNotEndAValue(): void
+    {
+        $previous = setlocale(LC_CTYPE, '0');
+        $locale = setlocale(LC_CTYPE, 'C.UTF-8', 'en_US.UTF-8', 'UTF-8');
+
+        try {
+            if ($locale === false || ! ctype_space(chr(0xA0))) {
+                $this->markTestSkipped('no locale here makes ctype_space() take 0xA0 for a space');
+            }
+
+            file_put_contents($this->testDir . '/.env', "APP_ENV=local\nAPP_ENV=\xD0\xA0rod\nAPP_DEBUG=\xC3\xA0 # c\n");
+
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($this->testDir);
+
+            $this->assertSame("\xD0\xA0rod", $analyzer->exposedGetEnvironment());
+        } finally {
+            setlocale(LC_CTYPE, $previous === false ? 'C' : $previous);
+        }
+    }
+
+    /**
+     * ${VAR} expansion is bounded: values that double through a chain of
+     * references would otherwise grow without limit. Past ENV_FILE_READ_LIMIT
+     * bytes of substituted text, an entry that needs more goes unread.
+     */
+    public function testInterpolationThatOutgrowsTheBudgetIsNotRead(): void
+    {
+        $env = 'SHIELDCI_174_A=' . str_repeat('x', 1000) . "\n"
+            . 'SHIELDCI_174_B=' . str_repeat('${SHIELDCI_174_A}', 70) . "\n"
+            . "APP_ENV=\${SHIELDCI_174_B}\n";
+        file_put_contents($this->testDir . '/.env', $env);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('${SHIELDCI_174_B}', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * Pathological 64 KiB lines are read in linear time: no backtracking
+     * regex, no quadratic re-scan of quotes, '$' or '='.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function pathologicalDotenvFiles(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'dollars and braces' => ['APP_ENV=' . str_repeat('${A', 21000) . "\n"],
+            'escaped quotes' => ['APP_ENV="' . str_repeat($bs . '"', 32000) . "\n"],
+            'equals and quotes' => [str_repeat('="', 32000) . "\n"],
+            'an open multi-line value per line' => [str_repeat("K=\"a\n", 13000)],
+            'quotes and spaces' => ['APP_ENV=' . str_repeat('" ', 32000) . "\n"],
+        ];
+    }
+
+    #[DataProvider('pathologicalDotenvFiles')]
+    public function testPathologicalDotenvFilesAreReadInLinearTime(string $env): void
+    {
+        file_put_contents($this->testDir . '/.env', $env);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertIsString($analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * A CR-only file over the read limit is cut at its last CR, not emptied
+     * for want of an LF.
+     */
+    public function testACrOnlyEnvFileOverTheReadLimitKeepsItsWholeLines(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\r" . str_repeat("# padding\r", 7000));
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+    }
+
     /**
      * A directory named .env exists but is no file: reading it raises an
      * E_NOTICE, which a throwing handler would turn into an exception.

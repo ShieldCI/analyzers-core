@@ -59,6 +59,35 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     private const ENV_FILE_READ_LIMIT = 65536;
 
     /**
+     * The bytes a .env variable name is made of, as phpdotenv's isValidName()
+     * and Resolver read them (#174). phpdotenv also takes Unicode letters in
+     * a name, but such a name is neither APP_ENV nor one a ${NAME} reference
+     * can reach, so an entry named so is skipped here.
+     */
+    private const DOTENV_NAME_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.';
+
+    /**
+     * What phpdotenv trims from around a .env name and value: PHP's trim()
+     * default, which leaves out "\f" (#174).
+     */
+    private const DOTENV_TRIMMED = " \n\r\t\0\x0B";
+
+    /**
+     * The bytes phpdotenv takes for whitespace: what PCRE's \s matches with
+     * its default tables. Spelled out, not ctype_space(), which follows
+     * LC_CTYPE: under a UTF-8 locale it takes 0xA0 for a space, the second
+     * byte of 'Р' (D0 A0) and of many other characters, and so ended an
+     * unquoted value in the middle of one (#174).
+     */
+    private const DOTENV_WHITESPACE = " \t\n\v\f\r";
+
+    /**
+     * The escapes a double-quoted .env value takes besides \", \\ and \$;
+     * any other makes phpdotenv reject the entry (#174).
+     */
+    private const DOTENV_ESCAPES = ['f' => "\f", 'n' => "\n", 'r' => "\r", 't' => "\t", 'v' => "\v"];
+
+    /**
      * canonicalSources(), once built.
      *
      * @var array<string, string>|null
@@ -1861,28 +1890,405 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
                 // next byte continues is dropped, so an APP_ENV cut in two goes
                 // unread rather than read as its first bytes. A next byte of
                 // "\n" or "\r" ends that line (an LF or CRLF just past the
-                // limit, or a CRLF it splits), so it is kept.
+                // limit, or a CRLF it splits), so it is kept. The cut is at the
+                // last line end of either kind, so a CR-only file keeps its
+                // whole lines too (#174). With none at all, nothing is left.
                 if ($content !== false && strlen($content) > self::ENV_FILE_READ_LIMIT) {
                     $next = $content[self::ENV_FILE_READ_LIMIT];
                     $content = substr($content, 0, self::ENV_FILE_READ_LIMIT);
 
                     if ($next !== "\n" && $next !== "\r") {
-                        $lastNewline = strrpos($content, "\n");
-                        $content = $lastNewline === false ? '' : substr($content, 0, $lastNewline);
+                        $content = substr($content, 0, max((int) strrpos($content, "\n"), (int) strrpos($content, "\r")));
                     }
                 }
 
-                // Use [^\s#"']+ so hyphenated names like "local-test" are captured in full.
-                // The whitespace around '=' is horizontal only ([^\S\r\n]*): \s* crossed
-                // the line end, so an empty APP_ENV read the next line as its value.
-                if ($content !== false && preg_match('/^APP_ENV[^\S\r\n]*=[^\S\r\n]*["\']?([^\s#"\']+)["\']?/m', $content, $matches)) {
+                // Read as phpdotenv, the loader Laravel boots with, reads it
+                // (#174). An empty APP_ENV is no answer, as config() treats it.
+                $appEnv = $content === false ? null : self::hostEnvValue(self::dotenvAppEnv($content));
+
+                if ($appEnv !== null && $appEnv !== '') {
                     // Apply environment mapping, consistent with parent::getEnvironment()
-                    return $this->applyEnvironmentMapping($matches[1]);
+                    return $this->applyEnvironmentMapping($appEnv);
                 }
             }
         }
 
         // Priority 2: Fall back to parent's implementation (config helper)
         return parent::getEnvironment();
+    }
+
+    /**
+     * The APP_ENV a .env file defines, read the way phpdotenv 5 - the loader
+     * Laravel boots with - reads it, or null when it defines none (#174).
+     *
+     * A single regex over the file used to decide, and read it differently:
+     * it missed `export APP_ENV=` and an indented line, took the first of two
+     * definitions where the last one wins, stopped a quoted value at its
+     * first space, left ${VAR} unexpanded, read past neither a BOM nor
+     * CR-only line ends, and found an APP_ENV line inside another key's
+     * multi-line quoted value. This mirrors phpdotenv's Parser instead: the
+     * file is split into lines, lines that open a double-quoted value are
+     * joined until it closes (Lines), and each entry is parsed with
+     * EntryParser's grammar and loaded in order, ${NAME} expanding from what
+     * is defined so far (Loader, Resolver).
+     *
+     * Two departures. An entry phpdotenv rejects (`APP_ENV=local test`, an
+     * unclosed quote, an invalid name) makes it throw for the whole file, and
+     * Laravel fails to boot; here only that entry is skipped, so it defines
+     * nothing and an earlier APP_ENV stands. And which of the file and the
+     * process environment decides APP_ENV itself is left as it was: the
+     * file's. The process environment only expands ${NAME} for other names,
+     * ahead of the file's own definition as phpdotenv's immutable repository
+     * puts it.
+     *
+     * Linear in the content: no regex, every line and character is visited a
+     * bounded number of times, and ${NAME} expansion is capped (see
+     * resolveDotenvValue()).
+     */
+    private static function dotenvAppEnv(string $content): ?string
+    {
+        if (str_starts_with($content, "\xEF\xBB\xBF")) {
+            $content = substr($content, 3);
+        }
+
+        // Lines::process(): a line that opens a double-quoted value with ="
+        // and does not close it is joined, by "\n", with the lines after it
+        // up to the one that does. A value still open at the end of the file
+        // is dropped, and so is everything it swallowed.
+        $entries = [];
+        $open = null;
+
+        foreach (explode("\n", str_replace(["\r\n", "\r"], "\n", $content)) as $line) {
+            if ($open !== null) {
+                $open[] = $line;
+
+                if ($line === '"' || self::dotenvQuoteCount($line) >= 1) {
+                    $entries[] = implode("\n", $open);
+                    $open = null;
+                }
+
+                continue;
+            }
+
+            $quote = strpos($line, '="');
+            $hash = strpos($line, '#');
+
+            if ($quote !== false && ($hash === false || $hash > $quote) && self::dotenvQuoteCount($line) <= 1) {
+                $open = [$line];
+
+                continue;
+            }
+
+            $trimmed = trim($line, self::DOTENV_TRIMMED);
+
+            if ($trimmed !== '' && $trimmed[0] !== '#') {
+                $entries[] = $line;
+            }
+        }
+
+        // Loader::load(): entries in order, the last definition winning; a
+        // bare name with no '=' clears what came before.
+        $defined = [];
+        $budget = self::ENV_FILE_READ_LIMIT;
+
+        foreach ($entries as $entry) {
+            $parsed = self::parseDotenvEntry($entry);
+
+            if ($parsed === null) {
+                continue;
+            }
+
+            [$name, $value] = $parsed;
+
+            if ($value === null) {
+                unset($defined[$name]);
+
+                continue;
+            }
+
+            $resolved = self::resolveDotenvValue($value[0], $value[1], $defined, $budget);
+
+            if ($resolved !== null) {
+                $defined[$name] = $resolved;
+            }
+        }
+
+        return $defined['APP_ENV'] ?? null;
+    }
+
+    /**
+     * $value as the host's env() hands it on, or null where that is no
+     * usable string (#174). config('app.env') is env('APP_ENV', ...), and
+     * env() post-processes what the loader read: 'true', 'false', 'null',
+     * 'empty' and each in parentheses, in any case, become true, false,
+     * null and '' - none of them a name the parent would take either, so its
+     * answer stands - and one more pair of matching outer quotes is
+     * stripped, unless a line end is inside it.
+     */
+    private static function hostEnvValue(?string $value): ?string
+    {
+        if ($value === null || in_array(strtolower($value), ['true', '(true)', 'false', '(false)', 'null', '(null)', 'empty', '(empty)'], true)) {
+            return null;
+        }
+
+        $length = strlen($value);
+
+        if ($length > 1 && ($value[0] === '"' || $value[0] === "'") && $value[$length - 1] === $value[0] && ! str_contains(substr($value, 1, -1), "\n")) {
+            return substr($value, 1, -1);
+        }
+
+        return $value;
+    }
+
+    /**
+     * How many '"' in $line follow a character other than a backslash, once
+     * every "\\" pair is taken out: what Lines::looksLikeMultilineStop()
+     * counts to tell a line that opens a double-quoted value (one: the
+     * opening quote) from one that also closes it (#174).
+     */
+    private static function dotenvQuoteCount(string $line): int
+    {
+        $line = str_replace('\\\\', '', $line);
+        $count = 0;
+
+        for ($i = 1, $length = strlen($line); $i < $length; ++$i) {
+            if ($line[$i] === '"' && $line[$i - 1] !== '\\') {
+                ++$count;
+            }
+        }
+
+        return $count;
+    }
+
+    /**
+     * One .env entry as EntryParser::parse() reads it: [name, value], where
+     * the value is null for a bare name and otherwise [text, offsets of each
+     * '$' that may start a ${NAME}]; or null for an entry phpdotenv rejects
+     * (#174).
+     *
+     * @return array{string, array{string, list<int>}|null}|null
+     */
+    private static function parseDotenvEntry(string $entry): ?array
+    {
+        $parts = explode('=', $entry, 2);
+
+        if (isset($parts[1])) {
+            $name = trim($parts[0], self::DOTENV_TRIMMED);
+            $value = self::parseDotenvValue(trim($parts[1], self::DOTENV_TRIMMED));
+
+            if ($name === '' || $value === null) {
+                return null;
+            }
+        } else {
+            // A bare name is not trimmed, so an indented one is invalid.
+            $name = $entry;
+            $value = null;
+        }
+
+        if (strlen($name) > 6 && str_starts_with($name, 'export') && str_contains(self::DOTENV_WHITESPACE, $name[6])) {
+            $name = ltrim(substr($name, 6), " \t\n\r\v\f");
+        }
+
+        if (strlen($name) > 2 && ($name[0] === '"' || $name[0] === "'") && $name[-1] === $name[0]) {
+            $name = substr($name, 1, -1);
+        }
+
+        if (strspn($name, self::DOTENV_NAME_CHARS) !== strlen($name)) {
+            return null;
+        }
+
+        return [$name, $value];
+    }
+
+    /**
+     * A trimmed .env value by EntryParser's state machine, one character at
+     * a time: [text, offsets of each '$' that may start a ${NAME}], or null
+     * where phpdotenv rejects it (#174).
+     *
+     * Unquoted, the value ends at whitespace, after which only a comment may
+     * follow, and '#' starts a comment even with no space before it. Single
+     * quotes are literal. Double quotes take the escapes \", \\, \$ and
+     * DOTENV_ESCAPES, and may span lines. Only an unquoted or double-quoted
+     * '$' can start a ${NAME}.
+     *
+     * @return array{string, list<int>}|null
+     */
+    private static function parseDotenvValue(string $value): ?array
+    {
+        $text = '';
+        $vars = [];
+        $state = 'initial';
+
+        for ($i = 0, $length = strlen($value); $i < $length; ++$i) {
+            $char = $value[$i];
+
+            if ($state === 'initial') {
+                if ($char === "'" || $char === '"') {
+                    $state = $char;
+
+                    continue;
+                }
+
+                $state = 'unquoted';
+
+                // trim() leaves "\f", so a value can start with it, and the
+                // lexer hands phpdotenv's first state the whole run of
+                // horizontal whitespace it begins as one token, which is kept
+                // as text: "\f local" is read as itself, "\f\"local\"" with
+                // its quotes (#174).
+                if (str_contains(self::DOTENV_WHITESPACE, $char)) {
+                    $run = strspn($value, " \t\v\f", $i);
+                    $text .= substr($value, $i, $run);
+                    $i += $run - 1;
+
+                    continue;
+                }
+            }
+
+            if ($state === 'unquoted' || $state === '"') {
+                if ($state === 'unquoted' && $char === '#') {
+                    break;
+                }
+
+                if ($state === 'unquoted' && str_contains(self::DOTENV_WHITESPACE, $char)) {
+                    $state = 'after';
+                } elseif ($state === '"' && $char === '"') {
+                    $state = 'after';
+                } elseif ($state === '"' && $char === '\\') {
+                    $state = 'escape';
+                } else {
+                    if ($char === '$') {
+                        $vars[] = strlen($text);
+                    }
+
+                    $text .= $char;
+                }
+            } elseif ($state === "'") {
+                if ($char === "'") {
+                    $state = 'after';
+                } else {
+                    $text .= $char;
+                }
+            } elseif ($state === 'escape') {
+                if ($char === '"' || $char === '\\' || $char === '$') {
+                    $text .= $char;
+                } elseif (isset(self::DOTENV_ESCAPES[$char])) {
+                    $text .= self::DOTENV_ESCAPES[$char];
+                } else {
+                    return null;
+                }
+
+                $state = '"';
+            } elseif ($char === '#') {
+                // After the value, whitespace and then a comment only.
+                break;
+            } elseif (! str_contains(self::DOTENV_WHITESPACE, $char)) {
+                return null;
+            }
+        }
+
+        // A quote or escape still open.
+        if ($state === "'" || $state === '"' || $state === 'escape') {
+            return null;
+        }
+
+        return [$text, $vars];
+    }
+
+    /**
+     * $text with each ${NAME} at an offset in $vars expanded as phpdotenv's
+     * Resolver expands it, or null once the expansion would pass $budget
+     * (#174).
+     *
+     * NAME reads the process environment first - $_SERVER, $_ENV, then
+     * getenv(), as the adapters Laravel builds read it - and then the file's
+     * own earlier definitions in $defined. APP_ENV reads only the file, which
+     * keeps deciding it. An undefined NAME, or ${NAME:-default}, which
+     * phpdotenv does not support, stays as written.
+     *
+     * $budget is what is left of the most text expansion may add across the
+     * whole file: a chain of definitions that each double the one before
+     * grows without bound, and memory_limit is a fatal no handler can turn
+     * into a result. ENV_FILE_READ_LIMIT of it is far beyond any real .env.
+     * An entry whose expansion would pass what is left is skipped and spends
+     * none of it, so a later, smaller reference still expands. The cost of
+     * an entry is summed before any text is built, so a skipped one copies
+     * nothing, and everything kept stays within the budget.
+     *
+     * Each '$' scans only the name after it, which no other '$' can be part
+     * of, so the scans together cover $text once.
+     *
+     * @param list<int> $vars
+     * @param array<string, string> $defined
+     */
+    private static function resolveDotenvValue(string $text, array $vars, array $defined, int &$budget): ?string
+    {
+        // [offset, length of ${NAME}, value] for each reference that expands.
+        $expansions = [];
+        $cost = 0;
+
+        foreach ($vars as $at) {
+            if (($text[$at + 1] ?? '') !== '{') {
+                continue;
+            }
+
+            $nameLength = strspn($text, self::DOTENV_NAME_CHARS, $at + 2);
+
+            if ($nameLength === 0 || ($text[$at + 2 + $nameLength] ?? '') !== '}') {
+                continue;
+            }
+
+            $value = self::dotenvVariable(substr($text, $at + 2, $nameLength), $defined);
+
+            if ($value === null) {
+                continue;
+            }
+
+            $cost += strlen($value);
+
+            if ($cost > $budget) {
+                return null;
+            }
+
+            $expansions[] = [$at, $nameLength + 3, $value];
+        }
+
+        $budget -= $cost;
+        $resolved = '';
+        $from = 0;
+
+        foreach ($expansions as [$at, $length, $value]) {
+            $resolved .= substr($text, $from, $at - $from) . $value;
+            $from = $at + $length;
+        }
+
+        return $resolved . substr($text, $from);
+    }
+
+    /**
+     * The value ${$name} expands to, or null where it is undefined (#174).
+     * See resolveDotenvValue().
+     *
+     * @param array<string, string> $defined
+     */
+    private static function dotenvVariable(string $name, array $defined): ?string
+    {
+        if ($name !== 'APP_ENV') {
+            foreach ([$_SERVER, $_ENV] as $source) {
+                $value = $source[$name] ?? null;
+
+                if (is_scalar($value)) {
+                    return is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
+                }
+            }
+
+            $value = getenv($name);
+
+            if ($value !== false) {
+                return $value;
+            }
+        }
+
+        return $defined[$name] ?? null;
     }
 }
