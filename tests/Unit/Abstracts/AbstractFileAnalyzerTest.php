@@ -14,6 +14,13 @@ use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 
 class AbstractFileAnalyzerTest extends TestCase
 {
+    /**
+     * How long analyzeEnvGatedInSubprocess() waits before it kills the child
+     * and fails. Generous, since the suite can run on a heavily loaded
+     * machine; a green run never waits for it, only a read that hangs does.
+     */
+    private const SUBPROCESS_DEADLINE_SECONDS = 300;
+
     private string $testDir = '';
 
     /**
@@ -607,6 +614,296 @@ class AbstractFileAnalyzerTest extends TestCase
         $environment = $analyzer->exposedGetEnvironment();
 
         $this->assertEquals('local-test', $environment);
+    }
+
+    // =========================================================================
+    // Reading .env under a throwing error handler - ShieldCI/analyzers-core#119
+    //
+    // analyze() calls shouldRun() before its try, so a warning getEnvironment()
+    // raised while reading .env escaped analyze() as an exception wherever the
+    // host's handler throws on warnings (whatever error_reporting() says).
+    // =========================================================================
+
+    /**
+     * A base path outside open_basedir: even file_exists() on its .env warns.
+     */
+    public function testAnEnvGatedAnalyzerUnderABaseOutsideOpenBasedirStillAnswers(): void
+    {
+        $project = $this->unreadableProject();
+        file_put_contents($project . '/.env', "APP_ENV=local\n");
+
+        // Only the repository is allowed: the .env cannot be read, so the
+        // analyzer falls back to production and runs.
+        $answer = $this->analyzeUnderOpenBasedir($project, [], [], 'strict', ProductionOnlyFileAnalyzer::class);
+
+        $this->assertSame('passed: Analysis completed', $answer['result'], $answer['output']);
+    }
+
+    public function testAnEnvGatedAnalyzerWithAnUnreadableEnvFileStillAnswers(): void
+    {
+        $envFile = $this->testDir . '/.env';
+        file_put_contents($envFile, "APP_ENV=local\n");
+        chmod($envFile, 0000);
+        clearstatcache();
+
+        try {
+            if (function_exists('posix_geteuid') && posix_geteuid() === 0 || is_readable($envFile)) {
+                $this->markTestSkipped('chmod 0000 does not make a file unreadable here (running as root?)');
+            }
+
+            $analyzer = new ProductionOnlyFileAnalyzer();
+            $analyzer->setBasePath($this->testDir);
+
+            $this->withThrowingErrorHandler(function () use ($analyzer): void {
+                // Unreadable, so the production fallback: the analyzer runs.
+                $this->assertSame(Status::Passed, $analyzer->analyze()->getStatus());
+            });
+        } finally {
+            chmod($envFile, 0644);
+        }
+    }
+
+    public function testAnEnvGatedAnalyzerRunsForAProductionEnvFileUnderAThrowingErrorHandler(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=production\n");
+
+        $analyzer = new ProductionOnlyFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->withThrowingErrorHandler(function () use ($analyzer): void {
+            $this->assertSame(Status::Passed, $analyzer->analyze()->getStatus());
+        });
+    }
+
+    public function testAnEnvGatedAnalyzerSkipsForALocalEnvFileUnderAThrowingErrorHandler(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $analyzer = new ProductionOnlyFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->withThrowingErrorHandler(function () use ($analyzer): void {
+            $this->assertSame(Status::Skipped, $analyzer->analyze()->getStatus());
+        });
+    }
+
+    /**
+     * A FIFO for .env: opening it for reading blocks until a writer appears,
+     * so an unguarded read hangs analyze() for good and raises nothing.
+     */
+    public function testAnEnvGatedAnalyzerWithAFifoEnvFileStillAnswers(): void
+    {
+        if (! function_exists('posix_mkfifo')) {
+            $this->markTestSkipped('needs posix_mkfifo()');
+        }
+
+        $this->assertTrue(posix_mkfifo($this->testDir . '/.env', 0644));
+
+        $this->assertSame('passed: Analysis completed', $this->analyzeEnvGatedInSubprocess($this->testDir));
+    }
+
+    /**
+     * A .env linked to an endless stream: an unbounded read exhausts
+     * memory_limit, a fatal no handler can turn into a result.
+     */
+    public function testAnEnvGatedAnalyzerWithAnEndlessEnvFileStillAnswers(): void
+    {
+        if (! file_exists('/dev/zero')) {
+            $this->markTestSkipped('needs /dev/zero');
+        }
+
+        symlink('/dev/zero', $this->testDir . '/.env');
+
+        $this->assertSame('passed: Analysis completed', $this->analyzeEnvGatedInSubprocess($this->testDir));
+    }
+
+    /**
+     * A huge regular .env is read only up to its first 64 KiB: an APP_ENV
+     * beyond that goes unread, and the production fallback runs.
+     */
+    public function testAnEnvGatedAnalyzerReadsOnlyTheHeadOfAHugeEnvFile(): void
+    {
+        file_put_contents($this->testDir . '/.env', str_repeat("# padding\n", 7000) . "APP_ENV=local\n");
+
+        $analyzer = new ProductionOnlyFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame(Status::Passed, $analyzer->analyze()->getStatus());
+
+        // Within the limit, the same line still decides.
+        file_put_contents($this->testDir . '/.env', str_repeat("# padding\n", 6000) . "APP_ENV=local\n");
+
+        $this->assertSame(Status::Skipped, $analyzer->analyze()->getStatus());
+    }
+
+    /**
+     * An APP_ENV line the 64 KiB limit cuts in two is not read as its first
+     * bytes ('pr'): the partial line goes unread, and the parent's answer
+     * stands.
+     */
+    public function testAnAppEnvLineCutByTheReadLimitIsNotReadTruncated(): void
+    {
+        $pad = str_repeat('#', 65536 - 10 - 1) . "\n";
+        file_put_contents($this->testDir . '/.env', $pad . "APP_ENV=production\n");
+
+        $analyzer = new ProductionOnlyFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+        $this->assertSame(Status::Passed, $analyzer->analyze()->getStatus());
+
+        // No line end inside the limit at all: the one partial line goes unread.
+        file_put_contents($this->testDir . '/.env', 'APP_ENV=local' . str_repeat('x', 70000) . "\n");
+
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * .env files whose APP_ENV line is complete and ends exactly at the
+     * 64 KiB limit.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function appEnvLinesEndingAtTheReadLimit(): array
+    {
+        return [
+            // 65536 bytes in all, with no line end after the last line.
+            'last line, no trailing newline' => [str_repeat('#', 65536 - 13 - 1) . "\n" . 'APP_ENV=local'],
+            // The limit falls between the "\r" and the "\n" of a CRLF.
+            'CRLF split by the limit' => [str_repeat('#', 65536 - 14 - 1) . "\n" . "APP_ENV=local\r\n"],
+            // The value ends exactly at the limit and the byte past it is the "\r" of a CRLF.
+            'CRLF just past the limit' => [str_repeat('#', 65536 - 13 - 2) . "\r\n" . "APP_ENV=local\r\nAPP_DEBUG=true\r\n"],
+        ];
+    }
+
+    /**
+     * A line that ends exactly at the limit is whole, not cut, and is read.
+     */
+    #[DataProvider('appEnvLinesEndingAtTheReadLimit')]
+    public function testAnAppEnvLineEndingAtTheReadLimitIsStillRead(string $env): void
+    {
+        file_put_contents($this->testDir . '/.env', $env);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * The whitespace around '=' used to cross a line end, so an empty
+     * APP_ENV read the next line as its value.
+     */
+    public function testGetEnvironmentEmptyAppEnvDoesNotReadTheNextLine(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_NAME=Laravel\nAPP_ENV=\nAPP_KEY=base64:dummy\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $environment = $analyzer->exposedGetEnvironment();
+
+        $this->assertStringNotContainsString('APP_KEY', $environment);
+        $this->assertSame('production', $environment);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function appEnvSpellingsOfLocal(): array
+    {
+        return [
+            'spaces after =' => ["APP_ENV=  local\n"],
+            'spaces around =' => ["APP_ENV = local\n"],
+            'CRLF line end' => ["APP_NAME=Laravel\r\nAPP_ENV=local\r\nAPP_DEBUG=true\r\n"],
+        ];
+    }
+
+    #[DataProvider('appEnvSpellingsOfLocal')]
+    public function testGetEnvironmentReadsAppEnvAcrossWhitespaceSpellings(string $env): void
+    {
+        file_put_contents($this->testDir . '/.env', $env);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * A directory named .env exists but is no file: reading it raises an
+     * E_NOTICE, which a throwing handler would turn into an exception.
+     */
+    public function testAnEnvGatedAnalyzerWithADirectoryEnvStillAnswers(): void
+    {
+        mkdir($this->testDir . '/.env');
+
+        $analyzer = new ProductionOnlyFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->withThrowingErrorHandler(function () use ($analyzer): void {
+            $this->assertSame(Status::Passed, $analyzer->analyze()->getStatus());
+        });
+    }
+
+    /**
+     * Run ProductionOnlyFileAnalyzer's analyze() over $base in a php
+     * subprocess under a handler that throws for every warning, with
+     * memory_limit at 64M, and answer '<status>: <message>'. A subprocess
+     * so that a read that hangs or exhausts memory fails this test instead
+     * of taking the suite with it: the child is killed at a deadline.
+     */
+    private function analyzeEnvGatedInSubprocess(string $base): string
+    {
+        $repo = dirname(__DIR__, 3);
+
+        $script = <<<'PHP'
+            [, $repo, $base] = $argv;
+            require $repo . '/vendor/autoload.php';
+            require $repo . '/tests/Unit/Abstracts/AbstractFileAnalyzerTest.php';
+
+            error_reporting(E_ALL);
+            set_error_handler(static function (int $severity, string $message): bool {
+                throw new ErrorException($message, 0, $severity);
+            });
+
+            $analyzer = new ShieldCI\AnalyzersCore\Tests\Unit\Abstracts\ProductionOnlyFileAnalyzer();
+            $analyzer->setBasePath($base);
+            $result = $analyzer->analyze();
+            echo "\nRESULT> ", $result->getStatus()->value, ': ', $result->getMessage(), "\n";
+            PHP;
+
+        $process = proc_open(
+            [PHP_BINARY, '-d', 'memory_limit=64M', '-d', 'display_errors=stderr', '-d', 'display_startup_errors=0', '-d', 'xdebug.mode=off', '-r', $script, $repo, $base],
+            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes
+        );
+        $this->assertIsResource($process);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $deadline = microtime(true) + self::SUBPROCESS_DEADLINE_SECONDS;
+        $output = '';
+
+        while (proc_get_status($process)['running']) {
+            $output .= stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+
+            if (microtime(true) > $deadline) {
+                proc_terminate($process, 9);
+                proc_close($process);
+                $this->fail('analyze() did not return within ' . self::SUBPROCESS_DEADLINE_SECONDS . "s:\n" . $output);
+            }
+
+            usleep(50_000);
+        }
+
+        $output .= stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+        proc_close($process);
+
+        $lines = array_values(preg_grep('/^RESULT> /', explode("\n", $output)) ?: []);
+        $this->assertCount(1, $lines, $output);
+
+        return substr($lines[0], strlen('RESULT> '));
     }
 
     public function testGetFilesToAnalyzeHandlesSingleFilePath(): void
@@ -5889,5 +6186,17 @@ class WarningFileAnalyzer extends ConcreteFileAnalyzer
     {
         $this->raised[$what] = ($this->raised[$what] ?? 0) + 1;
         trigger_error('SUBCLASS:' . $what, E_USER_WARNING);
+    }
+}
+
+// Runs in production only, deciding in shouldRun() - which analyze() calls
+// before its try - from the environment getEnvironment() reads out of .env.
+class ProductionOnlyFileAnalyzer extends ConcreteFileAnalyzer
+{
+    protected ?array $relevantEnvironments = ['production'];
+
+    public function shouldRun(): bool
+    {
+        return $this->isRelevantForCurrentEnvironment();
     }
 }
