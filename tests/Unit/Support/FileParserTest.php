@@ -6,9 +6,15 @@ namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\FileParser;
+use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusesReadsUnderStrictHandler;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusingStreamWrapper;
 
 class FileParserTest extends TestCase
 {
+    use EvaluatesUnderOpenBasedir;
+    use RefusesReadsUnderStrictHandler;
+
     private string $testDir = '';
 
     protected function setUp(): void
@@ -1501,5 +1507,100 @@ class FileParserTest extends TestCase
         $result = FileParser::stripCommentsAndStrings($code);
 
         $this->assertIsString($result);
+    }
+
+    /**
+     * A path outside open_basedir is one FileParser cannot read: each reader answers its
+     * unreadable value - 0, null, [], false - instead of letting the refusal reach the
+     * host's error handler, which would turn it into an exception (#121). A readable file
+     * inside open_basedir still reads, and a missing one still answers null.
+     */
+    public function test_readers_answer_their_unreadable_value_for_a_path_outside_open_basedir(): void
+    {
+        $root = $this->makeOpenBasedirFixture([
+            'in/readable.php' => "<?php\nnamespace In;\n",
+            'out/refused.php' => "<?php\nnamespace Out;\n",
+        ]);
+
+        try {
+            $in = var_export($root . '/in/readable.php', true);
+            $out = var_export($root . '/out/refused.php', true);
+            $missing = var_export($root . '/in/missing.php', true);
+            $parser = '\\' . FileParser::class . '::';
+
+            $cases = [
+                'countLines' => "{$parser}countLines({$out})",
+                'getFileSize' => "{$parser}getFileSize({$out})",
+                'readFile' => "{$parser}readFile({$out})",
+                'getLines' => "{$parser}getLines({$out})",
+                'getLine' => "{$parser}getLine({$out}, 1)",
+                'contains' => "{$parser}contains({$out}, 'Out')",
+                'extractNamespace' => "{$parser}extractNamespace({$out})",
+                'getCodeSnippet' => "{$parser}getCodeSnippet({$out}, 1)",
+                'readable-countLines' => "{$parser}countLines({$in})",
+                'readable-getFileSize' => "{$parser}getFileSize({$in})",
+                'readable-readFile' => "{$parser}readFile({$in})",
+                'readable-getLines' => "{$parser}getLines({$in})",
+                'readable-extractNamespace' => "{$parser}extractNamespace({$in})",
+                'readable-getCodeSnippet' => "{$parser}getCodeSnippet({$in}, 1) !== null",
+                'missing-readFile' => "{$parser}readFile({$missing})",
+            ];
+            $expected = [
+                'countLines' => '0',
+                'getFileSize' => '0',
+                'readFile' => 'null',
+                'getLines' => '[]',
+                'getLine' => 'null',
+                'contains' => 'false',
+                'extractNamespace' => 'null',
+                'getCodeSnippet' => 'null',
+                'readable-countLines' => '2',
+                'readable-getFileSize' => '20',
+                'readable-readFile' => '"<?php\nnamespace In;\n"',
+                'readable-getLines' => '["<?php\n","namespace In;\n"]',
+                'readable-extractNamespace' => '"In"',
+                'readable-getCodeSnippet' => 'true',
+                'missing-readFile' => 'null',
+                '(printed)' => '',
+            ];
+            $answers = [];
+
+            foreach (['laravel', 'strict', 'none'] as $handler) {
+                $answers[$handler] = $this->evaluateUnderOpenBasedir($cases, $handler, [$root . '/in']);
+            }
+
+            $this->assertSame(['laravel' => $expected, 'strict' => $expected, 'none' => $expected], $answers);
+        } finally {
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * A file that passes the guard but is refused at the read - swapped for a link out of
+     * open_basedir in between - answers the unreadable value, not an exception from a host
+     * handler that throws on every warning (#121). The refusal is staged with
+     * RefusingStreamWrapper, since nothing can pause a reader between its guard and its read.
+     */
+    public function test_readers_answer_their_unreadable_value_when_the_read_is_refused_after_the_guard(): void
+    {
+        $file = $this->testDir . '/swapped.php';
+        file_put_contents($file, "<?php\nnamespace Swapped;\n");
+        $url = RefusingStreamWrapper::url($file);
+
+        $answers = $this->underStrictHandlerWithRefusedReads(static fn (): array => [
+            'readFile' => FileParser::readFile($url),
+            'getLines' => FileParser::getLines($url),
+            'countLines' => FileParser::countLines($url),
+            'contains' => FileParser::contains($url, 'Swapped'),
+            'extractNamespace' => FileParser::extractNamespace($url),
+        ]);
+
+        $this->assertSame([
+            'readFile' => null,
+            'getLines' => [],
+            'countLines' => 0,
+            'contains' => false,
+            'extractNamespace' => null,
+        ], $answers);
     }
 }

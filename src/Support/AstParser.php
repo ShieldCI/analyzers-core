@@ -203,6 +203,11 @@ class AstParser implements RecordingParserInterface
     }
 
     /**
+     * A path that cannot be read parses to [] and is recorded as an Unreadable failure. The
+     * guard and the reads after it run quietly (QuietProbe::run()), so a path outside
+     * open_basedir is one of those rather than a warning a host handler may throw for -
+     * including a file swapped for a link out of it after the guard passed (#121).
+     *
      * @phpstan-impure Writes the AST cache and the failure log, so two calls with the same
      *                 path need not agree, and the *Recovering() methods read state back.
      *
@@ -210,7 +215,7 @@ class AstParser implements RecordingParserInterface
      */
     public function parseFile(string $filePath): array
     {
-        if (! is_file($filePath) || ! is_readable($filePath)) {
+        if (! QuietProbe::run(static fn (): bool => is_file($filePath) && is_readable($filePath))) {
             $this->record($filePath, new ParseFailure(
                 $filePath,
                 null,
@@ -221,28 +226,26 @@ class AstParser implements RecordingParserInterface
             return [];
         }
 
-        $mtime = filemtime($filePath);
+        $mtime = QuietProbe::run(static fn (): int|false => filemtime($filePath));
         $cacheKey = $filePath.':'.($mtime !== false ? $mtime : 0);
 
         if (isset($this->astCache[$cacheKey])) {
             return $this->astCache[$cacheKey];
         }
 
-        $code = file_get_contents($filePath);
+        $code = QuietProbe::run(static fn (): string|false => file_get_contents($filePath));
+
         if ($code === false) {
-            // @codeCoverageIgnoreStart
-            // Unreachable in practice: is_file() and is_readable() above already
-            // rejected the cases that make this fail. Recorded anyway so that no
-            // path out of this class can drop a file without leaving evidence.
+            // The guard passed, but the path changed before the read: deleted, or swapped
+            // for a link out of open_basedir. Answered as the guard would have answered.
             $this->record($filePath, new ParseFailure(
                 $filePath,
                 null,
-                'File could not be read.',
+                $this->unreadableReason($filePath),
                 ParseFailureCause::Unreadable,
             ));
 
             return [];
-            // @codeCoverageIgnoreEnd
         }
 
         $ast = $this->parseCode($code, $filePath);
@@ -488,14 +491,19 @@ class AstParser implements RecordingParserInterface
      *
      * Kept specific because this string reaches someone debugging their own path
      * configuration, where a directory and a missing file are different mistakes.
+     *
+     * Both stats run quietly (QuietProbe::run()). A path outside open_basedir is refused
+     * instead of answered, so all that is known of it is that it may not be read: it is
+     * reported as not readable, never as missing, since it may well exist (#121). Only a
+     * refusal counts: a path too long to stat warns as well, and is still missing.
      */
     private function unreadableReason(string $filePath): string
     {
-        if (! file_exists($filePath)) {
-            return 'File does not exist.';
+        if (! QuietProbe::run(static fn (): bool => file_exists($filePath), $warnings)) {
+            return QuietProbe::refused($warnings) ? 'File is not readable.' : 'File does not exist.';
         }
 
-        return is_file($filePath) ? 'File is not readable.' : 'Path is not a file.';
+        return QuietProbe::run(static fn (): bool => is_file($filePath)) ? 'File is not readable.' : 'Path is not a file.';
     }
 
     /**

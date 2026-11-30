@@ -8,6 +8,7 @@ use RecursiveCallbackFilterIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use ShieldCI\AnalyzersCore\Support\PathHelper;
+use ShieldCI\AnalyzersCore\Support\QuietProbe;
 use SplFileInfo;
 
 /**
@@ -569,13 +570,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      */
     private static function quietly(\Closure $probe): mixed
     {
-        set_error_handler(static fn (): bool => true);
-
-        try {
-            return $probe();
-        } finally {
-            restore_error_handler();
-        }
+        return QuietProbe::run($probe);
     }
 
     /**

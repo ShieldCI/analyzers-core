@@ -6,9 +6,15 @@ namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\InlineSuppressionParser;
+use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusesReadsUnderStrictHandler;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusingStreamWrapper;
 
 class InlineSuppressionParserTest extends TestCase
 {
+    use EvaluatesUnderOpenBasedir;
+    use RefusesReadsUnderStrictHandler;
+
     private InlineSuppressionParser $parser;
 
     private string $tempDir;
@@ -289,5 +295,60 @@ PHP);
         $this->assertFalse($this->parser->isLineSuppressed($file, 3, 'sql-injection'));
 
         chmod($file, 0644);
+    }
+
+    /**
+     * A file outside open_basedir cannot be read, so nothing in it can suppress an issue:
+     * isLineSuppressed() answers false instead of letting the refusal reach the host's
+     * error handler (#121). The same comment in a readable file still suppresses.
+     */
+    public function test_a_file_outside_open_basedir_suppresses_nothing(): void
+    {
+        $source = "<?php\n// @shieldci-ignore\n\$x = 1;\n";
+        $root = $this->makeOpenBasedirFixture(['in/readable.php' => $source, 'out/refused.php' => $source]);
+
+        try {
+            $in = var_export($root . '/in/readable.php', true);
+            $out = var_export($root . '/out/refused.php', true);
+            $parser = '(new \\' . InlineSuppressionParser::class . '())';
+
+            $cases = [
+                'isLineSuppressed' => "{$parser}->isLineSuppressed({$out}, 3, 'any')",
+                'readable-isLineSuppressed' => "{$parser}->isLineSuppressed({$in}, 3, 'any')",
+            ];
+            $expected = [
+                'isLineSuppressed' => 'false',
+                'readable-isLineSuppressed' => 'true',
+                '(printed)' => '',
+            ];
+            $answers = [];
+
+            foreach (['laravel', 'strict', 'none'] as $handler) {
+                $answers[$handler] = $this->evaluateUnderOpenBasedir($cases, $handler, [$root . '/in']);
+            }
+
+            $this->assertSame(['laravel' => $expected, 'strict' => $expected, 'none' => $expected], $answers);
+        } finally {
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * A file that passes the guard but is refused at the read - swapped for a link out of
+     * open_basedir in between - has no lines, so nothing in it suppresses, rather than an
+     * exception from a host handler that throws on every warning (#121). Staged with
+     * RefusingStreamWrapper, as nothing can pause the parser between its guard and its read.
+     */
+    public function test_a_file_refused_at_the_read_after_the_guard_suppresses_nothing(): void
+    {
+        $file = $this->tempDir . '/swapped.php';
+        file_put_contents($file, "<?php\n// @shieldci-ignore\n\$x = 1;\n");
+        $url = RefusingStreamWrapper::url($file);
+        $parser = new InlineSuppressionParser();
+
+        $this->assertFalse(
+            $this->underStrictHandlerWithRefusedReads(static fn (): bool => $parser->isLineSuppressed($url, 3, 'any'))
+        );
+        $this->assertTrue($parser->isLineSuppressed($file, 3, 'any'));
     }
 }

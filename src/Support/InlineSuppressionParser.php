@@ -97,6 +97,10 @@ class InlineSuppressionParser
     /**
      * Read and cache file lines for a given path.
      *
+     * The guard and the read run quietly (QuietProbe::run()): a file outside open_basedir -
+     * including one swapped for a link out of it after the guard passed - has no lines, so
+     * nothing in it suppresses, instead of a warning a host handler may throw for (#121).
+     *
      * @return array<int, string>
      */
     private function getFileLines(string $filePath): array
@@ -105,18 +109,18 @@ class InlineSuppressionParser
             return $this->fileCache[$filePath];
         }
 
-        if (! is_file($filePath) || ! is_readable($filePath)) {
+        if (! QuietProbe::run(static fn (): bool => is_file($filePath) && is_readable($filePath))) {
             $this->fileCache[$filePath] = [];
 
             return [];
         }
 
-        $content = file_get_contents($filePath);
+        $content = QuietProbe::run(static fn (): string|false => file_get_contents($filePath));
 
         if ($content === false) {
-            $this->fileCache[$filePath] = []; // @codeCoverageIgnore
+            $this->fileCache[$filePath] = [];
 
-            return []; // @codeCoverageIgnore
+            return [];
         }
 
         $this->fileCache[$filePath] = explode("\n", $content);
