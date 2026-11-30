@@ -10,10 +10,17 @@ use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
 use ShieldCI\AnalyzersCore\Enums\ParseFailureCause;
 use ShieldCI\AnalyzersCore\Support\AstParser;
+use ShieldCI\AnalyzersCore\Support\ConfigFileParser;
 use ShieldCI\AnalyzersCore\Tests\Support\CountingStreamWrapper;
+use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusesReadsUnderStrictHandler;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusingStreamWrapper;
 
 class AstParserTest extends TestCase
 {
+    use EvaluatesUnderOpenBasedir;
+    use RefusesReadsUnderStrictHandler;
+
     /**
      * Parses, but PHP rejects it at compile time: the second import reuses the alias Clock.
      */
@@ -2675,5 +2682,111 @@ PHP);
 
         $this->assertSame($before, serialize($ast));
         $this->assertSame($before, serialize($this->parser->parseFile($file)));
+    }
+
+    /**
+     * A file outside open_basedir is recorded as an unreadable failure and parses to [],
+     * instead of letting the refusal reach the host's error handler (#121). The reason
+     * says it is not readable, not that it does not exist: it may well exist, and the
+     * refusal is all that is known. A missing file inside open_basedir still says it does
+     * not exist, and a readable one still parses.
+     */
+    public function test_a_file_outside_open_basedir_is_an_unreadable_failure(): void
+    {
+        $root = $this->makeOpenBasedirFixture([
+            'in/readable.php' => "<?php\n\$in = 1;\n",
+            'out/refused.php' => "<?php\n\$out = 1;\n",
+            'out/config.php' => "<?php\n\nreturn ['key' => 'value'];\n",
+        ]);
+
+        try {
+            $in = var_export($root . '/in/readable.php', true);
+            $out = var_export($root . '/out/refused.php', true);
+            $outConfig = var_export($root . '/out/config.php', true);
+            $missing = var_export($root . '/in/missing.php', true);
+            $parser = '\\' . AstParser::class;
+            $configParser = '\\' . ConfigFileParser::class;
+            // Each case parses with a fresh parser and answers the node count with the
+            // reason and cause of every failure it recorded.
+            $parse = static fn (string $call): string => "(static function () { \$p = new {$parser}(); "
+                . "\$n = count({$call}); return [\$n, array_map(static fn (\$f): array => [\$f->message, \$f->cause->value], \$p->failures())]; })()";
+
+            $cases = [
+                'parseFile' => $parse("\$p->parseFile({$out})"),
+                'parseFileRecovering' => $parse("\$p->parseFileRecovering({$out})"),
+                'parseArray' => $parse("(new {$configParser}(\$p))->parseArray({$outConfig})"),
+                'missing-parseFile' => $parse("\$p->parseFile({$missing})"),
+                'readable-parseFile' => $parse("\$p->parseFile({$in})"),
+            ];
+            $expected = [
+                'parseFile' => '[0,[["File is not readable.","unreadable"]]]',
+                'parseFileRecovering' => '[0,[["File is not readable.","unreadable"]]]',
+                'parseArray' => '[0,[["File is not readable.","unreadable"]]]',
+                'missing-parseFile' => '[0,[["File does not exist.","unreadable"]]]',
+                'readable-parseFile' => '[1,[]]',
+                '(printed)' => '',
+            ];
+            $answers = [];
+
+            foreach (['laravel', 'strict', 'none'] as $handler) {
+                $answers[$handler] = $this->evaluateUnderOpenBasedir($cases, $handler, [$root . '/in']);
+            }
+
+            $this->assertSame(['laravel' => $expected, 'strict' => $expected, 'none' => $expected], $answers);
+        } finally {
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * Only an open_basedir refusal makes a missing path "not readable". A path inside
+     * open_basedir too long to stat warns too ("File name is longer than the maximum allowed
+     * path length"), and is still reported as not existing, as it is without open_basedir.
+     * The length is past both macOS's 1024 and Linux's 4096.
+     */
+    public function test_a_missing_path_too_long_to_stat_still_does_not_exist(): void
+    {
+        $root = $this->makeOpenBasedirFixture(['in/readable.php' => "<?php\n"]);
+
+        try {
+            $long = var_export($root . '/in/' . str_repeat('a/', 2100) . 'x.php', true);
+            $cases = [
+                'long' => '(static function () { $p = new \\' . AstParser::class . '(); $p->parseFile(' . $long . '); '
+                    . 'return array_map(static fn ($f): string => $f->message, $p->failures()); })()',
+            ];
+            $expected = ['long' => '["File does not exist."]', '(printed)' => ''];
+            $answers = [];
+
+            foreach (['laravel', 'strict', 'none'] as $handler) {
+                $answers[$handler] = $this->evaluateUnderOpenBasedir($cases, $handler, [$root . '/in']);
+            }
+
+            $this->assertSame(['laravel' => $expected, 'strict' => $expected, 'none' => $expected], $answers);
+        } finally {
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * A file that passes the guard but is refused at the read - swapped for a link out of
+     * open_basedir in between - is recorded as an unreadable failure, with the reason the
+     * guard would have given, instead of an exception from a host handler that throws on
+     * every warning (#121). Staged with RefusingStreamWrapper, as nothing can pause
+     * parseFile() between its guard and its read.
+     */
+    public function test_a_file_refused_at_the_read_after_the_guard_is_an_unreadable_failure(): void
+    {
+        $file = $this->testDir . '/swapped.php';
+        file_put_contents($file, "<?php\n\$swapped = 1;\n");
+        $url = RefusingStreamWrapper::url($file);
+        $parser = new AstParser();
+
+        $ast = $this->underStrictHandlerWithRefusedReads(static fn (): array => $parser->parseFile($url));
+
+        $this->assertSame([], $ast);
+        $this->assertSame(
+            [[$url, 'File is not readable.', ParseFailureCause::Unreadable]],
+            array_map(static fn ($f): array => [$f->path, $f->message, $f->cause], $parser->failures())
+        );
     }
 }

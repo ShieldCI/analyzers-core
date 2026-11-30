@@ -55,6 +55,10 @@ class ConfigFileHelper
      *  - the file is there and holds the key    -> relative path plus the real line
      *  - the file is there without the key      -> relative path, no line
      *
+     * A file outside open_basedir counts as not there: the check runs quietly
+     * (QuietProbe::run()), so the refusal never reaches a host handler that throws on
+     * warnings (#121). locateNestedConfigKey() does the same.
+     *
      * The config_path() fallback that getConfigPath() accepts is deliberately not exposed
      * here. It is only consulted for an empty base path, which the analyzer base classes
      * cannot produce, and calling it would put a framework global into this package.
@@ -73,7 +77,7 @@ class ConfigFileHelper
     ): ?Location {
         $configFile = self::getConfigPath($basePath, $file);
 
-        if (! is_file($configFile)) {
+        if (! QuietProbe::run(static fn (): bool => is_file($configFile))) {
             return null;
         }
 
@@ -113,7 +117,7 @@ class ConfigFileHelper
     ): ?Location {
         $configFile = self::getConfigPath($basePath, $file);
 
-        if (! is_file($configFile)) {
+        if (! QuietProbe::run(static fn (): bool => is_file($configFile))) {
             return null;
         }
 

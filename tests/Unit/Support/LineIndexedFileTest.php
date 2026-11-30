@@ -6,9 +6,16 @@ namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\LineIndexedFile;
+use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusesReadsUnderStrictHandler;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusingStreamWrapper;
+use ShieldCI\AnalyzersCore\ValueObjects\CodeSnippet;
 
 class LineIndexedFileTest extends TestCase
 {
+    use EvaluatesUnderOpenBasedir;
+    use RefusesReadsUnderStrictHandler;
+
     /** @var list<string> */
     private array $files = [];
 
@@ -345,5 +352,118 @@ class LineIndexedFileTest extends TestCase
         $this->files[] = $path;
 
         return $path;
+    }
+
+    /**
+     * A path outside open_basedir cannot be indexed: open() answers null, and so does
+     * CodeSnippet::fromFile() on top of it, instead of letting the refusal reach the host's
+     * error handler (#121). A readable file inside open_basedir still opens.
+     */
+    public function test_open_returns_null_for_a_path_outside_open_basedir(): void
+    {
+        $root = $this->makeOpenBasedirFixture([
+            'in/readable.php' => "<?php\n\$in = 1;\n",
+            'out/refused.php' => "<?php\n\$out = 1;\n",
+        ]);
+
+        try {
+            $in = var_export($root . '/in/readable.php', true);
+            $out = var_export($root . '/out/refused.php', true);
+            $file = '\\' . LineIndexedFile::class;
+            $snippet = '\\' . CodeSnippet::class;
+
+            $cases = [
+                'open' => "{$file}::open({$out})",
+                'fromFile' => "{$snippet}::fromFile({$out}, 1)",
+                'readable-open' => "{$file}::open({$in})?->lineCount()",
+                'readable-fromFile' => "{$snippet}::fromFile({$in}, 2)?->getTargetLine()",
+            ];
+            $expected = [
+                'open' => 'null',
+                'fromFile' => 'null',
+                'readable-open' => '3',
+                'readable-fromFile' => '2',
+                '(printed)' => '',
+            ];
+            $answers = [];
+
+            foreach (['laravel', 'strict', 'none'] as $handler) {
+                $answers[$handler] = $this->evaluateUnderOpenBasedir($cases, $handler, [$root . '/in']);
+            }
+
+            $this->assertSame(['laravel' => $expected, 'strict' => $expected, 'none' => $expected], $answers);
+        } finally {
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * A file swapped, after it was indexed, for a link out of open_basedir is no longer the
+     * indexed file: isCurrent() answers false and a clone cannot open it, so the clone reads
+     * as closed - rather than the stat() or fopen() refusal reaching a host handler that
+     * throws on every warning, '@' or not (#121). The child cannot make that link itself, so
+     * the test swaps the file while the child waits.
+     */
+    public function test_a_file_swapped_for_a_link_out_of_open_basedir_is_not_current(): void
+    {
+        $root = $this->makeOpenBasedirFixture([
+            'in/current.php' => "<?php\n\$in = 1;\n",
+            'in/cloned.php' => "<?php\n\$in = 1;\n",
+            'out/refused.php' => "<?php\n\$out = 2;\n",
+        ]);
+        $swap = static function (string $path) use ($root): \Closure {
+            return static function () use ($path, $root): void {
+                unlink($path);
+                symlink($root . '/out/refused.php', $path);
+            };
+        };
+
+        try {
+            $file = '\\' . LineIndexedFile::class;
+            $current = $root . '/in/current.php';
+            $cloned = $root . '/in/cloned.php';
+            $cases = [
+                'isCurrent' => '(static function () use ($pause) { $f = ' . $file . '::open(' . var_export($current, true) . '); '
+                    . '$pause("isCurrent"); return $f->isCurrent(); })()',
+                'clone' => '(static function () use ($pause) { $f = ' . $file . '::open(' . var_export($cloned, true) . '); '
+                    . '$pause("clone"); $c = clone $f; '
+                    . 'try { return $c->head(1); } catch (\LogicException) { return "closed"; } })()',
+            ];
+            $expected = ['isCurrent' => 'false', 'clone' => '"closed"', '(printed)' => ''];
+            $answers = [];
+
+            foreach (['laravel', 'strict', 'none'] as $handler) {
+                foreach ([$current, $cloned] as $path) {
+                    $this->removeOpenBasedirFixture($path);
+                    file_put_contents($path, "<?php\n\$in = 1;\n");
+                }
+
+                $answers[$handler] = $this->evaluateUnderOpenBasedir(
+                    $cases,
+                    $handler,
+                    [$root . '/in'],
+                    ['isCurrent' => $swap($current), 'clone' => $swap($cloned)],
+                );
+            }
+
+            $this->assertSame(['laravel' => $expected, 'strict' => $expected, 'none' => $expected], $answers);
+        } finally {
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * A file that passes open()'s guard but is refused when opened - swapped for a link out
+     * of open_basedir in between - cannot be indexed: open() answers null, not an exception
+     * from a host handler that throws on every warning (#121). Staged with
+     * RefusingStreamWrapper, as nothing can pause open() between its guard and its open.
+     */
+    public function test_open_returns_null_when_the_open_is_refused_after_the_guard(): void
+    {
+        $file = $this->write("<?php\n\$x = 1;\n");
+
+        $this->assertNull(
+            $this->underStrictHandlerWithRefusedReads(static fn (): ?LineIndexedFile => LineIndexedFile::open(RefusingStreamWrapper::url($file)))
+        );
     }
 }

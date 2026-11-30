@@ -8,9 +8,12 @@ use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\Support\ConfigFileHelper;
 use ShieldCI\AnalyzersCore\Support\ConfigFileParser;
+use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
 
 class ConfigFileHelperTest extends TestCase
 {
+    use EvaluatesUnderOpenBasedir;
+
     private string $tempDir;
 
     protected function setUp(): void
@@ -1000,4 +1003,50 @@ PHP;
         $this->assertSame([], ConfigFileHelper::parseConfigArray($empty));
     }
 
+    /**
+     * A config file under a base path outside open_basedir is not one that can be read, so
+     * it is reported as not published - null - instead of letting the refusal reach the
+     * host's error handler (#121); findKeyLine() and findNestedKeyLine(), which read it
+     * directly, give their can't-read answer of 1. The same file inside open_basedir is
+     * still located.
+     */
+    public function test_a_config_file_outside_open_basedir_is_not_located(): void
+    {
+        $config = "<?php\n\nreturn [\n    'default' => 'mysql',\n    'connections' => [\n        'mysql' => [\n            'driver' => 'mysql',\n        ],\n    ],\n];\n";
+        $root = $this->makeOpenBasedirFixture(['in/config/database.php' => $config, 'out/config/database.php' => $config]);
+
+        try {
+            $in = var_export($root . '/in', true);
+            $out = var_export($root . '/out', true);
+            $outFile = var_export($root . '/out/config/database.php', true);
+            $helper = '\\' . ConfigFileHelper::class . '::';
+
+            $cases = [
+                'locateConfigKey' => "{$helper}locateConfigKey({$out}, 'database', 'default')",
+                'locateNestedConfigKey' => "{$helper}locateNestedConfigKey({$out}, 'database', 'connections', 'driver', 'mysql')",
+                'findKeyLine' => "{$helper}findKeyLine({$outFile}, 'default')",
+                'findNestedKeyLine' => "{$helper}findNestedKeyLine({$outFile}, 'connections', 'driver', 'mysql')",
+                'readable-locateConfigKey' => "{$helper}locateConfigKey({$in}, 'database', 'default')?->line",
+                'readable-locateNestedConfigKey' => "{$helper}locateNestedConfigKey({$in}, 'database', 'connections', 'driver', 'mysql')?->line",
+            ];
+            $expected = [
+                'locateConfigKey' => 'null',
+                'locateNestedConfigKey' => 'null',
+                'findKeyLine' => '1',
+                'findNestedKeyLine' => '1',
+                'readable-locateConfigKey' => '4',
+                'readable-locateNestedConfigKey' => '7',
+                '(printed)' => '',
+            ];
+            $answers = [];
+
+            foreach (['laravel', 'strict', 'none'] as $handler) {
+                $answers[$handler] = $this->evaluateUnderOpenBasedir($cases, $handler, [$root . '/in']);
+            }
+
+            $this->assertSame(['laravel' => $expected, 'strict' => $expected, 'none' => $expected], $answers);
+        } finally {
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
 }

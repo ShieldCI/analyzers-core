@@ -714,14 +714,20 @@ class FileParser
 
     /**
      * Count lines in file.
+     *
+     * Like every reader here, its guard and its read run quietly (QuietProbe::run()): a
+     * path outside open_basedir answers the unreadable value - 0 here - instead of letting
+     * the refusal reach a host handler that throws on warnings (#121). The read is fenced as
+     * well as the guard because the path can change between the two: a file swapped for a
+     * link out of open_basedir passes the guard and is refused at the read.
      */
     public static function countLines(string $filePath): int
     {
-        if (! is_file($filePath) || ! is_readable($filePath)) {
+        if (! self::isReadableFile($filePath)) {
             return 0;
         }
 
-        $lines = file($filePath);
+        $lines = QuietProbe::run(static fn (): array|false => file($filePath));
 
         return $lines !== false ? count($lines) : 0;
     }
@@ -731,11 +737,11 @@ class FileParser
      */
     public static function getFileSize(string $filePath): int
     {
-        if (! is_file($filePath)) {
+        if (! QuietProbe::run(static fn (): bool => is_file($filePath))) {
             return 0;
         }
 
-        $size = filesize($filePath);
+        $size = QuietProbe::run(static fn (): int|false => filesize($filePath));
 
         return $size !== false ? $size : 0;
     }
@@ -745,11 +751,11 @@ class FileParser
      */
     public static function readFile(string $filePath): ?string
     {
-        if (! is_file($filePath) || ! is_readable($filePath)) {
+        if (! self::isReadableFile($filePath)) {
             return null;
         }
 
-        $contents = file_get_contents($filePath);
+        $contents = QuietProbe::run(static fn (): string|false => file_get_contents($filePath));
 
         return $contents !== false ? $contents : null;
     }
@@ -761,13 +767,22 @@ class FileParser
      */
     public static function getLines(string $filePath): array
     {
-        if (! is_file($filePath) || ! is_readable($filePath)) {
+        if (! self::isReadableFile($filePath)) {
             return [];
         }
 
-        $lines = file($filePath);
+        $lines = QuietProbe::run(static fn (): array|false => file($filePath));
 
         return $lines !== false ? $lines : [];
+    }
+
+    /**
+     * Whether $filePath is a regular file this process may read, asked quietly so a path
+     * outside open_basedir answers false rather than warning (#121).
+     */
+    private static function isReadableFile(string $filePath): bool
+    {
+        return QuietProbe::run(static fn (): bool => is_file($filePath) && is_readable($filePath));
     }
 
     /**

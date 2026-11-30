@@ -121,19 +121,24 @@ final class LineIndexedFile
     /**
      * Index a file. Returns null if the path is missing, not a regular file, or unreadable.
      *
+     * The guard runs quietly (QuietProbe::run()), so a path outside open_basedir is
+     * unreadable too, rather than a warning a host handler may throw for (#121).
+     *
      * @param int $maxCheckpoints Index size limit, at least 2; lowered only by tests, to compact
      *                            a small file
      */
     public static function open(string $path, int $maxCheckpoints = self::MAX_CHECKPOINTS): ?self
     {
-        if (! is_file($path) || ! is_readable($path)) {
+        if (! QuietProbe::run(static fn (): bool => is_file($path) && is_readable($path))) {
             return null;
         }
 
         $handle = self::openHandle($path);
 
+        // The path changed after the guard passed: deleted, or swapped for a link out of
+        // open_basedir (#121).
         if ($handle === null) {
-            return null; // @codeCoverageIgnore
+            return null;
         }
 
         $maxBytes = max(2, $maxCheckpoints) * self::CHECKPOINT_BYTES;
@@ -332,11 +337,14 @@ final class LineIndexedFile
     /**
      * Open a path for reading, or null if it cannot be.
      *
+     * Quietly (QuietProbe::run()): '@' alone leaves a handler that throws on every warning
+     * free to throw for a path that now leads outside open_basedir (#121).
+     *
      * @return resource|null
      */
     private static function openHandle(string $path)
     {
-        $handle = @fopen($path, 'rb');
+        $handle = QuietProbe::run(static fn () => fopen($path, 'rb'));
 
         if ($handle === false) {
             return null;
@@ -344,7 +352,7 @@ final class LineIndexedFile
 
         // Unbuffered, so each fread() asks the file for exactly what is wanted. Streams that
         // refuse (some user-space wrappers) stay buffered, which costs bytes but not correctness.
-        @stream_set_read_buffer($handle, 0);
+        QuietProbe::run(static fn (): int => stream_set_read_buffer($handle, 0));
 
         return $handle;
     }
@@ -433,13 +441,16 @@ final class LineIndexedFile
     }
 
     /**
+     * The path's size, mtime and inode, stat()ed quietly as openHandle() opens: a path that
+     * now leads outside open_basedir answers "no file", like one that is gone (#121).
+     *
      * @return array{size: int, mtime: int, ino: int}
      */
     private static function fingerprint(string $path): array
     {
         clearstatcache(true, $path);
 
-        return self::describe(@stat($path));
+        return self::describe(QuietProbe::run(static fn (): array|false => stat($path)));
     }
 
     /**
