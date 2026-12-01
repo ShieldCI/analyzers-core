@@ -12,6 +12,13 @@ namespace ShieldCI\AnalyzersCore\Support;
  *
  * Uses caching to minimize file I/O operations when checking multiple
  * packages in the same request. Cache is reset between test runs.
+ *
+ * Nothing here warns: every probe and read goes through FileParser::readFile() or
+ * QuietProbe::run(), so a host handler that throws on warnings gets an answer rather than an
+ * exception (#124, #137). A file it cannot read - outside open_basedir, a link out of it,
+ * unreadable, or not a regular file - answers as a missing one does. The two Horizon existence
+ * checks in isHorizonConfigured() are the exception: they ask file_exists(), so a path outside
+ * open_basedir counts as missing but a directory there still counts as present.
  */
 class PackageDetector
 {
@@ -184,6 +191,8 @@ class PackageDetector
      * Check if a service provider is registered.
      *
      * Checks both Laravel 11+ (bootstrap/providers.php) and Laravel 10- (config/app.php).
+     * Either file is read through FileParser::readFile(), so one that cannot be read - outside
+     * open_basedir, unreadable, a directory - counts as absent rather than warning (#124, #137).
      *
      * Public because FilamentPanelDetector asks the same question and isHorizonConfigured()
      * below still needs it here -- moving it would leave this class reaching into a detector
@@ -197,20 +206,17 @@ class PackageDetector
     {
         $providers = is_array($providerClasses) ? $providerClasses : [$providerClasses];
 
-        // Laravel 11+: Check bootstrap/providers.php
-        $bootstrapProviders = $basePath.DIRECTORY_SEPARATOR.'bootstrap'.DIRECTORY_SEPARATOR.'providers.php';
-        if (file_exists($bootstrapProviders)) {
-            $content = file_get_contents($bootstrapProviders);
-            if ($content !== false && self::isAnyProviderInContent($providers, $content)) {
-                return true;
-            }
-        }
+        $files = [
+            // Laravel 11+
+            $basePath.DIRECTORY_SEPARATOR.'bootstrap'.DIRECTORY_SEPARATOR.'providers.php',
+            // Laravel 10-
+            $basePath.DIRECTORY_SEPARATOR.'config'.DIRECTORY_SEPARATOR.'app.php',
+        ];
 
-        // Laravel 10-: Check config/app.php
-        $configApp = $basePath.DIRECTORY_SEPARATOR.'config'.DIRECTORY_SEPARATOR.'app.php';
-        if (file_exists($configApp)) {
-            $content = file_get_contents($configApp);
-            if ($content !== false && self::isAnyProviderInContent($providers, $content)) {
+        foreach ($files as $file) {
+            $content = FileParser::readFile($file);
+
+            if ($content !== null && self::isAnyProviderInContent($providers, $content)) {
                 return true;
             }
         }
@@ -408,6 +414,11 @@ class PackageDetector
      * Running "php artisan horizon:install" creates the configuration file,
      * service provider, and registers it automatically.
      *
+     * Existence is asked quietly (QuietProbe::run()), so a path outside open_basedir, or a link
+     * out of it, counts as missing rather than warning (#124). A provider file that exists but
+     * cannot be read still counts as there, and its class falls back to the default
+     * App\Providers\HorizonServiceProvider (#137).
+     *
      * @param  string  $basePath  Application base path
      * @return bool True if Horizon is installed, configured, and registered
      *
@@ -422,20 +433,20 @@ class PackageDetector
 
         // 2. config/horizon.php must exist (published via horizon:install)
         $configPath = $basePath.DIRECTORY_SEPARATOR.'config'.DIRECTORY_SEPARATOR.'horizon.php';
-        if (! file_exists($configPath)) {
+        if (! QuietProbe::run(static fn (): bool => file_exists($configPath))) {
             return false;
         }
 
         // 3. HorizonServiceProvider must exist
         $providerPath = $basePath.DIRECTORY_SEPARATOR.'app'.DIRECTORY_SEPARATOR.
             'Providers'.DIRECTORY_SEPARATOR.'HorizonServiceProvider.php';
-        if (! file_exists($providerPath)) {
+        if (! QuietProbe::run(static fn (): bool => file_exists($providerPath))) {
             return false;
         }
 
         // 4. Qualify the class with the namespace around its declaration, so a custom
-        //    application namespace works
-        $providerClass = self::horizonProviderClass((string) @file_get_contents($providerPath));
+        //    application namespace works. A file that cannot be read gives the default class.
+        $providerClass = self::horizonProviderClass(FileParser::readFile($providerPath) ?? '');
 
         // 5. Provider must be registered
         return self::isServiceProviderRegistered($providerClass, $basePath);
@@ -543,10 +554,12 @@ class PackageDetector
      * Get composer.lock file content for a given base path.
      *
      * Reads and caches composer.lock content to minimize file I/O.
-     * Returns null if file doesn't exist or can't be read.
+     * Returns null, and caches it, if the file doesn't exist or can't be read: outside
+     * open_basedir, unreadable, or not a regular file. FileParser::readFile() answers those
+     * without warning, so a host handler that throws on warnings never sees them (#124, #137).
      *
      * @param  string  $basePath  Application base path
-     * @return string|null File content or null if file doesn't exist
+     * @return string|null File content or null if the file is missing or unreadable
      */
     private static function getComposerLockContent(string $basePath): ?string
     {
@@ -555,24 +568,6 @@ class PackageDetector
             return self::$lockContentCache[$basePath];
         }
 
-        $lockPath = $basePath.DIRECTORY_SEPARATOR.'composer.lock';
-
-        if (! file_exists($lockPath)) {
-            self::$lockContentCache[$basePath] = null;
-
-            return null;
-        }
-
-        $content = file_get_contents($lockPath);
-
-        if ($content === false) {
-            self::$lockContentCache[$basePath] = null;
-
-            return null;
-        }
-
-        self::$lockContentCache[$basePath] = $content;
-
-        return $content;
+        return self::$lockContentCache[$basePath] = FileParser::readFile($basePath.DIRECTORY_SEPARATOR.'composer.lock');
     }
 }

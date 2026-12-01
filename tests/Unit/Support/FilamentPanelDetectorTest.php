@@ -11,11 +11,13 @@ use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\Support\FilamentPanelDetector;
 use ShieldCI\AnalyzersCore\Support\PackageDetector;
 use ShieldCI\AnalyzersCore\Tests\Support\CreatesTestApplication;
+use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
 use ShieldCI\AnalyzersCore\Tests\Support\FakeRecordingParser;
 
 class FilamentPanelDetectorTest extends TestCase
 {
     use CreatesTestApplication;
+    use EvaluatesUnderOpenBasedir;
 
     /**
      * Trips the cheap str_contains() gate on both 'extends' and 'PanelProvider', parses fine,
@@ -1726,5 +1728,301 @@ class {$className} extends PanelProvider
 {
 }
 PHP;
+    }
+
+    /**
+     * A base path outside open_basedir, or an app/Providers that links out of it, reads as an
+     * application with no panel provider (#124): false under a host handler that throws on
+     * warnings, where the same application inside open_basedir answers true.
+     */
+    public function test_is_configured_answers_false_for_providers_outside_open_basedir(): void
+    {
+        $files = self::configuredApplication('out/') + self::configuredApplication('in/control/') + self::configuredApplication('in/linked/');
+
+        foreach (array_keys($files) as $path) {
+            if (str_starts_with($path, 'in/linked/app/Providers/')) {
+                unset($files[$path]);
+            }
+        }
+
+        $root = $this->makeOpenBasedirFixture($files);
+
+        try {
+            is_dir($root.'/in/linked/app') || mkdir($root.'/in/linked/app', 0777, true);
+            $this->assertTrue(symlink($root.'/out/app/Providers', $root.'/in/linked/app/Providers'));
+
+            $cases = [];
+
+            foreach (['control' => '/in/control', 'linked' => '/in/linked', 'outside' => '/out'] as $label => $base) {
+                $cases[$label] = self::isConfiguredExpression($root.$base);
+            }
+
+            foreach (['laravel', 'strict'] as $handler) {
+                $this->assertSame(
+                    ['control' => 'true', 'linked' => 'false', 'outside' => 'false', '(printed)' => ''],
+                    $this->evaluateUnderOpenBasedir($cases, $handler, [$root.'/in']),
+                    $handler
+                );
+            }
+        } finally {
+            PackageDetector::clearCache();
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * open_basedir may allow the files the verdict needs - the lock, app/Providers and
+     * bootstrap/ - and not the base or its app/ above them. Resolving those to real paths must
+     * not warn out to a host handler that throws (#124): the providers are still walked and the
+     * panel is found.
+     */
+    public function test_is_configured_walks_providers_whose_base_open_basedir_refuses(): void
+    {
+        $root = $this->makeOpenBasedirFixture(self::configuredApplication('project/'));
+
+        try {
+            $base = $root.'/project';
+            $allowed = [$base.'/composer.lock', $base.'/app/Providers', $base.'/bootstrap'];
+
+            foreach (['laravel', 'strict'] as $handler) {
+                $this->assertSame(
+                    ['configured' => 'true', '(printed)' => ''],
+                    $this->evaluateUnderOpenBasedir(['configured' => self::isConfiguredExpression($base)], $handler, $allowed),
+                    $handler
+                );
+            }
+        } finally {
+            PackageDetector::clearCache();
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * A refused base spelled through a link still has its own location told apart from what the
+     * walk adds below it, where open_basedir allows app/ and so lets is_link() prove app/ is no
+     * link: a project that lives under someone's vendor/ is walked, as it is when spelled by its
+     * real path (#124). A panel linked in from the project's own vendor/ is still refused,
+     * whichever way the base is spelled.
+     *
+     * Where open_basedir allows only app/Providers, nothing proves app/ is no link, so the
+     * project's real path is unknown and shares no prefix with the walk: the vendor/ the project
+     * lives under refuses it, however the base is spelled. A missed panel, pinned here, is the
+     * price of never letting a spelling hide the project's own vendor/.
+     */
+    public function test_a_refused_base_spelled_through_a_link_below_vendor_is_still_walked(): void
+    {
+        $files = self::configuredApplication('vendor/acme/project/') + self::configuredApplication('plain/project/') + self::configuredApplication('deps/project/');
+        $panel = 'deps/project/app/Providers/Filament/AdminPanelProvider.php';
+        $files['deps/project/vendor/panels/AdminPanelProvider.php'] = $files[$panel];
+        unset($files[$panel]);
+        $root = $this->makeOpenBasedirFixture($files);
+        $link = $root.'-link';
+
+        try {
+            $this->assertTrue(symlink($root, $link));
+            $this->assertTrue(symlink($root.'/deps/project/vendor/panels', $root.'/deps/project/app/Providers/Filament'));
+            $relatives = ['vendor' => '/vendor/acme/project', 'plain' => '/plain/project', 'deps' => '/deps/project'];
+            $cases = [];
+
+            foreach ($relatives as $label => $relative) {
+                $cases[$label.'-real'] = self::isConfiguredExpression($root.$relative);
+                $cases[$label.'-linked'] = self::isConfiguredExpression($link.$relative);
+            }
+
+            $expected = [
+                'vendor-real' => 'true',
+                'vendor-linked' => 'true',
+                'plain-real' => 'true',
+                'plain-linked' => 'true',
+                'deps-real' => 'false',
+                'deps-linked' => 'false',
+                '(printed)' => '',
+            ];
+
+            foreach (['app' => '/app', 'providers' => '/app/Providers'] as $mode => $allowedApp) {
+                $allowed = [];
+
+                foreach ($relatives as $relative) {
+                    $real = $root.$relative;
+                    $allowed = [...$allowed, $real.'/composer.lock', $real.$allowedApp, $real.'/bootstrap', $real.'/vendor'];
+                }
+
+                foreach (['laravel', 'strict'] as $handler) {
+                    $this->assertSame(
+                        $mode === 'app' ? $expected : array_replace($expected, ['vendor-real' => 'false', 'vendor-linked' => 'false']),
+                        $this->evaluateUnderOpenBasedir($cases, $handler, $allowed),
+                        $mode.' '.$handler
+                    );
+                }
+            }
+        } finally {
+            PackageDetector::clearCache();
+
+            if (is_link($link)) {
+                unlink($link);
+            }
+
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * An app/Providers or app/ that links into the project's own vendor/ or node_modules/, or
+     * into another vendor/ outside it, is refused when open_basedir refuses the base just as it
+     * is without open_basedir: the link's target is not taken for the project (#124).
+     */
+    #[DataProvider('startsLinkedIntoDependencies')]
+    public function test_a_start_linked_into_dependencies_is_refused_whether_or_not_the_base_is(string $link, string $target, string $allowed): void
+    {
+        $files = self::configuredApplication('proj/node_modules/@org/admin/')
+            + self::configuredApplication('proj/vendor/acme/shell/')
+            + self::configuredApplication('vendor/acme/shell/')
+            + self::configuredApplication('proj/');
+
+        foreach (array_keys($files) as $path) {
+            if (str_starts_with($path, 'proj/app/')) {
+                unset($files[$path]);
+            }
+        }
+
+        $root = $this->makeOpenBasedirFixture($files);
+
+        try {
+            is_dir(dirname($root.'/'.$link)) || mkdir(dirname($root.'/'.$link), 0777, true);
+            $this->assertTrue(symlink($root.'/'.$target, $root.'/'.$link));
+            $base = $root.'/proj';
+
+            $this->assertFalse((new FilamentPanelDetector(new AstParser()))->isConfigured($base));
+            PackageDetector::clearCache();
+
+            foreach (['strict', 'laravel'] as $handler) {
+                $this->assertSame(
+                    ['configured' => 'false', '(printed)' => ''],
+                    $this->evaluateUnderOpenBasedir(
+                        ['configured' => self::isConfiguredExpression($base)],
+                        $handler,
+                        [$base.'/composer.lock', $base.'/bootstrap', $root.'/'.$allowed]
+                    ),
+                    $handler
+                );
+            }
+        } finally {
+            PackageDetector::clearCache();
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * A base whose real path cannot be had - open_basedir refuses it and app/, and nothing
+     * proves the way down is no link - shares no prefix with what the walk enters: a vendor/
+     * in its spelling cannot hide the project's own vendor/ behind it, so a panel linked in
+     * from there is refused as it is without open_basedir (#124).
+     */
+    #[DataProvider('unresolvedBasesWithVendorPanels')]
+    public function test_an_unresolved_base_spelled_through_vendor_does_not_let_the_walk_into_vendor(bool $providersLinked, string $spelling): void
+    {
+        $files = [
+            'proj/composer.lock' => (string) json_encode(['packages' => [['name' => 'filament/filament', 'version' => '3.0.0']]]),
+            'proj/bootstrap/providers.php' => "<?php\nreturn [App\\Providers\\Filament\\AdminPanelProvider::class];\n",
+            'proj/vendor/acme/panels/AdminPanelProvider.php' => self::configuredApplication('')['app/Providers/Filament/AdminPanelProvider.php'],
+            ($providersLinked ? 'shared/providers' : 'proj/app/Providers').'/HorizonServiceProvider.php' => "<?php\n",
+        ];
+        $root = $this->makeOpenBasedirFixture($files);
+
+        try {
+            $providers = $root.($providersLinked ? '/shared/providers' : '/proj/app/Providers');
+
+            if ($providersLinked) {
+                mkdir($root.'/proj/app');
+                $this->assertTrue(symlink($providers, $root.'/proj/app/Providers'));
+            }
+
+            $this->assertTrue(symlink($root.'/proj/vendor/acme/panels', $providers.'/Filament'));
+            $this->assertTrue(symlink($root.'/proj', $root.'/proj/vendor/acme/lnk'));
+            $base = $root.'/proj/vendor/acme/'.$spelling;
+
+            $this->assertFalse((new FilamentPanelDetector(new AstParser()))->isConfigured($base));
+            PackageDetector::clearCache();
+
+            $allowed = [$root.'/proj/composer.lock', $root.'/proj/bootstrap', $providers, $root.'/proj/vendor/acme/panels'];
+
+            foreach (['strict', 'laravel'] as $handler) {
+                $this->assertSame(
+                    ['configured' => 'false', '(printed)' => ''],
+                    $this->evaluateUnderOpenBasedir(['configured' => self::isConfiguredExpression($base)], $handler, $allowed),
+                    $handler
+                );
+            }
+        } finally {
+            PackageDetector::clearCache();
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * @return array<string, array{bool, string}> Whether app/Providers is a link to a shared
+     *                                            directory, and the base's spelling below
+     *                                            proj/vendor/acme/.
+     */
+    public static function unresolvedBasesWithVendorPanels(): array
+    {
+        return [
+            'plain app/Providers, base spelled ../..' => [false, '../..'],
+            'plain app/Providers, base spelled through a link' => [false, 'lnk'],
+            'linked app/Providers, base spelled ../..' => [true, '../..'],
+            'linked app/Providers, base spelled through a link' => [true, 'lnk'],
+        ];
+    }
+
+    /**
+     * The derivation the open_basedir tests above reach only in a child, pinned in-process: a
+     * base whose real path cannot be read has the project's and app/'s real paths read off the
+     * start's, so a project under vendor/ is walked; but not across a start that is a link, so
+     * one into the project's own vendor/ is still refused. A base spelling that does not
+     * resolve stands in for one open_basedir refuses, which in-process nothing can stage.
+     */
+    public function test_files_under_reads_an_unresolvable_base_off_the_start_only_across_no_link(): void
+    {
+        $project = $this->testDir.'/vendor/acme/project';
+        $shell = $project.'/vendor/acme/shell';
+        mkdir($project.'/app/Providers', 0777, true);
+        mkdir($shell.'/app/Providers', 0777, true);
+        file_put_contents($project.'/app/Providers/AdminPanelProvider.php', '<?php');
+        file_put_contents($shell.'/app/Providers/ShellPanelProvider.php', '<?php');
+        mkdir($this->testDir.'/linked/app', 0777, true);
+        symlink($shell.'/app/Providers', $this->testDir.'/linked/app/Providers');
+        $filesUnder = new \ReflectionMethod(FilamentPanelDetector::class, 'phpFilesUnder');
+        $unresolvable = $this->testDir.'-gone/vendor/acme/project';
+
+        $this->assertSame(
+            [$project.'/app/Providers/AdminPanelProvider.php'],
+            $filesUnder->invoke(null, $project.'/app/Providers', $unresolvable)
+        );
+        $this->assertSame([], $filesUnder->invoke(null, $this->testDir.'/linked/app/Providers', $unresolvable));
+        $this->assertSame([], $filesUnder->invoke(null, $this->testDir.'/linked/app/Providers', $this->testDir.'/linked'));
+    }
+
+    /**
+     * @return array<string, array{string, string, string}> Link, its target and the directory
+     *                                                      open_basedir allows besides the
+     *                                                      lock and bootstrap/, all under the
+     *                                                      fixture root.
+     */
+    public static function startsLinkedIntoDependencies(): array
+    {
+        return [
+            'app/Providers into the own vendor/' => ['proj/app/Providers', 'proj/vendor/acme/shell/app/Providers', 'proj/vendor'],
+            'app/ into the own node_modules/' => ['proj/app', 'proj/node_modules/@org/admin/app', 'proj/node_modules'],
+            'app/Providers into an outside vendor/' => ['proj/app/Providers', 'vendor/acme/shell/app/Providers', 'vendor'],
+        ];
+    }
+
+    /**
+     * FilamentPanelDetector::isConfigured() on $basePath, as an expression the open_basedir
+     * child evaluates.
+     */
+    private static function isConfiguredExpression(string $basePath): string
+    {
+        return '(new \\'.FilamentPanelDetector::class.'(new \\'.AstParser::class.'()))->isConfigured('.var_export($basePath, true).')';
     }
 }
