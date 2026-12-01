@@ -13,6 +13,58 @@ namespace ShieldCI\AnalyzersCore\Support;
 class PlatformDetector
 {
     /**
+     * The most of /proc/self/cgroup or /proc/self/mountinfo isDocker()
+     * reads: 64 KiB, far beyond a container's own (a few dozen lines), as
+     * AbstractFileAnalyzer bounds its .env read. A signal past it goes
+     * unread (see readProcFile()).
+     */
+    private const PROC_FILE_READ_LIMIT = 65536;
+
+    /**
+     * A cgroup path segment that names a container, matched whole:
+     * - "docker", "kubepods", "containerd": the parent cgroup of the
+     *   cgroupfs driver (/docker/<id>, /kubepods/besteffort/pod<uid>/<id>);
+     * - "kubepods.slice", "kubepods-<qos>[-pod<uid>].slice": kubelet's slices
+     *   under the systemd driver;
+     * - "<runtime>-<64 hex>.scope" for docker, cri-containerd, crio and
+     *   libpod (Podman): a container's scope under the systemd driver.
+     * Host units - docker.service, containerd.service, docker-cleanup.service,
+     * docker.socket - match none of these.
+     */
+    private const CGROUP_CONTAINER_SEGMENT = '/^(?:docker|containerd|kubepods(?:(?:-[0-9a-z_]+)*\.slice)?|(?:docker|cri-containerd|crio|libpod)-[0-9a-f]{64}\.scope)$/';
+
+    /**
+     * A mount root (mountinfo field 4) that only a container is given, by
+     * the file a runtime bind-mounts into it from its state directory:
+     * - Docker: <data-root>/containers/<64 hex>/{hostname,hosts,resolv.conf},
+     *   wherever the data root is (or whichever filesystem holds it, so the
+     *   root may start at "/containers/"); nerdctl the same with one
+     *   namespace segment before the id (.../containers/default/<64 hex>/);
+     * - kubelet: /var/lib/kubelet/pods/<pod uid>/etc-hosts and
+     *   .../containers/<name>/<id> (the termination log), the UID a UUID or,
+     *   for a static pod, the 32-hex hash of its manifest; the root starts
+     *   at "/pods/" when /var/lib/kubelet is a filesystem of its own;
+     * - Podman and CRI-O: .../overlay-containers/<64 hex>/userdata/...
+     * A host's own mount table has none: a runtime makes these mounts in the
+     * container's mount namespace, and the host's mounts under the same
+     * directories (container shm, kubelet volumes and subPaths) have other
+     * roots.
+     */
+    private const MOUNT_ROOT_CONTAINER_SOURCE = '#/containers/(?:[^/]+/)?[0-9a-f]{64}/(?:hostname|hosts|resolv\.conf)$'
+        .'|/pods/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})/(?:etc-hosts$|containers/)'
+        .'|/overlay-containers/[0-9a-f]{64}/userdata/#';
+
+    /**
+     * An overlay layer directory of the "/" mount that sits in a container
+     * image store: Docker's <data-root>/overlay2, containerd's overlayfs
+     * snapshotter (also under k3s, and Docker's containerd image store), or
+     * containers/storage's overlay (Podman, CRI-O). The overlay roots of
+     * immutable hosts (composefs, live images) are elsewhere. Layer lists
+     * are ":"-separated, so a segment may follow ":" as well as "/".
+     */
+    private const OVERLAY_ROOT_CONTAINER_LAYER = '#(?:^|[/:])(?:docker/overlay2|io\.containerd\.snapshotter\.v1\.overlayfs|containers/storage/overlay)/#';
+
+    /**
      * Check if Laravel Vapor is installed/being used.
      *
      * Laravel Vapor uses serverless architecture (AWS Lambda) which is
@@ -100,42 +152,59 @@ class PlatformDetector
     /**
      * Check if running inside a Docker container.
      *
-     * Detection methods:
-     * 1. /.dockerenv — created by Docker daemon in every container (most reliable)
-     * 2. /proc/self/cgroup — fallback for rootless Docker and some Kubernetes setups
+     * Despite the name, any OCI container counts: Docker, Podman, containerd
+     * (Kubernetes, k3s, nerdctl) and CRI-O. Detection order, first match wins:
+     * 1. /.dockerenv - created by the Docker daemon in every container
+     * 2. /run/.containerenv - created by Podman and Buildah in every container
+     * 3. /proc/self/cgroup - a cgroup path naming a container (see
+     *    CGROUP_CONTAINER_SEGMENT). A whole path segment must match, so a
+     *    host process in a unit such as docker.service, containerd.service
+     *    or docker-cleanup.service is not taken for a container.
+     * 4. /proc/self/mountinfo - for cgroup v2 with a private cgroup
+     *    namespace, where the cgroup file reads only "0::/" (#123). A
+     *    container's mount table names its runtime's state directories: the
+     *    files bind-mounted into it (MOUNT_ROOT_CONTAINER_SOURCE) and the
+     *    image layers of its overlay root (OVERLAY_ROOT_CONTAINER_LAYER).
+     *
+     * Deliberately not signals: an overlay root by itself (immutable hosts -
+     * Fedora Atomic, ostree with composefs, live images - boot from one), and
+     * environment variables (any process can set them, and runtimes set none
+     * reliably).
      *
      * Note: Cloud implies Docker, but Docker does NOT imply Cloud. Use isLaravelCloud()
      * for Cloud-specific logic; use this only for checks that are genuinely
      * "not applicable inside any container" (e.g. OS-level hardening analyzers).
      *
-     * Both probes sit under '/', which open_basedir never allows, and there
+     * Every probe sits under '/', which open_basedir never allows, and there
      * each stat warns. They run quietly (QuietProbe::run()), so no host handler
      * sees the warning. A refused probe answers false, so the method answers
-     * from whatever it can see (#120).
+     * from whatever it can see (#120). The two files are read the same way,
+     * and only when they are regular files: a directory, a FIFO or a read
+     * refused past the stat gives no signal, and the read stops at
+     * PROC_FILE_READ_LIMIT (see readProcFile()).
      *
-     * @param  string  $dockerEnvPath  Override for testing (default: /.dockerenv)
-     * @param  string  $cgroupPath     Override for testing (default: /proc/self/cgroup)
+     * @param  string  $dockerEnvPath     Override for testing (default: /.dockerenv)
+     * @param  string  $cgroupPath        Override for testing (default: /proc/self/cgroup)
+     * @param  string  $containerEnvPath  Override for testing (default: /run/.containerenv)
+     * @param  string  $mountInfoPath     Override for testing (default: /proc/self/mountinfo)
      */
     public static function isDocker(
         string $dockerEnvPath = '/.dockerenv',
         string $cgroupPath = '/proc/self/cgroup',
+        string $containerEnvPath = '/run/.containerenv',
+        string $mountInfoPath = '/proc/self/mountinfo',
     ): bool {
-        // Docker daemon creates this file in every container
-        if (QuietProbe::run(static fn (): bool => file_exists($dockerEnvPath))) {
-            return true;
-        }
-
-        // Fallback: cgroup inspection (Linux only)
-        if (QuietProbe::run(static fn (): bool => is_readable($cgroupPath))) {
-            $cgroup = file_get_contents($cgroupPath);
-            if ($cgroup !== false) {
-                return str_contains($cgroup, 'docker')
-                    || str_contains($cgroup, 'kubepods')
-                    || str_contains($cgroup, 'containerd');
+        foreach ([$dockerEnvPath, $containerEnvPath] as $marker) {
+            if (QuietProbe::run(static fn (): bool => file_exists($marker))) {
+                return true;
             }
         }
 
-        return false;
+        if (self::cgroupNamesContainer(self::readProcFile($cgroupPath) ?? '')) {
+            return true;
+        }
+
+        return self::mountInfoNamesContainer(self::readProcFile($mountInfoPath) ?? '');
     }
 
     /**
@@ -152,5 +221,114 @@ class PlatformDetector
     public static function isLaravelCloud(): bool
     {
         return getenv('LARAVEL_CLOUD') === '1';
+    }
+
+    /**
+     * Whether a line of /proc/self/cgroup ("<id>:<controllers>:<path>")
+     * has a path with a segment naming a container.
+     */
+    private static function cgroupNamesContainer(string $cgroup): bool
+    {
+        foreach (explode("\n", $cgroup) as $line) {
+            $fields = explode(':', $line, 3);
+
+            if (count($fields) === 3 && preg_grep(self::CGROUP_CONTAINER_SEGMENT, explode('/', $fields[2])) !== []) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a line of /proc/self/mountinfo shows a mount only a container
+     * has: a mount whose root (field 4) is a file a runtime bind-mounts into
+     * its containers, or a "/" mount whose overlay layers (lowerdir,
+     * lowerdir+ or upperdir in the super options) sit in a runtime's image
+     * store.
+     *
+     * Per proc(5) the fields are separated by single spaces, a variable
+     * number of optional fields ends at a lone "-", and three fields follow
+     * it: filesystem type, source and super options. A space, tab, newline
+     * or backslash in a field is written as an octal escape (\040, \011,
+     * \012, \134), as is a comma in an overlay layer path (\054), so each
+     * field - and each super option, once split at its commas - is decoded
+     * after splitting. A line of any other shape is skipped.
+     */
+    private static function mountInfoNamesContainer(string $mountInfo): bool
+    {
+        foreach (explode("\n", $mountInfo) as $line) {
+            $fields = explode(' ', $line);
+            // The separator follows the six fixed fields and any optional ones.
+            $separator = array_search('-', array_slice($fields, 6), true);
+
+            if ($separator === false || ! isset($fields[$separator + 9])) {
+                continue;
+            }
+
+            if (preg_match(self::MOUNT_ROOT_CONTAINER_SOURCE, self::decodeMountField($fields[3])) === 1) {
+                return true;
+            }
+
+            if (self::decodeMountField($fields[4]) !== '/') {
+                continue;
+            }
+
+            foreach (explode(',', $fields[$separator + 9]) as $option) {
+                [$key, $value] = explode('=', $option, 2) + [1 => ''];
+
+                if (in_array($key, ['lowerdir', 'lowerdir+', 'upperdir'], true)
+                    && preg_match(self::OVERLAY_ROOT_CONTAINER_LAYER, self::decodeMountField($value)) === 1) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * $field with mountinfo's octal escapes (a backslash and three octal
+     * digits) decoded.
+     */
+    private static function decodeMountField(string $field): string
+    {
+        return preg_replace_callback(
+            '/\x5C([0-7]{3})/',
+            static fn (array $match): string => chr((int) octdec($match[1]) & 0xFF),
+            $field,
+        ) ?? $field;
+    }
+
+    /**
+     * The whole lines in the first PROC_FILE_READ_LIMIT bytes of $path, or
+     * null when it is no regular file or cannot be read.
+     *
+     * Fenced like the stats in isDocker(): a host handler may throw on any
+     * warning, and a read refused past the stat (open_basedir) or of a
+     * directory warns. Only a regular file (is_file() follows symlinks) is
+     * read: opening a FIFO blocks until a writer comes, and a device such
+     * as /dev/zero never ends. One byte past the limit is read, so a line
+     * ending exactly at the limit is kept whole; any line the limit cuts in
+     * two is dropped rather than read as its first bytes (a cut
+     * "/docker-cleanup.service" would read as "/docker").
+     */
+    private static function readProcFile(string $path): ?string
+    {
+        if (! QuietProbe::run(static fn (): bool => is_file($path))) {
+            return null;
+        }
+
+        $content = QuietProbe::run(static fn (): string|false => file_get_contents($path, false, null, 0, self::PROC_FILE_READ_LIMIT + 1));
+
+        if ($content === false) {
+            return null;
+        }
+
+        if (strlen($content) > self::PROC_FILE_READ_LIMIT) {
+            $content = substr($content, 0, (int) strrpos($content, "\n"));
+        }
+
+        return $content;
     }
 }
