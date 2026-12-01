@@ -203,16 +203,45 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     private array $typedRoots = [];
 
     /**
-     * Each exclude pattern the latest walk respelled to its on-disk names
-     * (#113), compiled like $compiledExcludePatterns and matched beside
-     * them, so 'App/Http/*' still applies when the entry is typed 'app'.
-     * Only a pattern whose respelling differs is kept, so the common case
-     * adds no per-file work. Walk-derived like $typedRoots, and cleared on
-     * the same reconfigurations, setExcludePatterns() included.
+     * Each exclude pattern respelled to its on-disk names
+     * (#113), or written through another spelling of the base rewritten
+     * under the base as stored (patternUnderBase(), #132), compiled like
+     * $compiledExcludePatterns and matched beside them, so 'App/Http/*'
+     * still applies when the entry is typed 'app'.
+     * Only a pattern whose new reading differs is kept, so the common case
+     * adds no per-file work. Computed by excludeReadings() - by each walk,
+     * or by isExcludedPath() on the first judgement since a setter when no
+     * walk has run - and cleared by setBasePath(), setPaths() and
+     * setExcludePatterns().
      *
      * @var list<string>
      */
     private array $respelledExcludePatterns = [];
+
+    /**
+     * Each exclude pattern with a leading '/' read
+     * project-relative (projectRelativePattern(), #131), respelled
+     * (onDiskPattern()) and compiled bare: '/app/Http/*' as 'app/Http/*'.
+     * Matched against the relative path only, never the pathname, so under
+     * the relative base 'p' it does not also cover the pathname
+     * 'p/app/Http/...' of '<base>/app/Http' one level up, nor, written
+     * under the base, the relative path of '<base>/p/app/Http/...' one
+     * level down; and it applies on Windows, whose pathnames the iterator
+     * separates with '\'. Computed and cleared with
+     * $respelledExcludePatterns.
+     *
+     * @var list<string>
+     */
+    private array $projectRelativeExcludePatterns = [];
+
+    /**
+     * Whether $respelledExcludePatterns and $projectRelativeExcludePatterns
+     * hold the readings of the current configuration (excludeReadings()).
+     * Every setter that clears them clears this too, so isExcludedPath()
+     * computes them once, lazily, for a consumer that judges files with no
+     * walk, and never per file.
+     */
+    private bool $excludeReadingsComputed = false;
 
     /**
      * Set the base path.
@@ -228,6 +257,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         $this->basePath = rtrim($path, '/\\');
         $this->typedRoots = [];
         $this->respelledExcludePatterns = [];
+        $this->projectRelativeExcludePatterns = [];
+        $this->excludeReadingsComputed = false;
 
         return $this;
     }
@@ -242,6 +273,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         $this->paths = $paths;
         $this->typedRoots = [];
         $this->respelledExcludePatterns = [];
+        $this->projectRelativeExcludePatterns = [];
+        $this->excludeReadingsComputed = false;
 
         return $this;
     }
@@ -249,16 +282,64 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     /**
      * Set exclude patterns.
      *
+     * Each pattern is compiled as written and, where it holds a '.'
+     * segment, without it too (excludeSpellings(), #172), so './routes/*'
+     * also reads as 'routes/*', as the entry './routes' reads as 'routes'.
+     * $excludePatterns keeps them as written.
+     *
      * @param array<string> $patterns
      */
     public function setExcludePatterns(array $patterns): static
     {
+        $sources = array_merge(...array_map(self::excludeSpellings(...), array_values($patterns)));
         $this->excludePatterns = $patterns;
-        $this->compiledExcludePatterns = array_map(self::compileExcludePattern(...), $patterns);
-        $this->compiledExcludeSources = $patterns;
+        $this->compiledExcludePatterns = array_map(self::compileExcludePattern(...), $sources);
+        $this->compiledExcludeSources = $sources;
         $this->respelledExcludePatterns = [];
+        $this->projectRelativeExcludePatterns = [];
+        $this->excludeReadingsComputed = false;
 
         return $this;
+    }
+
+    /**
+     * $pattern as written, then without its '.' segments where that differs
+     * (patternWithoutDotSegments(), #172): the spellings an exclude is
+     * matched in, by the walk and by matchesPattern() alike. The written one
+     * stays, because a base stored with a '.' segment ('.', './proj',
+     * '/srv/p/.') keeps it in every pathname, and only the pattern as
+     * written matches those.
+     *
+     * @return list<string>
+     */
+    private static function excludeSpellings(string $pattern): array
+    {
+        $plain = self::patternWithoutDotSegments($pattern);
+
+        return $plain === $pattern ? [$pattern] : [$pattern, $plain];
+    }
+
+    /**
+     * $pattern with its leading and inner '.' segments dropped (#172). The
+     * walk never yields an entry's part of a pathname holding one - every
+     * entry is cleaned first (normaliseEntry(), #84) - so './routes/*',
+     * 'app/./Http/*' and the '/./' of an absolute pattern matched nothing
+     * below the base. Leading '.' segments go with the '/' after them,
+     * inner ones with the '/' before them, the way PathHelper drops them
+     * from an entry. A '.' segment counts only with a '/' after it, so a
+     * trailing '/.' is kept: it names a directory, and dropped, a wildcard
+     * before it read as every file and 'app/P.php/.' as the file itself. A lone '.' is kept
+     * for the same reason, and so is a '.' followed by a newline, which is a
+     * name. '..', '.env' and '.*' are not '.' segments and are kept. Only '/' separates:
+     * in a glob on POSIX '\' is a filename byte, and the relative paths
+     * patterns are matched against use '/' on every platform. Pure string
+     * work, so it needs no walk; wildcards are kept as written.
+     */
+    private static function patternWithoutDotSegments(string $pattern): string
+    {
+        $pattern = (string) preg_replace('#^(?:\./+)+#', '', $pattern);
+
+        return (string) preg_replace('#/\.(?=/)#', '', $pattern);
     }
 
     /**
@@ -374,6 +455,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         $this->normalForms = [];
         $this->typedRoots = [];
         $this->respelledExcludePatterns = [];
+        $this->projectRelativeExcludePatterns = [];
+        $this->excludeReadingsComputed = false;
         $track = count($paths) > 1;
         /** @var array<string, true> $yielded */
         $yielded = [];
@@ -480,7 +563,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * (scanRoot()), then respelled to its on-disk names (onDiskSpelling(),
      * #104), recording in $typedRoots the typed spelling of every root that
      * changed. Then each exclude pattern setExcludePatterns() compiled is
-     * respelled the same way
+     * read under the base as an entry is (patternUnderBase(), #132;
+     * projectRelativePattern(), #131, kept apart)
+     * and respelled the same way
      * (onDiskPattern(), #113), recording in $respelledExcludePatterns every
      * one that changed, so 'App/Http/*' applies to an entry typed 'app' as
      * it does to one typed 'App'. The patterns come after the entries, on
@@ -515,10 +600,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      */
     private function resolveRoots(string $basePath, array $entries): array
     {
-        $roots = [];
-        set_error_handler(static fn (): bool => true);
+        $roots = $this->fenced(function () use ($basePath, $entries): array {
+            $roots = [];
 
-        try {
             foreach ($entries as $entry) {
                 $typed = self::scanRoot($basePath, $entry);
                 $fullPath = $this->onDiskSpelling($basePath, $typed);
@@ -526,19 +610,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
                 $roots[] = [$entry, $fullPath];
             }
 
-            foreach ($this->compiledExcludeSources as $pattern) {
-                $respelled = $this->onDiskPattern($basePath, $pattern);
+            $this->excludeReadings($basePath);
 
-                if ($respelled !== $pattern) {
-                    $this->respelledExcludePatterns[] = self::compileExcludePattern($respelled);
-                }
-            }
-        } finally {
-            restore_error_handler();
-            $this->listings = [];
-            $this->unlistedSpellings = [];
-            $this->normalForms = [];
-        }
+            return $roots;
+        });
 
         // Every root is recorded above and the ones spelled as typed are
         // dropped here, rather than recording only the respelled ones: the
@@ -552,6 +627,93 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         $this->typedRoots = array_filter($this->typedRoots);
 
         return $roots;
+    }
+
+    /**
+     * $step's answer, run under the fence resolveRoots() describes: a
+     * temporary handler that swallows every warning, removed again however
+     * the step ends, with the directory listings it built released. Shared
+     * by the walk and by isExcludedPath()'s readings with no walk
+     * (ensureExcludeReadings()), so both probe the filesystem alike.
+     *
+     * @template T
+     *
+     * @param \Closure(): T $step
+     *
+     * @return T
+     */
+    private function fenced(\Closure $step): mixed
+    {
+        set_error_handler(static fn (): bool => true);
+
+        try {
+            return $step();
+        } finally {
+            restore_error_handler();
+            $this->listings = [];
+            $this->unlistedSpellings = [];
+            $this->normalForms = [];
+        }
+    }
+
+    /**
+     * Compute the readings of every exclude pattern setExcludePatterns()
+     * compiled: each one read under the base as an entry is
+     * (patternUnderBase(), #132) and respelled to its on-disk names
+     * (onDiskPattern(), #113), kept in $respelledExcludePatterns where that
+     * changed it; and, for one with a leading '/' that names something
+     * under the base, its bare project-relative reading
+     * (projectRelativePattern(), #131), respelled the same way, in
+     * $projectRelativeExcludePatterns. Both, not either: a pattern can name
+     * something both under the base and as written. Only under fenced().
+     */
+    private function excludeReadings(string $basePath): void
+    {
+        $this->respelledExcludePatterns = [];
+        $this->projectRelativeExcludePatterns = [];
+
+        foreach ($this->compiledExcludeSources as $pattern) {
+            $respelled = $this->onDiskPattern($basePath, self::patternUnderBase($basePath, $pattern));
+
+            if ($respelled !== $pattern) {
+                $this->respelledExcludePatterns[] = self::compileExcludePattern($respelled);
+            }
+
+            $relative = self::projectRelativePattern($basePath, $pattern);
+
+            if ($relative !== null) {
+                $this->projectRelativeExcludePatterns[] = self::compileExcludePattern($this->onDiskPattern($basePath, $relative));
+            }
+        }
+
+        $this->excludeReadingsComputed = true;
+    }
+
+    /**
+     * The readings excludeReadings() computes, for isExcludedPath() when no
+     * walk has computed them since the last setter: a consumer that judges
+     * files of its own (JavaScript, Blade) with no walk, or after
+     * reconfiguring, still gets '/app/Http/*' and an absolute pattern
+     * through a link to the base. Once per configuration, never per file.
+     * The base is resolved outside the fence: getBasePath() may be
+     * overridden, and a subclass's warnings must reach the host's handler.
+     * The walk recomputes them itself, after its entries are spelled
+     * (resolveRoots()).
+     *
+     * The readings count as computed before they are attempted, so one
+     * that throws - a base on a stream wrapper whose url_stat() throws -
+     * propagates from the first judgement, as a walk over that base throws,
+     * and is not attempted again, a stat per file, until a setter asks.
+     */
+    private function ensureExcludeReadings(): void
+    {
+        if ($this->excludeReadingsComputed) {
+            return;
+        }
+
+        $this->excludeReadingsComputed = true;
+        $basePath = $this->getBasePath();
+        $this->fenced(fn () => $this->excludeReadings($basePath));
     }
 
     /**
@@ -772,14 +934,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * A relative pattern is read under the base path. An absolute one is
      * read under it only when it starts with the base path exactly as
      * stored and a '/', and only the part after that is respelled; the base
-     * part is kept byte for byte. Anything else comes back as written: a
-     * miscased spelling of the base, a link to it, or an absolute pattern
-     * under a relative base. Reading those through remainderUnderBase(), as
-     * absolute entries are, wrote the respelling under the base as stored,
-     * where it could also match relative paths below it ('p/app/Http/*'
-     * under the relative base 'p' covered 'p/p/app/Http/...'), and on POSIX
-     * a '\' in the pattern or the base was read as a separator. So is
-     * whatever cannot be matched ('.', '..', a name that is not there).
+     * part is kept byte for byte. A miscased spelling of the base or a link
+     * to it has already been rewritten to the base as stored by then
+     * (patternUnderBase(), #132); anything else comes back as written, an
+     * absolute pattern under a relative base included. So is whatever
+     * cannot be matched ('..', a name that is not there).
      *
      * Each segment goes through probedSpelling(), as an entry's does, so a
      * directory is listed only for a segment mayBeSpelledOtherwise() says
@@ -788,17 +947,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * the volume does not fold its names, non-ASCII ones included (#114).
      * On a case-insensitive volume a lettered segment still lists its
      * directory, once per walk, for the reason onDiskSpelling() gives.
-     * Called only inside resolveRoots(), after the entries, for the reasons
-     * given there.
+     * Called only from excludeReadings(), under fenced(): by the walk after
+     * its entries, for the reasons resolveRoots() gives, or once per
+     * configuration with no walk (ensureExcludeReadings()).
      */
     private function onDiskPattern(string $basePath, string $pattern): string
     {
-        $literal = substr($pattern, 0, strcspn($pattern, '*?'));
-
-        if ($literal !== $pattern) {
-            $literal = substr($literal, 0, (int) strrpos($literal, '/'));
-        }
-
+        $literal = self::literalPrefix($pattern);
         $root = rtrim($basePath, '/\\');
         $absolute = str_starts_with($literal, '/');
 
@@ -823,6 +978,133 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         }
 
         return ($absolute ? $root.'/' : '').implode('/', $segments).substr($pattern, strlen($literal));
+    }
+
+    /**
+     * The part of $pattern a directory can be looked up for: everything
+     * before its first '*' or '?', cut back to the last '/' before it, or
+     * the whole pattern when it has no wildcard. '' when the first segment
+     * already holds one.
+     */
+    private static function literalPrefix(string $pattern): string
+    {
+        $literal = substr($pattern, 0, strcspn($pattern, '*?'));
+
+        if ($literal !== $pattern) {
+            $literal = substr($literal, 0, (int) strrpos($literal, '/'));
+        }
+
+        return $literal;
+    }
+
+    /**
+     * The part below the base of an exclude pattern with a leading '/', when
+     * it is read project-relative the way a configured path is (scanRoot(),
+     * #131), or null when it is not.
+     *
+     * A leading '/' on an entry means the project ('/app' walks
+     * '<base>/app'), but an exclude was only ever matched as written, so
+     * '/app/Http/*' covered no file below '<base>/app' beside the entry
+     * '/app' or 'app'. As for an entry, the string alone cannot decide:
+     * under a Docker-style base '/app', '/app/Http/*' may mean the base's
+     * own 'Http' directory. So it reads project-relative only when its
+     * literal prefix (literalPrefix()) joined onto the base names something,
+     * as scanRoot() lets the join win whenever it exists; otherwise it stays
+     * absolute exactly as before. With no literal prefix ('/*.php') there is
+     * nothing to look for, and it stays as written.
+     *
+     * resolveRoots() keeps the part it answers bare, in
+     * $projectRelativeExcludePatterns, matched against the relative path
+     * alone. Matched against the pathname too, 'x/a/*' under the relative
+     * base 'x' would also cover 'x/a/F.php', the base's own 'a' directory;
+     * written under the base as stored ('x/x/a/*'), it would also match the
+     * relative path of '<base>/x/x/a/...'. Kept bare, the base is never
+     * written into a pattern, so a '*' in it cannot act as a wildcard.
+     * Called only from excludeReadings(), under fenced(), whose handler
+     * swallows the warning open_basedir raises for a probe outside it (#106);
+     * file_exists() answers false for a NUL byte. One probe per pattern per
+     * walk, or per configuration with no walk (ensureExcludeReadings()),
+     * never per file, and none for a relative pattern, so the stock
+     * excludes cost nothing.
+     */
+    private static function projectRelativePattern(string $basePath, string $pattern): ?string
+    {
+        $literal = self::literalPrefix($pattern);
+        $joined = PathHelper::join($basePath, $literal);
+
+        if (! str_starts_with($literal, '/') || $joined === PathHelper::join($basePath, '') || ! @file_exists($joined)) {
+            return null;
+        }
+
+        return ltrim($pattern, '/');
+    }
+
+    /**
+     * An absolute exclude pattern written through another spelling of the
+     * base (#132), rewritten under the base as stored, for the walk to match
+     * beside the pattern as written. Anything else comes back unchanged.
+     *
+     * '<T>/PROJ/app/Http/*' under the base '<T>/proj' on a case-insensitive
+     * volume, the reverse, or '<T>/projlink/app/Http/*' through a link to
+     * it. The prefixes of the literal prefix (literalPrefix()), cut at '/',
+     * are tried shortest
+     * first, and the first that is the base by realpath() or by device and
+     * inode (sameDirectory(), as remainderUnderBase() finds an absolute
+     * entry's base) is replaced by the base as stored, the rest of the
+     * pattern kept byte for byte, wildcard tail included. One whose rest
+     * holds a '..' segment does not end the search: '<T>/projlink/../proj'
+     * is tried next. This is deliberately not remainderUnderBase(), which
+     * the patterns were once routed through and which review reverted: it
+     * normalises its remainder and splits on '\' as well, and in a glob on
+     * POSIX '\' is a filename byte, so 'projlink\app/*' was read as below the
+     * link; and under a relative base it claimed patterns the walk's
+     * relative paths could then match one level too deep ('p/app/Http/*'
+     * under the base 'p' covered 'p/p/app/Http/...'). So only '/' separates,
+     * and a relative base - or a Windows one, whose absolute patterns
+     * start with a drive letter onDiskPattern() does not read either - is
+     * left alone. So is a base holding '*' or '?': written into the
+     * pattern it would match as a wildcard ('<T>/p*q/app/Http/*' covering
+     * '<T>/p*q/sub/q/app/Http/...'), and a glob here has no escape. A
+     * pattern already starting with the base as stored needs none of this.
+     *
+     * Called only from excludeReadings(), under fenced(), whose handler
+     * swallows every warning the probes raise - open_basedir refuses a realpath() outside
+     * it, the base's own included (#106) - so a refused probe answers false
+     * and the pattern stays as written. realpath() throws for a NUL byte
+     * rather than warn (#105), so such a pattern or base never reaches it.
+     * Once per pattern per walk, or per configuration with no walk
+     * (ensureExcludeReadings()), never per file, and no probe at all for a
+     * relative pattern.
+     */
+    private static function patternUnderBase(string $basePath, string $pattern): string
+    {
+        $literal = self::literalPrefix($pattern);
+        $root = rtrim($basePath, '/\\');
+
+        if (! str_starts_with($literal, '/') || ! str_starts_with($root, '/') || str_starts_with($literal.'/', $root.'/') || strpbrk($root, '*?') !== false
+            || str_contains($pattern, "\0") || str_contains($root, "\0")) {
+            return $pattern;
+        }
+
+        $realBase = @realpath($root);
+
+        if ($realBase === false) {
+            return $pattern;
+        }
+
+        preg_match_all('#/#', $literal, $separators, PREG_OFFSET_CAPTURE);
+
+        foreach ([...array_column($separators[0], 1), strlen($literal)] as $offset) {
+            $rest = substr($pattern, $offset);
+            $realPrefix = $offset > 0 ? @realpath(substr($pattern, 0, $offset)) : false;
+
+            if ($realPrefix !== false && ($realPrefix === $realBase || self::sameDirectory($realPrefix, $realBase))
+                && ! in_array('..', explode('/', $rest), true)) {
+                return $root.$rest;
+            }
+        }
+
+        return $pattern;
     }
 
     /**
@@ -1496,8 +1778,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * under a root reached by several entries is excluded by a pattern in any
      * of their spellings - they all name it.
      *
-     * The patterns are tried as written and, where the latest walk found
-     * their literal leading segments spelled otherwise on disk, as respelled
+     * The patterns are tried as written and, where their literal leading
+     * segments are found spelled otherwise on disk, as respelled
      * (#113): ['app'] beside 'App/Http/*' or 'app/HTTP/*' excludes the
      * 'app/Http/...' files too, and an NFC 'app/café/*' the NFD directory
      * the disk lists. Only the segments before the first wildcard are
@@ -1506,13 +1788,28 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * respelled pattern also keeps a missing or unreadable entry it covers
      * out of the records.
      *
-     * Both parts reflect the latest walk until setPaths() or setBasePath()
-     * is called, and the respelled patterns until setExcludePatterns() too;
-     * with no walk since, only the path as given and the patterns as
-     * written are tried.
+     * A pattern is matched without its '.' segments, so './vendor/*' is
+     * 'vendor/*' (#172). Each pattern with a leading '/' is also read the way a configured path is read - as
+     * project-relative where its literal prefix exists under the base, #131,
+     * matched against the relative path only - and an absolute one written
+     * through another spelling of the base under the base as stored (#132);
+     * both readings are matched beside the respellings, through the same
+     * records. Under the base '.' the relative path is also tried without
+     * its leading './'.
+     *
+     * The typed spellings reflect the latest walk until setPaths() or
+     * setBasePath() is called; with no walk since, only the path as given
+     * is tried. The pattern readings do not need a walk: each walk
+     * computes them, and when none has since the last setter the first
+     * call here does, once (ensureExcludeReadings()), under the walk's
+     * warning fence. So a consumer judging files of its own gets
+     * '/app/Http/*', 'App/Http/*' and a pattern through a link to the base
+     * on a fresh instance too.
      */
     protected function isExcludedPath(string $path): bool
     {
+        $this->ensureExcludeReadings();
+
         foreach ([$path, ...$this->typedSpellings($path)] as $spelling) {
             if ($this->matchesExcludePattern(ltrim($this->getRelativePath($spelling), '/'), $spelling)) {
                 return true;
@@ -1548,15 +1845,32 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     }
 
     /**
-     * Match the compiled exclude patterns, and the latest walk's on-disk
-     * respellings of them (#113), against both spellings of a path, the
-     * relative one and the absolute one, as shouldAnalyzeFile() explains.
+     * Match the compiled exclude patterns, and their on-disk respellings
+     * (#113, #132), against both spellings of a path, the
+     * relative one and the absolute one, as shouldAnalyzeFile() explains;
+     * and their project-relative readings (#131) against the relative
+     * one only ($projectRelativeExcludePatterns says why).
+     *
+     * Under the base '.' (or './') relativeTo() takes the base for none and
+     * answers the pathname itself, './app/Http/H.php', which no relative
+     * pattern matched. Reported paths keep that spelling, so the leading
+     * './' is dropped here only, and only for a path that has one, so the
+     * common case does no extra work; './app/Http/*' still matches the
+     * path as answered.
      */
     private function matchesExcludePattern(string $relativePath, string $path): bool
     {
-        foreach ([$this->compiledExcludePatterns, $this->respelledExcludePatterns] as $patterns) {
-            foreach ($patterns as $regex) {
-                if (preg_match($regex, $relativePath) === 1 || preg_match($regex, $path) === 1) {
+        $relativePaths = self::relativeSpellings($relativePath);
+
+        foreach ([...$this->compiledExcludePatterns, ...$this->respelledExcludePatterns] as $regex) {
+            if (preg_match($regex, $path) === 1) {
+                return true;
+            }
+        }
+
+        foreach ([...$this->compiledExcludePatterns, ...$this->respelledExcludePatterns, ...$this->projectRelativeExcludePatterns] as $regex) {
+            foreach ($relativePaths as $relative) {
+                if (preg_match($regex, $relative) === 1) {
                     return true;
                 }
             }
@@ -1811,15 +2125,45 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     }
 
     /**
-     * Check if path matches a glob pattern.
+     * Check if path matches a glob pattern: the glob-to-regex
+     * setExcludePatterns() compiles (compileExcludePattern()), tried in
+     * each spelling an exclude is matched in (excludeSpellings()) - as
+     * written and without its '.' segments (#172) - so a consumer that runs
+     * the raw exclude patterns through here agrees with shouldAnalyzeFile().
+     * Under the base '.' the path is also tried without its leading './'
+     * (relativeSpellings()), as the walk tries it. String work only: it is
+     * given no base, so the filesystem readings isExcludedPath() adds (a
+     * leading '/', another spelling of the base, the on-disk case: #131,
+     * #132, #113) are not tried here; a consumer that needs them should
+     * ask isExcludedPath() with the file's pathname.
      */
     protected function matchesPattern(string $path, string $pattern): bool
     {
-        // Convert glob pattern to regex
-        $pattern = preg_quote($pattern, '#');
-        $pattern = str_replace(['\*', '\?'], ['.*', '.'], $pattern);
+        foreach (self::excludeSpellings($pattern) as $spelling) {
+            foreach (self::relativeSpellings($path) as $relative) {
+                if (preg_match(self::compileExcludePattern($spelling), $relative) === 1) {
+                    return true;
+                }
+            }
+        }
 
-        return (bool) preg_match("#^{$pattern}$#", $path);
+        return false;
+    }
+
+    /**
+     * The spellings a relative path is matched in: as given, and, for one
+     * starting './', without its leading '.' segments. Under the base '.'
+     * (or './') relativeTo() takes the base for none and answers the
+     * pathname itself, './app/Http/H.php', which no relative pattern
+     * matched. Reported paths keep that spelling, so it is dropped for
+     * matching only, and only for a path that has one, so the common case
+     * does no extra work; './app/Http/*' still matches the path as given.
+     *
+     * @return list<string>
+     */
+    private static function relativeSpellings(string $path): array
+    {
+        return str_starts_with($path, './') ? [$path, self::patternWithoutDotSegments($path)] : [$path];
     }
 
     /**
