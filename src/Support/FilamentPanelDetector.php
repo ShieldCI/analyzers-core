@@ -52,6 +52,10 @@ final class FilamentPanelDetector
 
     /**
      * Whether Filament is installed, a panel provider exists, and one is registered.
+     *
+     * A base or app/Providers this process may not look at - outside open_basedir, or a link
+     * out of it - reads as having no panel provider, and is asked quietly so a host handler
+     * that throws on warnings gets false rather than an exception (#124).
      */
     public function isConfigured(string $basePath): bool
     {
@@ -61,7 +65,7 @@ final class FilamentPanelDetector
 
         $providersBaseDir = $basePath.DIRECTORY_SEPARATOR.'app'.DIRECTORY_SEPARATOR.'Providers';
 
-        if (! is_dir($providersBaseDir)) {
+        if (! QuietProbe::run(static fn (): bool => is_dir($providersBaseDir))) {
             return false;
         }
 
@@ -99,15 +103,21 @@ final class FilamentPanelDetector
      * outside the application -- with two exceptions, which mayEnter() states. A linked file is
      * read wherever it points, since one file costs one read. A directory that cannot be listed
      * is skipped, under a handler that swallows the warning so a host handler that throws on every
-     * warning cannot turn one locked directory into no verdict at all.
+     * warning cannot turn one locked directory into no verdict at all. The project and app/ are
+     * resolved under the same handler. open_basedir can allow app/Providers and refuse the
+     * directories above it: app/'s real path is then the parent of app/Providers' and the
+     * project's the parent of app/'s, but only where is_link() proves the step is no link. One
+     * that may be a link - is_link() is refused for a target open_basedir does not allow -
+     * leaves the path unresolved. An unresolved project is compared as spelled for the
+     * ancestor checks, but discounts no location of its own: mayEnter() then refuses any
+     * directory with a vendor or node_modules segment anywhere in its real path. So a link into
+     * vendor/ is refused as it is without open_basedir, and a project that itself lives under
+     * vendor/ is walked only where its real path can be had (#124).
      *
      * @return list<string>
      */
     private static function phpFilesUnder(string $directory, string $basePath): array
     {
-        $project = self::comparable(realpath($basePath) ?: $basePath);
-        $app = self::comparable(realpath($basePath.DIRECTORY_SEPARATOR.'app') ?: $basePath.DIRECTORY_SEPARATOR.'app');
-        $start = self::comparable(realpath($directory) ?: $directory);
         /** @var array<string, string> $files */
         $files = [];
         $visited = [];
@@ -115,7 +125,29 @@ final class FilamentPanelDetector
         set_error_handler(static fn (): bool => true);
 
         try {
-            self::collectPhpFiles($directory, $project, $app, $start, $visited, $files);
+            $appDirectory = $basePath.DIRECTORY_SEPARATOR.'app';
+            $realStart = realpath($directory);
+            $realApp = realpath($appDirectory);
+            $realProject = realpath($basePath);
+
+            // open_basedir can refuse the base, or app/ too, while allowing app/Providers. A real
+            // path is then read off the one below it, but only across a step proven not to be a
+            // link: taking a link's target for the project would let it into vendor/.
+            if ($realApp === false && $realStart !== false && self::isNotLink($directory)) {
+                $realApp = dirname($realStart);
+            }
+
+            if ($realProject === false && $realApp !== false && self::isNotLink($appDirectory)) {
+                $realProject = dirname($realApp);
+            }
+
+            $project = self::comparable($realProject ?: $basePath);
+            $app = self::comparable($realApp ?: $appDirectory);
+            $start = self::comparable($realStart ?: $directory);
+            // Only a real project path has a location of its own to discount; '' shares none
+            $owned = $realProject !== false ? $project : '';
+
+            self::collectPhpFiles($directory, $project, $owned, $app, $start, $visited, $files);
         } finally {
             restore_error_handler();
         }
@@ -127,17 +159,29 @@ final class FilamentPanelDetector
     }
 
     /**
+     * Whether $path is proven not to be a link. is_link() answers only for a path whose target
+     * open_basedir allows; a refused answer warns, and counts as a possible link.
+     */
+    private static function isNotLink(string $path): bool
+    {
+        $isLink = QuietProbe::run(static fn (): bool => is_link($path), $warnings);
+
+        return ! $isLink && $warnings === [];
+    }
+
+    /**
      * @param  string  $project  The project's real path, as comparable() spells it.
+     * @param  string  $owned  The project's real path when it is known, '' when it is not.
      * @param  string  $app  The real path of the project's app/, as comparable() spells it.
      * @param  string  $start  The real path the walk started from, as comparable() spells it.
      * @param  array<string, true>  $visited  Real paths of the directories already entered.
      * @param  array<string, string>  $files  Real path => the spelling it was first reached by.
      */
-    private static function collectPhpFiles(string $directory, string $project, string $app, string $start, array &$visited, array &$files): void
+    private static function collectPhpFiles(string $directory, string $project, string $owned, string $app, string $start, array &$visited, array &$files): void
     {
         $realDirectory = realpath($directory);
 
-        if ($realDirectory === false || isset($visited[$realDirectory]) || ! self::mayEnter($directory, $realDirectory, $project, $app, $start)) {
+        if ($realDirectory === false || isset($visited[$realDirectory]) || ! self::mayEnter($directory, $realDirectory, $project, $owned, $app, $start)) {
             return;
         }
 
@@ -157,7 +201,7 @@ final class FilamentPanelDetector
             $path = $directory.DIRECTORY_SEPARATOR.$entry;
 
             if (is_dir($path)) {
-                self::collectPhpFiles($path, $project, $app, $start, $visited, $files);
+                self::collectPhpFiles($path, $project, $owned, $app, $start, $visited, $files);
 
                 continue;
             }
@@ -182,16 +226,19 @@ final class FilamentPanelDetector
      *
      * Not if it sits in vendor/ or node_modules/ either: dependencies are someone else's panels
      * and a great many files. The leading segments a directory shares with the project's own
-     * path do not count, so a project checked out inside someone's vendor/ is still walked, and
-     * so are panels kept beside it there; whatever the directory adds below that shared prefix
-     * does count. The name the directory was reached by counts too, so a link called vendor is
-     * refused wherever it points.
+     * real path ($owned) do not count, so a project checked out inside someone's vendor/ is still
+     * walked, and so are panels kept beside it there; whatever the directory adds below that
+     * shared prefix does count. When the project's real path is unknown ($owned is '') nothing
+     * is shared: every vendor or node_modules segment of the real directory counts, since a
+     * spelling could hide the project's own vendor/ behind a vendor/ of its own (#124). The name
+     * the directory was reached by counts too, so a link called vendor is refused wherever it
+     * points.
      *
      * Both comparisons ignore case, since realpath() keeps whatever case it was given on a
      * case-insensitive filesystem. On a case-sensitive one that refuses a directory differing
      * from the project only in case, which is a cost worth paying.
      */
-    private static function mayEnter(string $directory, string $realDirectory, string $project, string $app, string $start): bool
+    private static function mayEnter(string $directory, string $realDirectory, string $project, string $owned, string $app, string $start): bool
     {
         $real = self::comparable($realDirectory);
 
@@ -201,10 +248,10 @@ final class FilamentPanelDetector
         }
 
         $segments = explode(DIRECTORY_SEPARATOR, $real);
-        $projectSegments = explode(DIRECTORY_SEPARATOR, $project);
+        $ownedSegments = explode(DIRECTORY_SEPARATOR, $owned);
         $shared = 0;
 
-        while (isset($segments[$shared], $projectSegments[$shared]) && $segments[$shared] === $projectSegments[$shared]) {
+        while (isset($segments[$shared], $ownedSegments[$shared]) && $segments[$shared] === $ownedSegments[$shared]) {
             $shared++;
         }
 

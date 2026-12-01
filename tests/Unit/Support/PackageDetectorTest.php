@@ -10,10 +10,14 @@ use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\Support\FilamentPanelDetector;
 use ShieldCI\AnalyzersCore\Support\PackageDetector;
 use ShieldCI\AnalyzersCore\Tests\Support\CreatesTestApplication;
+use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
+use ShieldCI\AnalyzersCore\Tests\Support\RefusesReadsUnderStrictHandler;
 
 class PackageDetectorTest extends TestCase
 {
     use CreatesTestApplication;
+    use EvaluatesUnderOpenBasedir;
+    use RefusesReadsUnderStrictHandler;
 
     protected function setUp(): void
     {
@@ -1568,5 +1572,302 @@ LOCK);
         unlink($this->testDir.DIRECTORY_SEPARATOR.'composer.lock');
 
         $this->assertSame('1.0.0', PackageDetector::installedVersion('laravel/nova', $this->testDir));
+    }
+
+    // =================================================================
+    // Files it may not read (#124, #137)
+    // =================================================================
+
+    /**
+     * A base path outside open_basedir is one the detector cannot read: every call answers as
+     * it does for a missing composer.lock or provider file, instead of letting the refusal reach
+     * a host handler that throws on warnings (#124). The same application inside open_basedir
+     * still answers true.
+     */
+    public function test_detectors_answer_false_for_a_base_outside_open_basedir(): void
+    {
+        $root = $this->makeOpenBasedirFixture(self::configuredApplication('in/') + self::configuredApplication('out/'));
+
+        try {
+            $cases = [];
+            $expected = [];
+
+            foreach (['in' => 'true', 'out' => 'false'] as $side => $answer) {
+                foreach (self::detectorCalls(var_export($root . '/' . $side, true)) as $call => $expression) {
+                    $cases[$side . '-' . $call] = $expression;
+                    $expected[$side . '-' . $call] = $answer;
+                }
+            }
+
+            $expected['(printed)'] = '';
+
+            foreach (['laravel', 'strict'] as $handler) {
+                $this->assertSame($expected, $this->evaluateUnderOpenBasedir($cases, $handler, [$root . '/in']), $handler);
+            }
+        } finally {
+            PackageDetector::clearCache();
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * A file inside an allowed base that links out of open_basedir reads as missing (#124):
+     * the lock, bootstrap/providers.php, config/horizon.php and the Horizon provider each answer
+     * false under a handler that throws on every warning, where the same application with real
+     * files answers true.
+     */
+    public function test_detectors_answer_false_for_a_file_linking_out_of_open_basedir(): void
+    {
+        $linked = [
+            'lock' => 'composer.lock',
+            'providers' => 'bootstrap/providers.php',
+            'horizon-config' => 'config/horizon.php',
+            'horizon-provider' => 'app/Providers/HorizonServiceProvider.php',
+        ];
+        $files = self::configuredApplication('out/') + self::configuredApplication('in/control/');
+
+        foreach (array_keys($linked) as $base) {
+            $files += self::configuredApplication('in/' . $base . '/');
+        }
+
+        foreach ($linked as $base => $file) {
+            unset($files['in/' . $base . '/' . $file]);
+        }
+
+        $root = $this->makeOpenBasedirFixture($files);
+
+        try {
+            foreach ($linked as $base => $file) {
+                $link = $root . '/in/' . $base . '/' . $file;
+                is_dir(dirname($link)) || mkdir(dirname($link), 0777, true);
+                $this->assertTrue(symlink($root . '/out/' . $file, $link));
+            }
+
+            $d = '\\' . PackageDetector::class . '::';
+            $horizon = var_export('App\Providers\HorizonServiceProvider', true);
+            $cases = [];
+
+            foreach (['control', ...array_keys($linked)] as $base) {
+                $path = var_export($root . '/in/' . $base, true);
+                $cases += [
+                    $base . '-hasPackage' => "{$d}hasPackage('laravel/nova', {$path})",
+                    $base . '-isServiceProviderRegistered' => "{$d}isServiceProviderRegistered({$horizon}, {$path})",
+                    $base . '-isHorizonConfigured' => "{$d}isHorizonConfigured({$path})",
+                ];
+            }
+
+            $this->assertSame([
+                'control-hasPackage' => 'true',
+                'control-isServiceProviderRegistered' => 'true',
+                'control-isHorizonConfigured' => 'true',
+                'lock-hasPackage' => 'false',
+                'lock-isServiceProviderRegistered' => 'true',
+                'lock-isHorizonConfigured' => 'false',
+                'providers-hasPackage' => 'true',
+                'providers-isServiceProviderRegistered' => 'false',
+                'providers-isHorizonConfigured' => 'false',
+                'horizon-config-hasPackage' => 'true',
+                'horizon-config-isServiceProviderRegistered' => 'true',
+                'horizon-config-isHorizonConfigured' => 'false',
+                'horizon-provider-hasPackage' => 'true',
+                'horizon-provider-isServiceProviderRegistered' => 'true',
+                'horizon-provider-isHorizonConfigured' => 'false',
+                '(printed)' => '',
+            ], $this->evaluateUnderOpenBasedir($cases, 'strict', [$root . '/in']));
+        } finally {
+            PackageDetector::clearCache();
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * An unreadable composer.lock or bootstrap/providers.php reads as missing under a host
+     * handler that throws on every warning (#137); made readable again, each answers true.
+     */
+    public function test_detectors_answer_false_for_an_unreadable_lock_or_providers_file(): void
+    {
+        $this->skipWhenRoot();
+        $this->createComposerLock(['laravel/nova']);
+        $this->registerProviderInBootstrap('App\Providers\HorizonServiceProvider');
+        $lock = $this->testDir . '/composer.lock';
+        $providers = $this->testDir . '/bootstrap/providers.php';
+
+        try {
+            chmod($lock, 0000);
+            chmod($providers, 0000);
+
+            $answers = [
+                'hasNova' => $this->strictAnswer(fn (): bool => PackageDetector::hasNova($this->testDir)),
+                'isServiceProviderRegistered' => $this->strictAnswer(fn (): bool => PackageDetector::isServiceProviderRegistered('App\Providers\HorizonServiceProvider', $this->testDir)),
+            ];
+        } finally {
+            chmod($lock, 0644);
+            chmod($providers, 0644);
+            PackageDetector::clearCache();
+        }
+
+        $this->assertSame(['hasNova' => false, 'isServiceProviderRegistered' => false], $answers);
+        $this->assertTrue(PackageDetector::hasNova($this->testDir));
+        $this->assertTrue(PackageDetector::isServiceProviderRegistered('App\Providers\HorizonServiceProvider', $this->testDir));
+    }
+
+    /**
+     * A Horizon provider file that exists but cannot be read still counts as there, and its
+     * class falls back to the default App\Providers\HorizonServiceProvider (#137): registered
+     * under that name, Horizon is configured; registered under a custom namespace, which only
+     * reading the file could reveal, it is not. Readable, the custom namespace is found.
+     */
+    public function test_is_horizon_configured_keeps_the_default_class_for_an_unreadable_provider(): void
+    {
+        $this->skipWhenRoot();
+        $this->createComposerLock(['laravel/horizon']);
+        mkdir($this->testDir . '/config');
+        file_put_contents($this->testDir . '/config/horizon.php', "<?php\nreturn [];\n");
+        mkdir($this->testDir . '/app/Providers', 0755, true);
+        $provider = $this->testDir . '/app/Providers/HorizonServiceProvider.php';
+        file_put_contents($provider, "<?php\nnamespace Custom\\Providers;\nclass HorizonServiceProvider {}\n");
+        $configured = fn (): bool => PackageDetector::isHorizonConfigured($this->testDir);
+
+        try {
+            chmod($provider, 0000);
+
+            $this->registerProviderInBootstrap('App\Providers\HorizonServiceProvider');
+            $default = $this->strictAnswer($configured);
+
+            $this->registerProviderInBootstrap('Custom\Providers\HorizonServiceProvider');
+            $custom = $this->strictAnswer($configured);
+        } finally {
+            chmod($provider, 0644);
+            PackageDetector::clearCache();
+        }
+
+        $this->assertTrue($default);
+        $this->assertFalse($custom);
+        $this->assertTrue($configured());
+    }
+
+    /**
+     * A directory where composer.lock, bootstrap/providers.php or config/app.php should be
+     * reads as missing under a host handler that throws on every warning (#137). A
+     * bootstrap/providers.php directory still falls through to config/app.php.
+     */
+    public function test_detectors_answer_as_missing_for_a_directory_in_place_of_a_file(): void
+    {
+        $bootstrap = $this->testDir.'/bootstrap-dir';
+        $config = $this->testDir.'/config-dir';
+        mkdir($this->testDir.'/composer.lock');
+        mkdir($bootstrap.'/bootstrap/providers.php', 0755, true);
+        mkdir($config.'/config/app.php', 0755, true);
+        $registered = static fn (string $base): \Closure => static fn (): bool => PackageDetector::isServiceProviderRegistered('App\Providers\HorizonServiceProvider', $base);
+
+        $answers = [
+            'hasNova' => $this->strictAnswer(fn (): bool => PackageDetector::hasNova($this->testDir)),
+            'bootstrap/providers.php' => $this->strictAnswer($registered($bootstrap)),
+            'config/app.php' => $this->strictAnswer($registered($config)),
+        ];
+
+        $this->assertSame(['hasNova' => false, 'bootstrap/providers.php' => false, 'config/app.php' => false], $answers);
+
+        // A bootstrap/providers.php directory falls through to config/app.php
+        mkdir($bootstrap.'/config');
+        file_put_contents($bootstrap.'/config/app.php', "<?php\n\nreturn ['providers' => [App\\Providers\\HorizonServiceProvider::class]];\n");
+
+        $this->assertTrue($this->strictAnswer($registered($bootstrap)));
+    }
+
+    /**
+     * A FIFO where composer.lock, bootstrap/providers.php or the Horizon provider should be is
+     * not a file anyone can read, and is answered as one at once rather than blocking on a
+     * writer that never comes (#137). The Horizon provider still counts as there and falls
+     * back to the default class. Run in a child with a deadline, so a regression fails the
+     * test instead of hanging the suite.
+     */
+    public function test_detectors_answer_at_once_for_a_fifo_in_place_of_a_file(): void
+    {
+        if (! function_exists('posix_mkfifo')) {
+            $this->markTestSkipped('posix_mkfifo() is not available');
+        }
+
+        $fifos = [
+            'lock' => 'composer.lock',
+            'providers' => 'bootstrap/providers.php',
+            'horizon-provider' => 'app/Providers/HorizonServiceProvider.php',
+        ];
+        $files = [];
+
+        foreach ($fifos as $base => $file) {
+            $files += self::configuredApplication($base.'/');
+            unset($files[$base.'/'.$file]);
+        }
+
+        $root = $this->makeOpenBasedirFixture($files);
+
+        try {
+            foreach ($fifos as $base => $file) {
+                $fifo = $root.'/'.$base.'/'.$file;
+                is_dir(dirname($fifo)) || mkdir(dirname($fifo), 0777, true);
+                $this->assertTrue(posix_mkfifo($fifo, 0644));
+            }
+
+            $d = '\\'.PackageDetector::class.'::';
+            $horizon = var_export('App\Providers\HorizonServiceProvider', true);
+
+            $this->assertSame([
+                'lock-hasHorizon' => 'false',
+                'providers-isServiceProviderRegistered' => 'false',
+                'horizon-provider-isHorizonConfigured' => 'true',
+                '(printed)' => '',
+            ], $this->evaluateUnderOpenBasedir([
+                'lock-hasHorizon' => "{$d}hasHorizon(".var_export($root.'/lock', true).')',
+                'providers-isServiceProviderRegistered' => "{$d}isServiceProviderRegistered({$horizon}, ".var_export($root.'/providers', true).')',
+                'horizon-provider-isHorizonConfigured' => "{$d}isHorizonConfigured(".var_export($root.'/horizon-provider', true).')',
+            ], 'strict', [$root]));
+        } finally {
+            PackageDetector::clearCache();
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
+    /**
+     * What $call answers under a host handler that throws on every warning, or 'threw: ' and
+     * the message, so one call that throws does not hide what the next one answers.
+     *
+     * @param  \Closure(): bool  $call
+     */
+    private function strictAnswer(\Closure $call): bool|string
+    {
+        try {
+            return $this->underStrictHandlerWithRefusedReads($call);
+        } catch (\ErrorException $e) {
+            return 'threw: '.$e->getMessage();
+        }
+    }
+
+    private function skipWhenRoot(): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            $this->markTestSkipped('root reads a file whatever its permissions');
+        }
+    }
+
+    /**
+     * Each detector call asked of the base at $path, as an expression the open_basedir child
+     * evaluates.
+     *
+     * @return array<string, string>
+     */
+    private static function detectorCalls(string $path): array
+    {
+        $d = '\\' . PackageDetector::class . '::';
+        $horizon = var_export('App\Providers\HorizonServiceProvider', true);
+
+        return [
+            'isServiceProviderRegistered' => "{$d}isServiceProviderRegistered({$horizon}, {$path})",
+            'hasPackage' => "{$d}hasPackage('laravel/nova', {$path})",
+            'hasNova' => "{$d}hasNova({$path})",
+            'hasHorizon' => "{$d}hasHorizon({$path})",
+            'isHorizonConfigured' => "{$d}isHorizonConfigured({$path})",
+            'isFilamentConfigured' => "{$d}isFilamentConfigured({$path})",
+        ];
     }
 }

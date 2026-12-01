@@ -146,4 +146,46 @@ return [
 PHP;
         file_put_contents($configFile, $content);
     }
+
+    /**
+     * The files of an application with Nova, Horizon and a Filament panel installed and
+     * registered, each path prefixed with $prefix.
+     *
+     * @return array<string, string>
+     */
+    private static function configuredApplication(string $prefix): array
+    {
+        return [
+            $prefix . 'composer.lock' => (string) json_encode(['packages' => [
+                ['name' => 'laravel/nova', 'version' => '4.0.0'],
+                ['name' => 'laravel/horizon', 'version' => '5.0.0'],
+                ['name' => 'filament/filament', 'version' => '3.0.0'],
+            ], 'packages-dev' => []], JSON_UNESCAPED_SLASHES),
+            $prefix . 'bootstrap/providers.php' => <<<'PHP'
+                <?php
+
+                return [
+                    App\Providers\HorizonServiceProvider::class,
+                    App\Providers\Filament\AdminPanelProvider::class,
+                ];
+                PHP,
+            $prefix . 'config/horizon.php' => "<?php\n\nreturn [];\n",
+            $prefix . 'app/Providers/HorizonServiceProvider.php' => <<<'PHP'
+                <?php
+
+                namespace App\Providers;
+
+                class HorizonServiceProvider {}
+                PHP,
+            $prefix . 'app/Providers/Filament/AdminPanelProvider.php' => <<<'PHP'
+                <?php
+
+                namespace App\Providers\Filament;
+
+                use Filament\Panel\PanelProvider;
+
+                class AdminPanelProvider extends PanelProvider {}
+                PHP,
+        ];
+    }
 }
