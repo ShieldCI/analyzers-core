@@ -4532,16 +4532,20 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame([], $analyzer->getMissingPathsPublic());
     }
 
-    public function testAMiscasedSegmentAfterAWildcardIsLeftAsWritten(): void
+    public function testAMiscasedSegmentAfterAWildcardIsNotRespelledUpFront(): void
     {
-        // Out of scope: only the literal segments before the first wildcard
-        // are respelled, so 'HTTP' after '*' misses 'Http' whatever case the
-        // entry is typed in.
+        // Only the literal segments before the first wildcard are respelled:
+        // 'HTTP' after '*' names no one directory. It is folded per file at
+        // match time instead (#133), so on a case-sensitive volume, where
+        // 'HTTP' is not 'Http', nothing changes.
         $respelled = new \ReflectionProperty(AbstractFileAnalyzer::class, 'respelledExcludePatterns');
         $analyzer = $this->caseAnalyzer(['app']);
         $analyzer->setExcludePatterns(['*/HTTP/*']);
 
-        $this->assertSame($this->overlapExpected(), $this->sortedPhpFiles($analyzer));
+        $this->assertSame(
+            $this->isCaseInsensitiveFilesystem() ? [$this->overlapExpected()[1]] : $this->overlapExpected(),
+            $this->sortedPhpFiles($analyzer)
+        );
         $this->assertSame([], $respelled->getValue($analyzer));
     }
 
@@ -6392,6 +6396,416 @@ class AbstractFileAnalyzerTest extends TestCase
     }
 
     // =========================================================================
+    // A miscased literal after a wildcard - ShieldCI/analyzers-core#133
+    //
+    // Only the literal prefix of an exclude, before its first '*' or '?',
+    // was respelled to the on-disk names (#113); the rest was matched byte
+    // for byte, so on a case-insensitive volume '*/HTTP/*' still yielded
+    // app/Http/H.php while 'app/HTTP/*' excluded it.
+    // =========================================================================
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function wildcardCasePatterns(): array
+    {
+        return [
+            'upper case after a star' => ['*/HTTP/*'],
+            'lower case after a star' => ['*/http/*'],
+            'the file name after a star' => ['app/*/H.PHP'],
+            'a directory and file after a star' => ['*/HTTP/H.php'],
+            'after a question mark' => ['?pp/HTTP/*'],
+        ];
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function wildcardCaseControls(): array
+    {
+        return [
+            'cased as on disk' => ['*/Http/*'],
+            'a miscased prefix' => ['APP/HTTP/*'],
+            'a miscased segment in the prefix' => ['app/HTTP/*'],
+        ];
+    }
+
+    #[DataProvider('wildcardCasePatterns')]
+    #[DataProvider('wildcardCaseControls')]
+    public function testAMiscasedLiteralAfterAWildcardApplies(string $pattern): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $analyzer = $this->wildcardCaseAnalyzer();
+        $analyzer->setExcludePatterns([$pattern]);
+
+        $this->assertSame(['app/M.php'], $this->wildcardCaseFiles($analyzer));
+    }
+
+    #[DataProvider('wildcardCasePatterns')]
+    #[DataProvider('wildcardCaseControls')]
+    public function testAMiscasedLiteralAfterAWildcardAppliesWithNoWalk(string $pattern): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+        $analyzer = $this->wildcardCaseAnalyzer();
+        $analyzer->setExcludePatterns([$pattern]);
+
+        $this->assertSame([$base . '/app/M.php'], $analyzer->keptJavaScript([$base . '/app/Http/H.php', $base . '/app/M.php']));
+
+        // And after a walk, for a consumer that filters what it collected.
+        $analyzer->getPhpFilesPublic();
+        $this->assertSame([$base . '/app/M.php'], $analyzer->keptJavaScript([$base . '/app/Http/H.php', $base . '/app/M.php']));
+    }
+
+    public function testAMiscasedLiteralAfterAWildcardAppliesToATypedSpelling(): void
+    {
+        // The entry typed 'APP' is respelled to 'app' (#104), and its typed
+        // spelling '<base>/APP/Http/H.php' is matched too.
+        $this->requireCaseInsensitiveFilesystem();
+        $analyzer = $this->wildcardCaseAnalyzer(['APP']);
+        $analyzer->setExcludePatterns(['APP/*/H.PHP']);
+
+        $this->assertSame(['app/M.php'], $this->wildcardCaseFiles($analyzer));
+    }
+
+    public function testEveryReadingOfAnExcludeFoldsAfterItsWildcard(): void
+    {
+        // The project-relative reading (#131), the respelled one (#113) and
+        // the one through another spelling of the base (#132).
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+        $link = $this->testDir . '/proj133link';
+
+        if (! function_exists('symlink') || ! @symlink($base, $link)) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        foreach (['/app/*/H.PHP', 'APP/*/H.PHP', $base . '/app/*/H.PHP', $base . '/*/HTTP/*', $link . '/*/HTTP/*', strtoupper($base) . '/APP/*/H.PHP'] as $pattern) {
+            $analyzer = $this->wildcardCaseAnalyzer();
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/M.php'], $this->wildcardCaseFiles($analyzer), $pattern);
+            $this->assertSame([$base . '/app/M.php'], $this->wildcardCaseAnalyzer()->setExcludePatterns([$pattern])->keptJavaScript([$base . '/app/Http/H.php', $base . '/app/M.php']), $pattern);
+        }
+    }
+
+    public function testAMiscasedLiteralAfterAWildcardAppliesUnderARelativeBase(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+        $cwd = getcwd();
+        $this->assertIsString($cwd);
+        chdir($this->testDir);
+
+        try {
+            $analyzer = new JavaScriptFileAnalyzer();
+            $analyzer->setBasePath('proj133');
+            $analyzer->setPaths(['app']);
+            $analyzer->setExcludePatterns(['*/HTTP/*']);
+            $this->assertSame(['proj133/app/M.php'], $analyzer->getPhpFilesPublic());
+
+            chdir($base);
+            $analyzer->setBasePath('.');
+            $this->assertSame(['./app/M.php'], $analyzer->getPhpFilesPublic());
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAMiscasedLiteralAfterAWildcardAppliesBelowAnUnlistableDirectory(): void
+    {
+        // app/ can be searched but not listed: the names are still told
+        // apart by what lstat() reaches.
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+        $this->lock($base . '/app', 0111);
+        $analyzer = $this->wildcardCaseAnalyzer(['app/Http', 'app/M.php']);
+        $analyzer->setExcludePatterns(['*/HTTP/*']);
+
+        $this->assertSame(['app/M.php'], $this->wildcardCaseFiles($analyzer));
+    }
+
+    public function testAMiscasedLiteralAfterAWildcardThatNamesNothingOnDiskDoesNotApply(): void
+    {
+        // The string folds, but no file answers to either spelling, so the
+        // volume cannot say they are one name.
+        $base = $this->wildcardCaseProject();
+        $gone = $base . '/app/Gone/G.php';
+
+        $this->assertSame([$gone], $this->wildcardCaseAnalyzer()->setExcludePatterns(['*/GONE/*'])->keptJavaScript([$gone]));
+        $this->assertSame([], $this->wildcardCaseAnalyzer()->setExcludePatterns(['*/Gone/*'])->keptJavaScript([$gone]));
+    }
+
+    public function testAMiscasedLiteralAfterAWildcardInTheBaseOrOutsideItDoesNotApply(): void
+    {
+        // Only names below the base are probed: the base's own segments, and
+        // a path elsewhere, are matched as written.
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+        $files = [$base . '/app/Http/H.php', $base . '/app/M.php'];
+        mkdir($this->testDir . '/elsewhere/Http', 0777, true);
+        $elsewhere = $this->testDir . '/elsewhere/Http/X.php';
+        file_put_contents($elsewhere, "<?php\n");
+
+        $this->assertSame($files, $this->wildcardCaseAnalyzer()->setExcludePatterns(['*/PROJ133/app/*'])->keptJavaScript($files));
+        $this->assertSame([], $this->wildcardCaseAnalyzer()->setExcludePatterns(['*/proj133/app/*'])->keptJavaScript($files));
+        $this->assertSame([$elsewhere], $this->wildcardCaseAnalyzer()->setExcludePatterns(['*/HTTP/*'])->keptJavaScript([$elsewhere]));
+        $this->assertSame([], $this->wildcardCaseAnalyzer()->setExcludePatterns(['*/Http/*'])->keptJavaScript([$elsewhere]));
+    }
+
+    public function testANonAsciiOnlyCaseDifferenceAfterAWildcardDoesNotApply(): void
+    {
+        // Only ASCII case is folded: 'É' is not 'é' here, though APFS folds
+        // it, while the ASCII-only 'CAFé' still applies there.
+        $base = $this->wildcardCaseProject();
+        mkdir($base . "/app/caf\u{00e9}");
+        file_put_contents($base . "/app/caf\u{00e9}/C.php", "<?php\n");
+        $all = ['app/Http/H.php', 'app/M.php', "app/caf\u{00e9}/C.php"];
+
+        $analyzer = $this->wildcardCaseAnalyzer();
+        $analyzer->setExcludePatterns(["*/caf\u{00c9}/*"]);
+        $this->assertSame($all, $this->wildcardCaseFiles($analyzer));
+
+        $analyzer->setExcludePatterns(["*/CAF\u{00e9}/*"]);
+        $this->assertSame($this->isCaseInsensitiveFilesystem() ? ['app/Http/H.php', 'app/M.php'] : $all, $this->wildcardCaseFiles($analyzer));
+    }
+
+    public function testAHardLinkedFileIsFoldedOnlyWhereItsDirectoryListsTheName(): void
+    {
+        // H.php has a second name, so one identity is not one name: its
+        // directory's listing decides.
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+
+        if (! @link($base . '/app/Http/H.php', $base . '/app/Http/twin.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $analyzer = $this->wildcardCaseAnalyzer();
+        $analyzer->setExcludePatterns(['app/*/h.php']);
+
+        $this->assertSame(['app/Http/twin.php', 'app/M.php'], $this->wildcardCaseFiles($analyzer));
+    }
+
+    public function testAMiscasedLiteralAfterAWildcardNamesNothingOnACaseSensitiveFilesystem(): void
+    {
+        $this->requireCaseSensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+
+        foreach (array_column(self::wildcardCasePatterns(), 0) as $pattern) {
+            $analyzer = $this->wildcardCaseAnalyzer();
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/Http/H.php', 'app/M.php'], $this->wildcardCaseFiles($analyzer), $pattern);
+            $this->assertSame(
+                [$base . '/app/Http/H.php', $base . '/app/M.php'],
+                $this->wildcardCaseAnalyzer()->setExcludePatterns([$pattern])->keptJavaScript([$base . '/app/Http/H.php', $base . '/app/M.php']),
+                $pattern
+            );
+        }
+    }
+
+    public function testAWildcardExcludeFoldsOnlyToTheNameItReachesOnACaseSensitiveFilesystem(): void
+    {
+        // 'Http' and 'HTTP' are two directories, and M.php's hard link
+        // 'm.php' is another name for the same file.
+        $this->requireCaseSensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+        mkdir($base . '/app/HTTP');
+        file_put_contents($base . '/app/HTTP/X.php', "<?php\n");
+
+        $analyzer = $this->wildcardCaseAnalyzer();
+        $analyzer->setExcludePatterns(['*/HTTP/*']);
+        $this->assertSame(['app/Http/H.php', 'app/M.php'], $this->wildcardCaseFiles($analyzer));
+
+        if (! @link($base . '/app/M.php', $base . '/app/m.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $analyzer->setExcludePatterns(['*/m.php']);
+        $this->assertSame(['app/HTTP/X.php', 'app/Http/H.php', 'app/M.php'], $this->wildcardCaseFiles($analyzer));
+    }
+
+    public function testAWildcardExcludeWithNoWholeLetteredSegmentAfterItsWildcardCostsNothingPerFile(): void
+    {
+        $folded = new \ReflectionProperty(AbstractFileAnalyzer::class, 'foldedExcludePatterns');
+        $names = new \ReflectionProperty(AbstractFileAnalyzer::class, 'foldedNames');
+        $analyzer = $this->wildcardCaseAnalyzer();
+        $analyzer->setExcludePatterns(['vendor/*', 'tests/*', 'app/*/', '*/12/*', 'routes/web.php', '/vendor/*', '*Test.php', '*.PHP', 'app/Http/*.PHP', '*/HTT*/*', '*.blade.php']);
+
+        $this->assertSame(['app/Http/H.php', 'app/M.php'], $this->wildcardCaseFiles($analyzer));
+        $this->assertSame([], $folded->getValue($analyzer));
+        $this->assertSame([], $names->getValue($analyzer));
+
+        // A pattern that matches as written probes nothing either.
+        $analyzer->setExcludePatterns(['*/Http/*']);
+        $this->assertSame(['app/M.php'], $this->wildcardCaseFiles($analyzer));
+        $this->assertCount(1, $folded->getValue($analyzer));
+        $this->assertSame([], $names->getValue($analyzer));
+    }
+
+    public function testAFoldedNameIsProbedOncePerConfiguration(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+        file_put_contents($base . '/app/Http/H2.php', "<?php\n");
+        $folded = new \ReflectionProperty(AbstractFileAnalyzer::class, 'foldedExcludePatterns');
+        $names = new \ReflectionProperty(AbstractFileAnalyzer::class, 'foldedNames');
+
+        foreach (['setExcludePatterns' => ['*/HTTP/*'], 'setPaths' => ['app'], 'setBasePath' => $base] as $setter => $value) {
+            $analyzer = $this->wildcardCaseAnalyzer();
+            $analyzer->setExcludePatterns(['*/HTTP/*']);
+
+            $this->assertSame(['app/M.php'], $this->wildcardCaseFiles($analyzer), $setter);
+            $this->assertSame([$base . '/app/' => ['HTTP/Http' => true]], $names->getValue($analyzer), $setter);
+
+            $analyzer->{$setter}($value);
+            $this->assertSame([], $names->getValue($analyzer), $setter);
+            $this->assertSame([], $folded->getValue($analyzer), $setter);
+        }
+    }
+
+    public function testAFoldNeverReachesIntoASegmentHoldingAWildcard(): void
+    {
+        // '*Test.php' folded inside its segment read 'Latest.php' as 'La'
+        // and 'test.php', which APFS confirms is one file, and '*.PHP'
+        // covered every PHP file on macOS and none on Linux. A segment
+        // holding a wildcard is matched case-sensitively, as in a shell.
+        $base = $this->testDir . '/proj133m1';
+
+        foreach (['app/Models/Contest.php', 'app/Latest.php', 'app/xHttp/X.php', 'tests/Unit/UserTest.php'] as $file) {
+            @mkdir(dirname($base . '/' . $file), 0777, true);
+            file_put_contents($base . '/' . $file, "<?php\n");
+        }
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base)->setPaths(['app', 'tests'])->setExcludePatterns(['*Test.php']);
+        $this->assertSame([$base . '/app/Latest.php', $base . '/app/Models/Contest.php', $base . '/app/xHttp/X.php'], $this->sortedPhpFiles($analyzer));
+
+        $analyzer->setExcludePatterns(['*.PHP', '*/http/*']);
+        $this->assertSame(
+            [$base . '/app/Latest.php', $base . '/app/Models/Contest.php', $base . '/app/xHttp/X.php', $base . '/tests/Unit/UserTest.php'],
+            $this->sortedPhpFiles($analyzer)
+        );
+
+        // Only whole segments are folded, each bounded by '/' or an end.
+        $foldedPattern = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldedPattern');
+        $this->assertNull($foldedPattern->invoke(null, '*Test.php'));
+        $this->assertNull($foldedPattern->invoke(null, 'app/Http/*.PHP'));
+        $this->assertSame(['#^.*/((?i:http))/.*$#', ['http']], $foldedPattern->invoke(null, '*/http/*'));
+        $this->assertSame(['#^app/.*/((?i:H\.PHP))$#', ['H.PHP']], $foldedPattern->invoke(null, 'app/*/H.PHP'));
+        $this->assertSame(['#^.pp/((?i:HTTP))/.*$#', ['HTTP']], $foldedPattern->invoke(null, '?pp/HTTP/*'));
+    }
+
+    public function testAHardLinkedNearMissListsItsDirectoryOncePerConfiguration(): void
+    {
+        // A file with a second name is confirmed from its directory's
+        // listing, which is kept for the configuration: re-listed per file,
+        // 2000 hard-linked near misses in one directory took 100 s.
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->wildcardCaseProject();
+
+        foreach (['A', 'B'] as $name) {
+            file_put_contents($base . '/app/' . $name . '.php', "<?php\n");
+
+            if (! @link($base . '/app/' . $name . '.php', $base . '/app/' . $name . 'link.php')) {
+                $this->markTestSkipped('link() is not available here');
+            }
+        }
+
+        $listings = new \ReflectionProperty(AbstractFileAnalyzer::class, 'foldListings');
+        $names = new \ReflectionProperty(AbstractFileAnalyzer::class, 'foldedNames');
+        $analyzer = $this->wildcardCaseAnalyzer();
+        $analyzer->setExcludePatterns(['*/a.php', '*/b.php']);
+
+        $this->assertSame(['app/Alink.php', 'app/Blink.php', 'app/Http/H.php', 'app/M.php'], $this->wildcardCaseFiles($analyzer));
+        $kept = $listings->getValue($analyzer);
+        $this->assertIsArray($kept);
+        $this->assertSame([$base . '/app/'], array_keys($kept));
+        $this->assertCount(2, $names->getValue($analyzer)[$base . '/app/']);
+
+        // The kept listing is the one read: one that lacks B.php no longer
+        // confirms it.
+        $names->setValue($analyzer, []);
+        $listings->setValue($analyzer, [$base . '/app/' => ['.', '..', 'A.php', 'Alink.php']]);
+        $this->assertSame([$base . '/app/B.php'], $analyzer->keptJavaScript([$base . '/app/A.php', $base . '/app/B.php']));
+
+        $analyzer->setPaths(['app']);
+        $this->assertSame([], $listings->getValue($analyzer));
+    }
+
+    public function testAHardLinkBelowAnUnlistableDirectoryIsNeverFolded(): void
+    {
+        // Below a directory that cannot be listed, a hard-linked name is
+        // not folded at all: unlistedSpelling() would ask foldsCase(), which
+        // answers for the wrong volume below a link onto another one (#129).
+        $base = $this->testDir . '/proj133r4';
+        mkdir($base . '/app', 0777, true);
+        file_put_contents($base . '/app/X.php', "<?php\n");
+        $insensitive = $this->isCaseInsensitiveFilesystem();
+        // On a case-insensitive volume x.php is X.php, so the second name
+        // is another one; on a case-sensitive one it is the other case.
+        $twin = $insensitive ? 'twin.php' : 'x.php';
+
+        if (! @link($base . '/app/X.php', $base . '/app/' . $twin)) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $this->lock($base . '/app', 0111);
+        $entry = $insensitive ? 'app/X.php' : 'app/x.php';
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base)->setPaths([$entry])->setExcludePatterns([$insensitive ? '*/x.php' : '*/X.php']);
+
+        $this->assertSame([$base . '/' . $entry], $analyzer->getPhpFilesPublic());
+
+        $sameName = new \ReflectionMethod(AbstractFileAnalyzer::class, 'sameName');
+        $this->assertFalse($sameName->invoke($analyzer, $base . '/app', 'x.php', 'X.php'));
+        $this->assertFalse($sameName->invoke($analyzer, $base . '/app', 'X.php', 'x.php'));
+    }
+
+    /**
+     * <T>/proj133: app/Http/H.php and app/M.php.
+     */
+    private function wildcardCaseProject(): string
+    {
+        $base = $this->testDir . '/proj133';
+
+        if (! is_dir($base)) {
+            mkdir($base . '/app/Http', 0777, true);
+            file_put_contents($base . '/app/Http/H.php', "<?php\n");
+            file_put_contents($base . '/app/M.php', "<?php\n");
+        }
+
+        return $base;
+    }
+
+    /**
+     * @param  array<string>  $paths
+     */
+    private function wildcardCaseAnalyzer(array $paths = ['app']): JavaScriptFileAnalyzer
+    {
+        $analyzer = new JavaScriptFileAnalyzer();
+        $analyzer->setBasePath($this->wildcardCaseProject());
+        $analyzer->setPaths($paths);
+
+        return $analyzer;
+    }
+
+    /**
+     * The files $analyzer yields, relative to wildcardCaseProject(), sorted.
+     *
+     * @return list<string>
+     */
+    private function wildcardCaseFiles(ConcreteFileAnalyzer $analyzer): array
+    {
+        $prefix = $this->wildcardCaseProject() . '/';
+        $files = array_map(static fn (string $file): string => str_starts_with($file, $prefix) ? substr($file, strlen($prefix)) : $file, $analyzer->getPhpFilesPublic());
+        sort($files);
+
+        return $files;
+    }
+
+    // =========================================================================
     // Paths open_basedir refuses - ShieldCI/analyzers-core#106
     // =========================================================================
 
@@ -6930,20 +7344,26 @@ class AbstractFileAnalyzerTest extends TestCase
 
     public function testTypedSpellingsOutliveTheWalkUntilReconfigured(): void
     {
-        $this->requireCaseInsensitiveFilesystem();
         $project = $this->testDir . '/unreadable-project';
-        $file = new \SplFileInfo($project . '/app/Http/Controllers/C.php');
+        mkdir($project . "/\u{00e4}pp/Http", 0777, true);
+        file_put_contents($project . "/\u{00e4}pp/Http/C.php", "<?php\n");
+        $file = new \SplFileInfo($project . "/\u{00e4}pp/Http/C.php");
 
-        // A wildcard in the first segment is never respelled (#113), so
-        // only the typed spelling 'App/...' of the walk's root matches it.
-        $analyzer = $this->caseAnalyzer(['App']);
-        $analyzer->setExcludePatterns(['A?p/Http/*']);
+        if (! is_dir($project . "/\u{00c4}pp")) {
+            $this->markTestSkipped('needs a filesystem that folds Unicode case (APFS)');
+        }
+
+        // A wildcard in the first segment is never respelled (#113), and
+        // only ASCII case is folded after it (#133), so only the typed
+        // spelling 'Äpp/...' of the walk's root matches 'Ä?p/Http/*'.
+        $analyzer = $this->caseAnalyzer(["\u{00c4}pp"]);
+        $analyzer->setExcludePatterns(["\u{00c4}?p/Http/*"]);
         iterator_to_array($analyzer->getFilesToAnalyzePublic(), false);
 
         // Subclasses collect the walk and filter afterwards.
         $this->assertFalse($analyzer->shouldAnalyzeFilePublic($file));
 
-        $analyzer->setPaths(['app']);
+        $analyzer->setPaths(["\u{00e4}pp"]);
 
         $this->assertTrue($analyzer->shouldAnalyzeFilePublic($file));
     }
