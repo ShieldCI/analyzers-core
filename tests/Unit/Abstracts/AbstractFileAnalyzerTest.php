@@ -6539,8 +6539,8 @@ class AbstractFileAnalyzerTest extends TestCase
     public function testAMiscasedLiteralAfterAWildcardInTheBaseOrOutsideItDoesNotApply(): void
     {
         // Only names below the base are probed: the base's own segments, and
-        // a path elsewhere, are matched as written.
-        $this->requireCaseInsensitiveFilesystem();
+        // a path elsewhere, are matched as written. Every answer here holds
+        // on a case-sensitive volume too, so it runs everywhere.
         $base = $this->wildcardCaseProject();
         $files = [$base . '/app/Http/H.php', $base . '/app/M.php'];
         mkdir($this->testDir . '/elsewhere/Http', 0777, true);

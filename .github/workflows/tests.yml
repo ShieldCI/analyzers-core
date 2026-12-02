@@ -58,6 +58,64 @@ jobs:
           name: codecov-umbrella
           fail_ci_if_error: true
 
+  # The suite again, on a directory that folds case.
+  #
+  # ubuntu's ext4 is case-sensitive, so every test that needs 'App' and 'app'
+  # to be one name skips above, and the code that only runs when the volume
+  # folds them (exclude and entry respelling, a miscased segment after a
+  # wildcard) is never executed on CI. A casefold ext4 image mounted on a loop
+  # device gives a real case-insensitive directory (chattr +F); TMPDIR points
+  # the fixtures there, and its coverage is uploaded beside the matrix's.
+  casefold:
+    runs-on: ubuntu-latest
+
+    name: Case-insensitive filesystem
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.5'
+          extensions: mbstring, xml, ctype, json, dom, curl, libxml, zip, pcntl, intl
+          coverage: xdebug
+
+      - name: Install Composer dependencies
+        run: composer update --prefer-dist --no-interaction --no-progress
+
+      - name: Mount a case-insensitive temporary directory
+        run: |
+          truncate -s 512M "$RUNNER_TEMP/casefold.img"
+          mkfs.ext4 -q -O casefold "$RUNNER_TEMP/casefold.img"
+          sudo mkdir /mnt/casefold
+          sudo mount -o loop "$RUNNER_TEMP/casefold.img" /mnt/casefold
+          sudo mkdir /mnt/casefold/tmp
+          sudo chattr +F /mnt/casefold/tmp
+          sudo chown "$(id -u):$(id -g)" /mnt/casefold/tmp
+          # Fail here, not as a run of skipped tests, if the directory does not fold.
+          mkdir /mnt/casefold/tmp/probe
+          test -d /mnt/casefold/tmp/PROBE
+          rmdir /mnt/casefold/tmp/probe
+
+      - name: Run tests with coverage
+        env:
+          TMPDIR: /mnt/casefold/tmp
+        run: vendor/bin/phpunit --coverage-clover=coverage-casefold.xml
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          version: v11.3.2
+          files: ./coverage-casefold.xml
+          flags: casefold
+          name: casefold
+          fail_ci_if_error: true
+
   # The declared nikic/php-parser floor, actually installed.
   #
   # Nothing else here installs it. composer.lock is gitignored, so every other leg
