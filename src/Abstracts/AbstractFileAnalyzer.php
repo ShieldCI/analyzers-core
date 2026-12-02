@@ -181,6 +181,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     private array $unlistedSpellings = [];
 
     /**
+     * Whether an entry took over the spelling an earlier entry recorded in
+     * $unlistedSpellings (unlistedSpelling(), #128), so the earlier entries
+     * must be spelled again. Only resolveRoots() reads and resets it.
+     */
+    private bool $unlistedRespelled = false;
+
+    /**
      * NFC forms of the non-ASCII names in each listing listedSpelling() got
      * as far as normalising (normalForms()), keyed like $listings, so one
      * directory is normalised once per walk however many segments are
@@ -624,7 +631,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * Each [entry, scan root]: the entry resolved to where it is walked
      * (scanRoot()), then respelled to its on-disk names (onDiskSpelling(),
      * #104), recording in $typedRoots the typed spelling of every root that
-     * changed. Then each exclude pattern setExcludePatterns() compiled is
+     * changed. Where a later entry re-spelled a file an earlier one reached
+     * below a directory that cannot be listed (unlistedSpelling(), #128),
+     * every entry is respelled once more, so all of them reach the file
+     * under the spelling settled on. Then each exclude pattern
+     * setExcludePatterns() compiled is
      * read under the base as an entry is (patternUnderBase(), #132;
      * projectRelativePattern(), #131, kept apart)
      * and respelled the same way
@@ -664,12 +675,22 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     {
         $roots = $this->fenced(function () use ($basePath, $entries): array {
             $roots = [];
+            $typedPaths = array_map(static fn (string $entry): string => self::scanRoot($basePath, $entry), $entries);
+            $spell = fn (): array => array_map(fn (string $typed): string => $this->onDiskSpelling($basePath, $typed), $typedPaths);
+            $this->unlistedRespelled = false;
+            $fullPaths = $spell();
 
-            foreach ($entries as $entry) {
-                $typed = self::scanRoot($basePath, $entry);
-                $fullPath = $this->onDiskSpelling($basePath, $typed);
-                $this->typedRoots[$fullPath][$typed] = true;
-                $roots[] = [$entry, $fullPath];
+            // A later entry re-spelled a file an earlier one reached below
+            // a directory that cannot be listed (#128): spelled again, every
+            // entry takes the spelling the record now holds. Their listings
+            // and records are kept, so this costs a few lstat() calls.
+            if ($this->unlistedRespelled) {
+                $fullPaths = $spell();
+            }
+
+            foreach ($entries as $i => $entry) {
+                $this->typedRoots[$fullPaths[$i]][$typedPaths[$i]] = true;
+                $roots[] = [$entry, $fullPaths[$i]];
             }
 
             $this->excludeReadings($basePath);
@@ -964,7 +985,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
 
             // Nothing at or past a '.' or '..' is listed: '<base>/..' can lie
             // outside open_basedir, where even is_dir() warns.
-            $name = $part === '.' || $part === '..' ? null : ($windows ? $this->segmentSpelling($dir, $part) : $this->probedSpelling($dir, $part, true));
+            $name = $part === '.' || $part === '..' ? null : ($windows ? $this->segmentSpelling($dir, $part, true) : $this->probedSpelling($dir, $part, true));
 
             if ($name === null) {
                 return $base.'/'.$spelled.implode('', array_slice($parts, $i));
@@ -981,14 +1002,15 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * The name $part takes in $dir, listed once per walk: matched against
      * the listing (listedSpelling()), or, where $dir cannot be listed, by
      * what the entries already reached it as (unlistedSpelling(), #112).
-     * Null when that cannot be told. Shared by entries and excludes.
+     * Null when that cannot be told. Shared by entries and excludes;
+     * $entry is true for an entry's segment.
      */
-    private function segmentSpelling(string $dir, string $part): ?string
+    private function segmentSpelling(string $dir, string $part, bool $entry = false): ?string
     {
         // A listable directory always lists '.' and '..', so [] is one that
         // cannot be listed.
         if (($this->listings[$dir.'/'] ??= self::listing($dir.'/')) === [] && $part !== '' && ($stat = @lstat($dir.'/'.$part)) !== false) {
-            return $this->unlistedSpelling($dir, $part, $stat);
+            return $this->unlistedSpelling($dir, $part, $stat, $entry);
         }
 
         return self::listedSpelling(
@@ -1031,7 +1053,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         }
 
         if ($this->mayBeSpelledOtherwise($dir, $segment, $identity, $entry)) {
-            return $this->segmentSpelling($dir, $segment);
+            return $this->segmentSpelling($dir, $segment, $entry);
         }
 
         if (! @is_readable($dir)) {
@@ -1463,29 +1485,44 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * as a directory, since the walk descends into it. A file with more
      * links may be reached under names the filesystem keeps apart, so it is
      * folded only to a case variant, and only where the volume folds case
-     * (foldsCase()): its own other cases may be further links. A file is
-     * never folded to a spelling whose extension differs from $segment's,
-     * since shouldAnalyzeFile() judges the extension byte for byte and
-     * 'x.php' folded into an earlier 'X.PHP' would be dropped.
+     * (foldsCase()): its own other cases may be further links.
+     *
+     * A file's extension is folded like the rest of its name (#128), so
+     * 'views/V.blade.php' and 'views/v.blade.PHP' walk one file once. Since
+     * shouldAnalyzeFile() judges the extension byte for byte, and so do
+     * consumers that filter the walk by an extension of their own ('js'),
+     * the spelling kept has a lowercase extension whenever an entry typed
+     * one (lowercaseExtension()): an entry ($entry) whose extension is
+     * lowercase takes over from an earlier spelling whose extension is
+     * not, in the record too, and sets $unlistedRespelled so resolveRoots()
+     * spells the earlier entries again. So 'x.php' after 'X.PHP', or
+     * 'app.js' after 'App.JS', is walked as before rather than folded into
+     * a name a byte-exact test drops. Otherwise the first spelling is
+     * kept. A pattern's segment
+     * never takes over: it adopts the entry's spelling, as it does below
+     * a listable directory, so an exclude naming the file in either case
+     * applies.
      *
      * @param array{dev: int, ino: int, nlink: int} $stat
      */
-    private function unlistedSpelling(string $dir, string $segment, array $stat): string
+    private function unlistedSpelling(string $dir, string $segment, array $stat, bool $entry = false): string
     {
         $identity = $stat['dev'].':'.$stat['ino'];
         $isDir = @is_dir($dir.'/'.$segment);
-        $extension = (new SplFileInfo($segment))->getExtension();
 
         foreach ($this->unlistedSpellings[$dir.'/'][$identity] ?? [] as $spelling) {
             if ($isDir || $spelling === $segment) {
                 return $spelling;
             }
 
-            if ((new SplFileInfo($spelling))->getExtension() !== $extension) {
-                continue;
-            }
-
             if ($stat['nlink'] === 1 || (strcasecmp($spelling, $segment) === 0 && self::foldsCase($dir))) {
+                if ($entry && self::lowercaseExtension($segment) && ! self::lowercaseExtension($spelling)) {
+                    $this->unlistedSpellings[$dir.'/'][$identity] = array_map(static fn (string $seen): string => $seen === $spelling ? $segment : $seen, $this->unlistedSpellings[$dir.'/'][$identity]);
+                    $this->unlistedRespelled = true;
+
+                    return $segment;
+                }
+
                 return $spelling;
             }
         }
@@ -1496,16 +1533,60 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     }
 
     /**
-     * Whether the volume holding $dir folds ASCII case, asked of $dir or the
-     * nearest directory above it whose name has a letter: the same file
-     * reached under that name with its case changed. A directory cannot be
-     * hard-linked, so unlike a file's other cases that answer is never
-     * another link. No lettered name, or one that cannot be stat'ed (above
-     * the base, outside open_basedir), answers no.
+     * Whether $name's extension (SplFileInfo::getExtension()) has no ASCII
+     * uppercase letter: the spelling a byte-exact extension test is written
+     * in - shouldAnalyzeFile()'s 'php', a consumer's own 'js' (#128). A name
+     * with no extension answers yes.
      */
-    private static function foldsCase(string $dir): bool
+    private static function lowercaseExtension(string $name): bool
     {
-        for ($path = $dir; ($slash = strrpos($path, '/')) !== false; $path = substr($path, 0, $slash)) {
+        $extension = (new SplFileInfo($name))->getExtension();
+
+        return strtolower($extension) === $extension;
+    }
+
+    /**
+     * Whether the volume holding $dir folds ASCII case, asked of the
+     * nearest directory at or above it whose name has a letter: the same
+     * directory reached under that name with its case changed.
+     *
+     * $dir is resolved first (realpath()), so the question goes to the
+     * volume that really holds it: a relative base with no separator
+     * ('proj', #127) is read, and a link onto another volume answers for
+     * the volume it leads to, not for the one holding its own name (#129).
+     * Every segment of the resolved path is a directory, never a link, and
+     * a directory cannot be hard-linked, so unlike a file's other cases the
+     * answer is never another link. The walk up stops at the first
+     * directory whose parent is on another device ($device, stat() dev): a
+     * mount point's name is stored on the volume above it, which may fold
+     * case where the one below does not, or the reverse (#129). realpath()
+     * needs only search permission, so it resolves through a directory
+     * that cannot be listed.
+     *
+     * No lettered name below the mount point, a path that cannot be
+     * resolved or stat'ed (outside open_basedir), answers no: not folding
+     * can only walk a file twice, never drop one. $device replaces the
+     * stat() in tests only.
+     *
+     * @param (\Closure(string): (int|null))|null $device
+     */
+    private static function foldsCase(string $dir, ?\Closure $device = null): bool
+    {
+        $device ??= static fn (string $path): ?int => ($stat = @stat($path)) === false ? null : $stat['dev'];
+        $real = @realpath($dir);
+
+        if ($real === false) {
+            return false;
+        }
+
+        $real = str_replace(DIRECTORY_SEPARATOR, '/', $real);
+        $volume = $device($real);
+
+        for ($path = $real; ($slash = strrpos($path, '/')) !== false; $path = substr($path, 0, $slash)) {
+            if ($device($slash === 0 ? '/' : substr($path, 0, $slash)) !== $volume) {
+                return false;
+            }
+
             $name = substr($path, $slash + 1);
             $other = strtolower($name) !== $name ? strtolower($name) : strtoupper($name);
 
@@ -2111,12 +2192,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * Windows builds) tells nothing, so there both spellings must come out
      * as one on-disk name from probedSpelling(), the check onDiskPattern()
      * gives the literal prefix, on a listing kept in $foldListings so the
-     * directory is listed once. Where $dir cannot be listed (0111) the
-     * answer is no: unlistedSpelling() would fold the two by foldsCase(),
-     * which asks the volume of the nearest lettered segment and so answers
-     * for the wrong one below a link onto another volume (#129) - and a
-     * missed fold only leaves the file to the exclude as written. Only
-     * under fenced().
+     * directory is listed once. Where $dir cannot be listed (0111) they are
+     * one name where the volume really holding $dir folds case
+     * (foldsCase(), #129), the rule unlistedSpelling() folds the walk's
+     * spellings of such a file by. Only under fenced().
      */
     private function sameName(string $dir, string $typed, string $name): bool
     {
@@ -2137,8 +2216,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         try {
             // A listable directory always lists '.' and '..', so [] is one
             // that cannot be listed.
-            return ($this->listings[$dir.'/'] ??= self::listing($dir.'/')) !== []
-                && ($spelling = $this->probedSpelling($dir, $typed)) !== null && $spelling === $this->probedSpelling($dir, $name);
+            if (($this->listings[$dir.'/'] ??= self::listing($dir.'/')) === []) {
+                return self::foldsCase($dir);
+            }
+
+            return ($spelling = $this->probedSpelling($dir, $typed)) !== null && $spelling === $this->probedSpelling($dir, $name);
         } finally {
             $this->foldListings = $this->listings;
             $this->foldNormalForms = $this->normalForms;
