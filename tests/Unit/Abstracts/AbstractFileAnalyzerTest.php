@@ -6480,7 +6480,12 @@ class AbstractFileAnalyzerTest extends TestCase
             $this->markTestSkipped('symlink() is not available here');
         }
 
-        foreach (['/app/*/H.PHP', 'APP/*/H.PHP', $base . '/app/*/H.PHP', $base . '/*/HTTP/*', $link . '/*/HTTP/*', strtoupper($base) . '/APP/*/H.PHP'] as $pattern) {
+        // The base is miscased below the test directory only: above it the
+        // volume need not fold (a casefold directory on ext4 sits on a
+        // case-sensitive root).
+        $miscasedBase = $this->testDir . strtoupper(substr($base, strlen($this->testDir)));
+
+        foreach (['/app/*/H.PHP', 'APP/*/H.PHP', $base . '/app/*/H.PHP', $base . '/*/HTTP/*', $link . '/*/HTTP/*', $miscasedBase . '/APP/*/H.PHP'] as $pattern) {
             $analyzer = $this->wildcardCaseAnalyzer();
             $analyzer->setExcludePatterns([$pattern]);
 
