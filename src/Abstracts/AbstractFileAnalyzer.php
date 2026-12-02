@@ -235,6 +235,52 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     private array $projectRelativeExcludePatterns = [];
 
     /**
+     * A case-insensitive reading of each exclude reading above that has a
+     * whole lettered segment with no wildcard after its first '*' or '?'
+     * (foldedPattern(), #133), as [regex, those segments as written,
+     * whether it is matched against the relative path only]: each such
+     * segment folded and captured, everything else compiled as before. A
+     * segment after a wildcard names no one directory, so it cannot be
+     * respelled up front as the literal prefix is; it is folded per file
+     * instead, and only on a near miss (matchesExcludePattern()).
+     * 'vendor/*', 'tests/*', '*Test.php' and every other pattern with no
+     * such segment get none, so they add no per-file work. Computed and
+     * cleared with $respelledExcludePatterns.
+     *
+     * @var list<array{string, list<string>, bool}>
+     */
+    private array $foldedExcludePatterns = [];
+
+    /**
+     * For each directory below the base a folded exclude probed (sameName(),
+     * #133), keyed by it with a trailing '/' and then by '<as typed in the
+     * pattern>/<as in the path>', whether the two are one on-disk name, so
+     * a name is probed once however many files lie under it. Cleared with
+     * $respelledExcludePatterns: by every setter that clears it and by each
+     * walk.
+     *
+     * @var array<string, array<string, bool>>
+     */
+    private array $foldedNames = [];
+
+    /**
+     * The directory listings, and their NFC forms, sameName() read for a
+     * hard-linked name (#133), kept like $foldedNames rather than released
+     * with the fence: fenced() runs once per near miss, so without them a
+     * directory of hard-linked near misses was listed once per file, a
+     * whole directory each time. Only directories holding such a name are
+     * kept, and only until a setter or the next walk.
+     *
+     * @var array<string, list<string>>
+     */
+    private array $foldListings = [];
+
+    /**
+     * @var array<string, array<string, string>>
+     */
+    private array $foldNormalForms = [];
+
+    /**
      * Whether $respelledExcludePatterns and $projectRelativeExcludePatterns
      * hold the readings of the current configuration (excludeReadings()).
      * Every setter that clears them clears this too, so isExcludedPath()
@@ -258,6 +304,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         $this->typedRoots = [];
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
+        $this->foldedExcludePatterns = [];
+        $this->foldedNames = [];
+        $this->foldListings = [];
+        $this->foldNormalForms = [];
         $this->excludeReadingsComputed = false;
 
         return $this;
@@ -274,6 +324,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         $this->typedRoots = [];
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
+        $this->foldedExcludePatterns = [];
+        $this->foldedNames = [];
+        $this->foldListings = [];
+        $this->foldNormalForms = [];
         $this->excludeReadingsComputed = false;
 
         return $this;
@@ -297,6 +351,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         $this->compiledExcludeSources = $sources;
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
+        $this->foldedExcludePatterns = [];
+        $this->foldedNames = [];
+        $this->foldListings = [];
+        $this->foldNormalForms = [];
         $this->excludeReadingsComputed = false;
 
         return $this;
@@ -456,6 +514,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         $this->typedRoots = [];
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
+        $this->foldedExcludePatterns = [];
+        $this->foldedNames = [];
+        $this->foldListings = [];
+        $this->foldNormalForms = [];
         $this->excludeReadingsComputed = false;
         $track = count($paths) > 1;
         /** @var array<string, true> $yielded */
@@ -665,28 +727,90 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * under the base, its bare project-relative reading
      * (projectRelativePattern(), #131), respelled the same way, in
      * $projectRelativeExcludePatterns. Both, not either: a pattern can name
-     * something both under the base and as written. Only under fenced().
+     * something both under the base and as written. Each of those readings,
+     * the pattern as written included, that has a whole segment after its
+     * first wildcard holding an ASCII letter and no wildcard of its own
+     * also gets a case-insensitive reading in
+     * $foldedExcludePatterns (foldedPattern(), #133), matched where it is.
+     * Only under fenced().
      */
     private function excludeReadings(string $basePath): void
     {
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
+        $this->foldedExcludePatterns = [];
+        $fold = function (string $reading, bool $relativeOnly): void {
+            $folded = self::foldedPattern($reading);
+
+            if ($folded !== null) {
+                $this->foldedExcludePatterns[] = [...$folded, $relativeOnly];
+            }
+        };
 
         foreach ($this->compiledExcludeSources as $pattern) {
+            $fold($pattern, false);
             $respelled = $this->onDiskPattern($basePath, self::patternUnderBase($basePath, $pattern));
 
             if ($respelled !== $pattern) {
                 $this->respelledExcludePatterns[] = self::compileExcludePattern($respelled);
+                $fold($respelled, false);
             }
 
             $relative = self::projectRelativePattern($basePath, $pattern);
 
             if ($relative !== null) {
-                $this->projectRelativeExcludePatterns[] = self::compileExcludePattern($this->onDiskPattern($basePath, $relative));
+                $relative = $this->onDiskPattern($basePath, $relative);
+                $this->projectRelativeExcludePatterns[] = self::compileExcludePattern($relative);
+                $fold($relative, true);
             }
         }
 
         $this->excludeReadingsComputed = true;
+    }
+
+    /**
+     * The case-insensitive reading of an exclude reading (#133), as [regex,
+     * folded segments], or null when it has none. Only a whole segment
+     * after the first one holding '*' or '?' is folded, and only one with
+     * no wildcard of its own and an ASCII letter: 'HTTP' in '?pp/HTTP/*',
+     * 'H.PHP' in 'app/?ttp/H.PHP'. Each is compiled as
+     * written with the inline 'i' flag and captured, so matchesExcludePattern()
+     * can tell which of a path's segments the pattern spelled; being whole
+     * segments bounded by '/' or an end in the pattern, they are bounded the
+     * same way in the path, so 'http' never folds into 'xhttp'. Everything
+     * else is compiled as compileExcludePattern() does, case-sensitively:
+     * the segments before the first wildcard, which onDiskPattern() already
+     * respells, and every segment holding a wildcard, which names no one
+     * name - '*Test.php' folded would read 'Latest.php' as 'La' and
+     * 'test.php', which the volume confirms as one file, and '*.PHP' would
+     * cover every PHP file on macOS and none on Linux. A shell compares such
+     * a segment case-sensitively too. So 'vendor/*', '*Test.php', '*.PHP',
+     * 'app/Http/*.PHP' and '?pp/HTT?/*' get none and add no per-file work.
+     * Pure string work.
+     *
+     * @return array{string, list<string>}|null
+     */
+    private static function foldedPattern(string $pattern): ?array
+    {
+        $regex = '';
+        $literals = [];
+        $wildcard = false;
+
+        foreach (explode('/', $pattern) as $i => $segment) {
+            $regex .= $i > 0 ? '/' : '';
+
+            if (strpbrk($segment, '*?') !== false) {
+                $wildcard = true;
+                $regex .= str_replace(['\*', '\?'], ['.*', '.'], preg_quote($segment, '#'));
+            } elseif ($wildcard && preg_match('/[A-Za-z]/', $segment) === 1) {
+                $regex .= '((?i:'.preg_quote($segment, '#').'))';
+                $literals[] = $segment;
+            } else {
+                $regex .= preg_quote($segment, '#');
+            }
+        }
+
+        return $literals === [] ? null : ['#^'.$regex.'$#', $literals];
     }
 
     /**
@@ -925,9 +1049,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * Only the segments before the first one holding '*' or '?' are
      * respelled, segment by segment as onDiskSpelling() does, and the rest
      * is kept as written:
-     * a wildcard segment names no one directory to list, so '?pp/HTTP/*'
-     * misses 'Http' whatever case the entry is typed in. A pattern with no
-     * wildcard is respelled in full, as far as it exists. Segments are cut
+     * a wildcard segment names no one directory to list, so the 'HTTP' of
+     * '?pp/HTTP/*' is not respelled here. matchesExcludePattern() folds
+     * that part per file instead, on a near miss (#133), so the pattern
+     * still covers 'Http'. A pattern with no wildcard is respelled in
+     * full, as far as it exists. Segments are cut
      * at '/', the separator relative paths are matched with on every
      * platform (getRelativePath()).
      *
@@ -1783,7 +1909,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * (#113): ['app'] beside 'App/Http/*' or 'app/HTTP/*' excludes the
      * 'app/Http/...' files too, and an NFC 'app/café/*' the NFD directory
      * the disk lists. Only the segments before the first wildcard are
-     * respelled, so '?pp/HTTP/*' still misses 'Http'. The record paths
+     * respelled; the ASCII case of the text after it is folded per file
+     * instead, where the volume says the two spellings are one name
+     * (foldsOnDisk(), #133), so '?pp/HTTP/*' covers 'Http' too, and
+     * nothing changes on a case-sensitive volume. Only a whole segment with
+     * no wildcard of its own is folded (foldedPattern()): one holding a
+     * wildcard is matched case-sensitively, as onDiskPattern() and a shell
+     * match it, so 'app/Http/*.PHP' still misses 'H.php'. The record paths
      * (excludesEntry(), recordUnreadablePath()) come through here, so a
      * respelled pattern also keeps a missing or unreadable entry it covers
      * out of the records.
@@ -1851,6 +1983,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * and their project-relative readings (#131) against the relative
      * one only ($projectRelativeExcludePatterns says why).
      *
+     * Only when none of them matches are the case-insensitive readings
+     * ($foldedExcludePatterns, #133) tried, against the same spellings as
+     * the reading each came from, and one that matches still has to be
+     * confirmed on disk (foldsOnDisk()): '?pp/Http/H.PHP' covers
+     * 'app/Http/H.php' where the volume says 'H.PHP' is 'H.php'. With no
+     * such reading - the stock excludes have none - this costs nothing.
+     *
      * Under the base '.' (or './') relativeTo() takes the base for none and
      * answers the pathname itself, './app/Http/H.php', which no relative
      * pattern matched. Reported paths keep that spelling, so the leading
@@ -1876,7 +2015,134 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
             }
         }
 
+        foreach ($this->foldedExcludePatterns as [$regex, $literals, $relativeOnly]) {
+            foreach ($relativeOnly ? $relativePaths : [$path, ...$relativePaths] as $subject) {
+                if (preg_match($regex, $subject, $match, PREG_OFFSET_CAPTURE) === 1 && $this->foldsOnDisk($path, $subject, $match, $literals)) {
+                    return true;
+                }
+            }
+        }
+
         return false;
+    }
+
+    /**
+     * Whether $path, which a folded exclude matched in $subject (its own
+     * spelling, or a relative spelling of it, which is always a tail of it)
+     * with $match capturing each of the pattern's folded segments
+     * ($literals, foldedPattern()), names what the pattern spelled (#133):
+     * $path rebuilt with the pattern's spelling of each of those segments
+     * is the same file, segment by segment.
+     *
+     * Only ASCII case is folded: the rebuilt path must equal $path but for
+     * ASCII case (strcasecmp(), which no locale changes), so a segment PCRE
+     * folded through a locale's tables, or a non-ASCII case difference
+     * ('CAFÉ' for 'café'), is a miss. Every segment the rebuild changed
+     * must lie below the base as a string, where the walk's names come
+     * from: one of the base's own segments, or a path that does not start
+     * with the base, is matched as written and stays a miss, as
+     * onDiskPattern() leaves the base alone. A path that starts with the
+     * base and leaves it through '..' ('<base>/../other/Http/O.php', as
+     * the walk spells an entry '../other') is asked of the disk like any
+     * other, so its segments fold where that volume folds them.
+     * Each changed segment is then asked of its directory (sameName()) -
+     * never decided from the string, since a case-sensitive volume, or a
+     * case-sensitive directory mounted below a case-insensitive one, holds
+     * 'Http' and 'HTTP' as two names, and a hard link 'foo.php' of
+     * 'Foo.php' is a second name. The answers are kept in $foldedNames, so
+     * each pair is probed once per configuration or walk, under fenced(),
+     * so no probe's warning reaches the host's handler. The base is
+     * resolved outside it: getBasePath() may be overridden.
+     *
+     * @param array<array{string, int}> $match
+     * @param list<string> $literals
+     */
+    private function foldsOnDisk(string $path, string $subject, array $match, array $literals): bool
+    {
+        $root = rtrim($this->getBasePath(), '/\\');
+        $at = strlen($path) - strlen($subject);
+        $typed = $path;
+
+        foreach ($literals as $i => $literal) {
+            $typed = substr_replace($typed, $literal, $at + $match[$i + 1][1], strlen($literal));
+        }
+
+        // relativeTo() answers '/' for '\', so the tail is compared that way.
+        if (! str_starts_with($path, $root) || ! in_array(substr($path, strlen($root), 1), ['/', DIRECTORY_SEPARATOR], true)
+            || $at < 0 || str_replace('\\', '/', substr($path, $at)) !== str_replace('\\', '/', $subject) || strcasecmp($typed, $path) !== 0) {
+            return false;
+        }
+
+        preg_match_all(DIRECTORY_SEPARATOR === '\\' ? '#[^/\\\\]+#' : '#[^/]+#', $path, $segments, PREG_OFFSET_CAPTURE);
+        $checks = [];
+
+        foreach ($segments[0] as [$name, $offset]) {
+            $typedName = substr($typed, $offset, strlen($name));
+
+            if ($typedName !== $name) {
+                if ($offset <= strlen($root)) {
+                    return false;
+                }
+
+                $checks[] = [substr($path, 0, $offset - 1), $typedName, $name];
+            }
+        }
+
+        return $this->fenced(function () use ($checks): bool {
+            foreach ($checks as [$dir, $typedName, $name]) {
+                if (! ($this->foldedNames[$dir.'/'][$typedName.'/'.$name] ??= $this->sameName($dir, $typedName, $name))) {
+                    return false;
+                }
+            }
+
+            return true;
+        });
+    }
+
+    /**
+     * Whether $typed and $name, ASCII case variants of each other, are one
+     * name in $dir (#133). They must reach one file by lstat() dev and
+     * inode, which a case-sensitive volume answers no to wherever they are
+     * two names or one of them is none. A directory, or a file with one
+     * link, has one name, so there that settles it, as it does for
+     * unlistedSpelling() (#112) - with no listing, so a directory of
+     * thousands is not read per file. A file with more links may be
+     * reached under names the volume keeps apart, and an inode of 0 (older
+     * Windows builds) tells nothing, so there both spellings must come out
+     * as one on-disk name from probedSpelling(), the check onDiskPattern()
+     * gives the literal prefix, on a listing kept in $foldListings so the
+     * directory is listed once. Where $dir cannot be listed (0111) the
+     * answer is no: unlistedSpelling() would fold the two by foldsCase(),
+     * which asks the volume of the nearest lettered segment and so answers
+     * for the wrong one below a link onto another volume (#129) - and a
+     * missed fold only leaves the file to the exclude as written. Only
+     * under fenced().
+     */
+    private function sameName(string $dir, string $typed, string $name): bool
+    {
+        $typedStat = @lstat($dir.'/'.$typed);
+        $stat = @lstat($dir.'/'.$name);
+
+        if ($typedStat === false || $stat === false || $typedStat['dev'] !== $stat['dev'] || $typedStat['ino'] !== $stat['ino']) {
+            return false;
+        }
+
+        if ($stat['ino'] !== 0 && (($stat['mode'] & 0170000) === 0040000 || $stat['nlink'] === 1)) {
+            return true;
+        }
+
+        $this->listings = $this->foldListings;
+        $this->normalForms = $this->foldNormalForms;
+
+        try {
+            // A listable directory always lists '.' and '..', so [] is one
+            // that cannot be listed.
+            return ($this->listings[$dir.'/'] ??= self::listing($dir.'/')) !== []
+                && ($spelling = $this->probedSpelling($dir, $typed)) !== null && $spelling === $this->probedSpelling($dir, $name);
+        } finally {
+            $this->foldListings = $this->listings;
+            $this->foldNormalForms = $this->normalForms;
+        }
     }
 
     /**
@@ -2133,9 +2399,12 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * Under the base '.' the path is also tried without its leading './'
      * (relativeSpellings()), as the walk tries it. String work only: it is
      * given no base, so the filesystem readings isExcludedPath() adds (a
-     * leading '/', another spelling of the base, the on-disk case: #131,
-     * #132, #113) are not tried here; a consumer that needs them should
-     * ask isExcludedPath() with the file's pathname.
+     * leading '/', another spelling of the base, the on-disk case before
+     * and after a wildcard: #131, #132, #113, #133) are not tried here, so
+     * matchesPattern('app/Http/H.php', '?pp/HTTP/*') is false where
+     * isExcludedPath() drops that file on a case-insensitive volume; a
+     * consumer that needs them should ask isExcludedPath() with the
+     * file's pathname.
      */
     protected function matchesPattern(string $path, string $pattern): bool
     {
