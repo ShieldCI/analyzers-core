@@ -6480,7 +6480,12 @@ class AbstractFileAnalyzerTest extends TestCase
             $this->markTestSkipped('symlink() is not available here');
         }
 
-        foreach (['/app/*/H.PHP', 'APP/*/H.PHP', $base . '/app/*/H.PHP', $base . '/*/HTTP/*', $link . '/*/HTTP/*', strtoupper($base) . '/APP/*/H.PHP'] as $pattern) {
+        // The base is miscased below the test directory only: above it the
+        // volume need not fold (a casefold directory on ext4 sits on a
+        // case-sensitive root).
+        $miscasedBase = $this->testDir . strtoupper(substr($base, strlen($this->testDir)));
+
+        foreach (['/app/*/H.PHP', 'APP/*/H.PHP', $base . '/app/*/H.PHP', $base . '/*/HTTP/*', $link . '/*/HTTP/*', $miscasedBase . '/APP/*/H.PHP'] as $pattern) {
             $analyzer = $this->wildcardCaseAnalyzer();
             $analyzer->setExcludePatterns([$pattern]);
 
@@ -6539,8 +6544,8 @@ class AbstractFileAnalyzerTest extends TestCase
     public function testAMiscasedLiteralAfterAWildcardInTheBaseOrOutsideItDoesNotApply(): void
     {
         // Only names below the base are probed: the base's own segments, and
-        // a path elsewhere, are matched as written.
-        $this->requireCaseInsensitiveFilesystem();
+        // a path elsewhere, are matched as written. Every answer here holds
+        // on a case-sensitive volume too, so it runs everywhere.
         $base = $this->wildcardCaseProject();
         $files = [$base . '/app/Http/H.php', $base . '/app/M.php'];
         mkdir($this->testDir . '/elsewhere/Http', 0777, true);
