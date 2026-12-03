@@ -4219,10 +4219,11 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame([$project . '/app/a.php', $project . '/app/b.php'], $analyzer->getPhpFilesPublic());
     }
 
-    public function testAFoldBelowAnUnlistableDirectoryNeverChangesTheExtension(): void
+    public function testAFoldBelowAnUnlistableDirectoryKeepsTheAnalysedExtension(): void
     {
         // shouldAnalyzeFile() judges '.php' byte for byte, so folding
-        // 'x.php' into an earlier 'X.PHP' would drop the file.
+        // 'x.php' into an earlier 'X.PHP' would drop the file: the '.php'
+        // spelling is the one kept, whichever comes first (#128).
         $this->requireCaseInsensitiveFilesystem();
         $project = $this->unreadableProject();
         file_put_contents($project . '/app/x.php', "<?php\n");
@@ -4369,10 +4370,39 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame('Sub', $spelling->invoke($analyzer, $dir, 'Sub', $stat('Sub')));
         $this->assertSame('Sub', $spelling->invoke($analyzer, $dir, 'Other', $stat('Sub')));
 
-        // So does a file with one link, but never across an extension.
+        // So does a file with one link, its extension's case included
+        // (#128).
         $this->assertSame('File1.php', $spelling->invoke($analyzer, $dir, 'File1.php', $stat('File1.php')));
         $this->assertSame('File1.php', $spelling->invoke($analyzer, $dir, 'FILE1.php', $stat('File1.php')));
-        $this->assertSame('File1.PHP', $spelling->invoke($analyzer, $dir, 'File1.PHP', $stat('File1.php')));
+        $this->assertSame('File1.php', $spelling->invoke($analyzer, $dir, 'File1.PHP', $stat('File1.php')));
+
+        // The spelling shouldAnalyzeFile() analyses wins: an entry's '.php'
+        // takes over from an earlier entry's '.PHP', for the entries before
+        // it too ($unlistedRespelled) and the spellings after it. A pattern
+        // never re-spells an entry: it adopts the entry's spelling.
+        $entries = new ConcreteFileAnalyzer();
+        $respelled = new \ReflectionProperty(AbstractFileAnalyzer::class, 'unlistedRespelled');
+        $this->assertSame('File2.PHP', $spelling->invoke($entries, $dir, 'File2.PHP', $stat('File2.php'), true));
+        $this->assertSame('File2.PHP', $spelling->invoke($entries, $dir, 'file2.PHP', $stat('File2.php'), true));
+        $this->assertFalse($respelled->getValue($entries));
+        $this->assertSame('file2.php', $spelling->invoke($entries, $dir, 'file2.php', $stat('File2.php'), true));
+        $this->assertTrue($respelled->getValue($entries));
+        $this->assertSame('file2.php', $spelling->invoke($entries, $dir, 'File2.PHP', $stat('File2.php'), true));
+        $this->assertSame('file2.php', $spelling->invoke($entries, $dir, 'File2.php', $stat('File2.php'), true));
+
+        // Not only 'php': any lowercase extension takes over, since a
+        // consumer's own byte-exact test ('js') is written that way. Two
+        // lowercase extensions keep the first.
+        file_put_contents($dir . '/app.js', "x\n");
+        $js = new ConcreteFileAnalyzer();
+        $this->assertSame('App.JS', $spelling->invoke($js, $dir, 'App.JS', $stat('app.js'), true));
+        $this->assertSame('app.js', $spelling->invoke($js, $dir, 'app.js', $stat('app.js'), true));
+        $this->assertSame('app.js', $spelling->invoke($js, $dir, 'APP.js', $stat('app.js'), true));
+
+        $patterns = new ConcreteFileAnalyzer();
+        $this->assertSame('File2.PHP', $spelling->invoke($patterns, $dir, 'File2.PHP', $stat('File2.php'), true));
+        $this->assertSame('File2.PHP', $spelling->invoke($patterns, $dir, 'File2.php', $stat('File2.php')));
+        $this->assertFalse($respelled->getValue($patterns));
 
         // A file with more links folds only to a case variant, and only
         // where the volume folds case.
@@ -4418,6 +4448,238 @@ class AbstractFileAnalyzerTest extends TestCase
             [$project . "/app/cafe\u{0301}/C.php"],
             $this->caseAnalyzer(["app/cafe\u{0301}", "app/caf\u{00e9}"])->getPhpFilesPublic()
         );
+    }
+
+    // =========================================================================
+    // Folding below an unlistable directory, continued -
+    // ShieldCI/analyzers-core#127, #128, #129
+    //
+    // Whether two case variants of a hard-linked file are one name was asked
+    // of the nearest lettered segment of the path as given: never under a
+    // relative base with no separator ('proj'), and of the wrong volume
+    // through a link or below a mount point. And a file's extension-only
+    // case variants were never folded, so a walk met the file twice.
+    // =========================================================================
+
+    public function testHardLinkedCaseVariantsUnderABaseWithNoSeparatorYieldOnce(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $cwd = (string) getcwd();
+        $project = $this->testDir . '/proj';
+        mkdir($project);
+        file_put_contents($project . '/A.php', "<?php\n");
+
+        if (! @link($project . '/A.php', $project . '/twin.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $this->lock($project, 0111);
+        chdir($this->testDir);
+
+        try {
+            foreach (['proj', './proj'] as $base) {
+                $analyzer = new ConcreteFileAnalyzer();
+                $analyzer->setBasePath($base)->setPaths(['A.php', 'a.php']);
+
+                $this->assertSame([$base . '/A.php'], $analyzer->getPhpFilesPublic(), $base);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testCaseVariantHardLinksUnderABaseWithNoSeparatorStayApartWhereNamesKeepCase(): void
+    {
+        $project = $this->caseSensitiveHardLinks('X.php', 'x.php');
+        $cwd = (string) getcwd();
+        chdir($project);
+
+        try {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath('app')->setPaths(['X.php', 'x.php']);
+
+            $this->assertSame(['app/X.php', 'app/x.php'], $analyzer->getPhpFilesPublic());
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testWhetherAVolumeFoldsCaseIsAskedOfARelativeDirectoryWithNoSeparator(): void
+    {
+        $folds = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldsCase');
+        $cwd = (string) getcwd();
+        chdir($this->testDir);
+
+        try {
+            $this->assertSame($this->isCaseInsensitiveFilesystem(), $folds->invoke(null, 'src'));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testWhetherAVolumeFoldsCaseIsAskedOfTheVolumeALinkLeadsTo(): void
+    {
+        // $device stands in for a mount at '<T>/mnt': it and everything
+        // below it on a volume of their own. The name 'mnt' is stored on the
+        // volume above, so it cannot answer for the one below, where '1' has
+        // no letter. Runs on any volume; folds only where the temp
+        // directory folds.
+        $folds = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldsCase');
+        $insensitive = $this->isCaseInsensitiveFilesystem();
+        mkdir($this->testDir . '/mnt/1', 0777, true);
+        mkdir($this->testDir . '/real');
+
+        if (! @symlink($this->testDir . '/mnt/1', $this->testDir . '/app') || ! @symlink($this->testDir . '/real', $this->testDir . '/1')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        try {
+            $mount = (string) realpath($this->testDir . '/mnt');
+            $device = static fn (string $path): int => $path === $mount || str_starts_with($path, $mount . '/') ? 2 : 1;
+
+            $this->assertFalse($folds->invoke(null, $this->testDir . '/mnt/1', $device));
+            // The link's own name is on the volume above too.
+            $this->assertFalse($folds->invoke(null, $this->testDir . '/app', $device));
+            // A link with no letter answers for the lettered directory it
+            // leads to.
+            $this->assertSame($insensitive, $folds->invoke(null, $this->testDir . '/1', $device));
+            // One volume: the nearest lettered segment answers.
+            $this->assertSame($insensitive, $folds->invoke(null, $this->testDir . '/app'));
+            $this->assertSame($insensitive, $folds->invoke(null, $this->testDir . '/mnt/1'));
+            // Nothing to resolve, or no lettered name to ask: no fold.
+            $this->assertFalse($folds->invoke(null, $this->testDir . '/gone'));
+            $this->assertFalse($folds->invoke(null, '/'));
+        } finally {
+            // Removed here: the cleanup would follow them.
+            @unlink($this->testDir . '/app');
+            @unlink($this->testDir . '/1');
+        }
+    }
+
+    public function testHardLinksOfALinkDoNotMakeAVolumeLookCaseFolding(): void
+    {
+        // 'LNK' and 'lnk' are two names of one link on a case-sensitive
+        // volume: the directory it leads to answers, and 'real' has no
+        // other case there.
+        $this->requireCaseSensitiveFilesystem();
+        $folds = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldsCase');
+        mkdir($this->testDir . '/real');
+        mkdir($this->testDir . '/x');
+
+        if (! @symlink($this->testDir . '/real', $this->testDir . '/x/LNK')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        try {
+            if (! @link($this->testDir . '/x/LNK', $this->testDir . '/x/lnk') || ! is_link($this->testDir . '/x/lnk')) {
+                $this->markTestSkipped('link() does not hard-link a symlink here');
+            }
+
+            $this->assertFalse($folds->invoke(null, $this->testDir . '/x/LNK'));
+        } finally {
+            @unlink($this->testDir . '/x/LNK');
+            @unlink($this->testDir . '/x/lnk');
+        }
+    }
+
+    public function testExtensionCaseVariantsBelowAnUnlistableDirectoryAreWalkedOnce(): void
+    {
+        // Whichever comes first, the file is walked once, under the
+        // spelling shouldAnalyzeFile() analyses.
+        $this->requireCaseInsensitiveFilesystem();
+        $project = $this->bladeProject();
+        $this->lock($project . '/views', 0111);
+
+        foreach ([['views/V.blade.php', 'views/v.blade.PHP'], ['views/v.blade.PHP', 'views/V.blade.php']] as $paths) {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($project)->setPaths($paths);
+            $label = implode(', ', $paths);
+
+            $this->assertSame([$project . '/views/V.blade.php'], $this->pathnamesOf($analyzer->getFilesToAnalyzePublic()), $label);
+            $this->assertSame([$project . '/views/V.blade.php'], $analyzer->getPhpFilesPublic(), $label);
+            $this->assertSame([], $analyzer->getMissingPathsPublic(), $label);
+            $this->assertSame([], $analyzer->getUnreadablePathsPublic(), $label);
+        }
+
+        // Alone, the uppercase extension is walked but not analysed.
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($project)->setPaths(['views/v.blade.PHP']);
+
+        $this->assertSame([$project . '/views/v.blade.PHP'], $this->pathnamesOf($analyzer->getFilesToAnalyzePublic()));
+        $this->assertSame([], $analyzer->getPhpFilesPublic());
+    }
+
+    public function testExtensionCaseVariantsInAListableDirectoryAreWalkedOnce(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $project = $this->bladeProject();
+
+        foreach ([['views/V.blade.php', 'views/v.blade.PHP'], ['views/v.blade.PHP', 'views/V.blade.php']] as $paths) {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($project)->setPaths($paths);
+
+            $this->assertSame([$project . '/views/v.blade.php'], $this->pathnamesOf($analyzer->getFilesToAnalyzePublic()), implode(', ', $paths));
+        }
+    }
+
+    public function testExcludesInEitherExtensionCaseApplyBelowAnUnlistableDirectoryAsInAListableOne(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $project = $this->bladeProject();
+        $orders = [['views/V.blade.php', 'views/v.blade.PHP'], ['views/v.blade.PHP', 'views/V.blade.php']];
+        $patterns = ['views/V.blade.php', 'views/v.blade.PHP', 'views/v.blade.php', 'views/V.BLADE.PHP'];
+        $kept = function (array $paths, string $pattern) use ($project): array {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($project)->setPaths($paths)->setExcludePatterns([$pattern]);
+
+            return $analyzer->getPhpFilesPublic();
+        };
+        $listed = [];
+
+        foreach ($orders as $i => $paths) {
+            foreach ($patterns as $pattern) {
+                $listed[$i][$pattern] = count($kept($paths, $pattern));
+            }
+        }
+
+        $this->lock($project . '/views', 0111);
+
+        foreach ($orders as $i => $paths) {
+            foreach ($patterns as $pattern) {
+                $this->assertSame($listed[$i][$pattern], count($kept($paths, $pattern)), implode(', ', $paths) . ' - ' . $pattern);
+            }
+        }
+    }
+
+    public function testExtensionCaseVariantsBelowAnUnlistableDirectoryKeepALowercaseExtensionForOtherConsumers(): void
+    {
+        // A consumer that walks the files itself and keeps a lowercase
+        // extension byte for byte ('js') still meets the file, whichever
+        // entry comes first.
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->testDir . '/js-project';
+        mkdir($base . '/js', 0777, true);
+        file_put_contents($base . '/js/app.js', "x\n");
+        $this->lock($base . '/js', 0111);
+
+        foreach ([['js/App.JS', 'js/app.js'], ['js/app.js', 'js/App.JS']] as $paths) {
+            $analyzer = new JavaScriptFileAnalyzer();
+            $analyzer->setBasePath($base)->setPaths($paths);
+
+            $this->assertSame([$base . '/js/app.js'], $analyzer->walkedJavaScript(), implode(', ', $paths));
+        }
+    }
+
+    /**
+     * <T>/blade-project/views/v.blade.php.
+     */
+    private function bladeProject(): string
+    {
+        $project = $this->testDir . '/blade-project';
+        mkdir($project . '/views', 0777, true);
+        file_put_contents($project . '/views/v.blade.php', "<?php\n");
+
+        return $project;
     }
 
     // =========================================================================
@@ -6739,11 +7001,11 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame([], $listings->getValue($analyzer));
     }
 
-    public function testAHardLinkBelowAnUnlistableDirectoryIsNeverFolded(): void
+    public function testAHardLinkBelowAnUnlistableDirectoryIsFoldedOnlyWhereItsVolumeFoldsCase(): void
     {
         // Below a directory that cannot be listed, a hard-linked name is
-        // not folded at all: unlistedSpelling() would ask foldsCase(), which
-        // answers for the wrong volume below a link onto another one (#129).
+        // folded where the volume holding the directory folds case
+        // (foldsCase(), #129), and kept apart where it holds both names.
         $base = $this->testDir . '/proj133r4';
         mkdir($base . '/app', 0777, true);
         file_put_contents($base . '/app/X.php', "<?php\n");
@@ -6761,11 +7023,11 @@ class AbstractFileAnalyzerTest extends TestCase
         $analyzer = new ConcreteFileAnalyzer();
         $analyzer->setBasePath($base)->setPaths([$entry])->setExcludePatterns([$insensitive ? '*/x.php' : '*/X.php']);
 
-        $this->assertSame([$base . '/' . $entry], $analyzer->getPhpFilesPublic());
+        $this->assertSame($insensitive ? [] : [$base . '/' . $entry], $analyzer->getPhpFilesPublic());
 
         $sameName = new \ReflectionMethod(AbstractFileAnalyzer::class, 'sameName');
-        $this->assertFalse($sameName->invoke($analyzer, $base . '/app', 'x.php', 'X.php'));
-        $this->assertFalse($sameName->invoke($analyzer, $base . '/app', 'X.php', 'x.php'));
+        $this->assertSame($insensitive, $sameName->invoke($analyzer, $base . '/app', 'x.php', 'X.php'));
+        $this->assertSame($insensitive, $sameName->invoke($analyzer, $base . '/app', 'X.php', 'x.php'));
     }
 
     /**
