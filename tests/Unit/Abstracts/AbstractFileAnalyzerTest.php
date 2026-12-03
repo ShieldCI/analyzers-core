@@ -3609,7 +3609,7 @@ class AbstractFileAnalyzerTest extends TestCase
         // Stands in for lstat(): the name's file identity, null when it
         // cannot be stat'ed. 'APP' and 'app' are one file here, as on a
         // case-insensitive filesystem.
-        $identities = ['app' => '1:10', 'APP' => '1:10', 'App' => '1:10', 'P.php' => '1:20', 'p.php' => '1:20', 'Q.php' => '1:20', 'x' => '1:30', 'É' => '1:40', 'é' => '1:40', 'y' => '1:40'];
+        $identities = ['app' => '1:10', 'APP' => '1:10', 'App' => '1:10', 'P.php' => '1:20', 'p.php' => '1:20', 'Q.php' => '1:20', 'x' => '1:30', 'É' => '1:40', 'é' => '1:40', 'y' => '1:40', 'Ω' => '1:50', 'v' => '1:50', 'w' => '1:50'];
         $identity = static fn (string $name): ?string => $identities[$name] ?? null;
         // A host whose lstat() leaves ino at 0 (older Windows builds): every
         // name looks like the same file, so the name has to decide.
@@ -3623,7 +3623,10 @@ class AbstractFileAnalyzerTest extends TestCase
             ['APP', ['.', '..', 'app', 'x'], $identity, 'app'],
             // Same file under two names (a hard link): the case variant wins.
             ['p.php', ['.', '..', 'P.php', 'Q.php'], $identity, 'P.php'],
-            // Same file under names that are no ASCII case variant: unsure.
+            // Same file under names that are no case variant: unsure.
+            ['Ω', ['.', '..', 'v', 'w'], $identity, null],
+            // Nor where one is a Unicode case variant (#153): unlike an
+            // ASCII one, it may be a fold the volume does not make.
             ['É', ['.', '..', 'é', 'y'], $identity, null],
             // Unique by identity even where ASCII folding cannot see it.
             ['É', ['.', '..', 'é', 'x'], $identity, 'é'],
@@ -3655,11 +3658,13 @@ class AbstractFileAnalyzerTest extends TestCase
         $identity = static function (string $name) use (&$calls): string {
             $calls[] = $name;
 
-            return in_array($name, ['É', 'é'], true) ? '1:40' : '1:' . crc32($name);
+            return in_array($name, ['Ω', 'x'], true) ? '1:40' : '1:' . crc32($name);
         };
 
-        $this->assertSame('é', $method->invoke(null, 'É', ['.', '..', 'é', 'x'], $identity));
-        $this->assertSame(['É', 'é', 'x'], $calls);
+        // 'Ω' has no case variant listed (#153), so only the full
+        // comparison finds 'x'.
+        $this->assertSame('x', $method->invoke(null, 'Ω', ['.', '..', 'é', 'x'], $identity));
+        $this->assertSame(['Ω', 'é', 'x'], $calls);
     }
 
     public function testListedSpellingStatsOnlyTheCaseVariantsWhenOneIsTheFile(): void
@@ -5193,6 +5198,320 @@ class AbstractFileAnalyzerTest extends TestCase
         $normalForms->setValue($walk, [$dir . '/' => [$nfd => $nfc]]);
         $walk->getPhpFilesPublic();
         $this->assertSame([], $normalForms->getValue($walk));
+    }
+
+    // =========================================================================
+    // A Unicode-case-only segment stats every sibling - ShieldCI/analyzers-core#153
+    //
+    // strcasecmp() folds ASCII only, so 'CAFÉ0' over an on-disk 'café0' found
+    // no ASCII case variant and no name normalising alike, and fell through
+    // to comparing every listed name by identity: 20,002 lstat() calls in a
+    // directory of 20,003 names.
+    // =========================================================================
+
+    public function testAUnicodeCaseVariantStatsOnlyTheNamesThatFoldAlike(): void
+    {
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'listedSpelling');
+        $nfc = "caf\u{00e9}0";
+        $nfdUpper = "CAFE\u{0301}0";
+        $listing = ['.', '..'];
+
+        for ($i = 0; $i < 1000; $i++) {
+            $listing[] = "caf\u{00e9}" . ($i + 1);
+            $listing[] = "f{$i}";
+        }
+
+        $listing[] = $nfc;
+        $count = count($listing);
+        // Every file here has one name (no hard link): the step's one
+        // candidate answers on its own.
+        $one = static fn (string $name): bool => false;
+
+        foreach (["CAF\u{00C9}0", $nfdUpper, "Caf\u{00C9}0"] as $segment) {
+            $calls = [];
+            $identity = static function (string $name) use (&$calls, $segment, $nfc): string {
+                $calls[] = $name;
+
+                return in_array($name, [$segment, $nfc], true) ? '1:1' : '1:' . crc32($name);
+            };
+
+            // One lstat for the typed name, one for the one name that folds
+            // alike - not one per sibling.
+            $this->assertSame($nfc, $method->invoke(null, $segment, $listing, $identity, null, null, $one), bin2hex($segment));
+            $this->assertCount(2, $calls, bin2hex($segment));
+            $this->assertSame([$segment, $nfc], $calls, bin2hex($segment));
+        }
+
+        // Stored in NFD, reached in uppercase NFC.
+        $nfd = "cafe\u{0301}0";
+        $calls = [];
+        $this->assertSame($nfd, $method->invoke(null, "CAF\u{00C9}0", [...array_slice($listing, 0, -1), $nfd], static function (string $name) use (&$calls, $nfd): string {
+            $calls[] = $name;
+
+            return in_array($name, ["CAF\u{00C9}0", $nfd], true) ? '1:1' : '1:' . crc32($name);
+        }, null, null, $one));
+        $this->assertSame(["CAF\u{00C9}0", $nfd], $calls);
+
+        // A fold that ends in ASCII reaches the ASCII names too: LATIN SMALL
+        // LETTER LONG S folds to 's'.
+        $calls = [];
+        $this->assertSame('SX', $method->invoke(null, "\u{017F}x", ['.', '..', 'SX', 'f1', "\u{00f1}"], static function (string $name) use (&$calls): string {
+            $calls[] = $name;
+
+            return in_array($name, ["\u{017F}x", 'SX'], true) ? '1:1' : '1:' . crc32($name);
+        }, null, null, $one));
+        $this->assertSame(["\u{017F}x", 'SX'], $calls);
+
+        // When none of those is the file, every name is still compared, and
+        // exactly one must be the file.
+        $other = static fn (string $name): string => in_array($name, ["CAF\u{00C9}0", 'f7'], true) ? '1:1' : '1:' . crc32($name);
+        $this->assertSame('f7', $method->invoke(null, "CAF\u{00C9}0", $listing, $other, null, null, $one));
+        $twins = static fn (string $name): string => in_array($name, ["CAF\u{00C9}0", 'f7', 'f8'], true) ? '1:1' : '1:' . crc32($name);
+        $this->assertNull($method->invoke(null, "CAF\u{00C9}0", $listing, $twins, null, null, $one));
+
+        // Two names that fold alike and are both the file (one hard-linked
+        // to the other, on a volume keeping them apart): unsure.
+        $this->assertNull($method->invoke(null, "CAF\u{00C9}0", ['.', '..', $nfc, $nfd, 'f1'], static fn (string $name): string => in_array($name, ["CAF\u{00C9}0", $nfc, $nfd], true) ? '1:1' : '1:' . crc32($name), null, null, $one));
+
+        // A candidate whose file may have another name is checked against
+        // the whole listing: alone there it still wins, one lstat per name.
+        $calls = [];
+        $this->assertSame($nfc, $method->invoke(null, "CAF\u{00C9}0", $listing, static function (string $name) use (&$calls, $nfc): string {
+            $calls[] = $name;
+
+            return in_array($name, ["CAF\u{00C9}0", $nfc], true) ? '1:1' : '1:' . crc32($name);
+        }, null, null, static fn (string $name): bool => $name === $nfc));
+        $this->assertCount($count, $calls);
+
+        // Without mbstring the step is skipped and the full comparison
+        // still decides, one lstat per name.
+        $calls = [];
+        $this->assertSame($nfc, $method->invoke(null, "CAF\u{00C9}0", $listing, static function (string $name) use (&$calls, $nfc): string {
+            $calls[] = $name;
+
+            return in_array($name, ["CAF\u{00C9}0", $nfc], true) ? '1:1' : '1:' . crc32($name);
+        }, null, null, $one, false));
+        $this->assertCount($count - 1, $calls);
+    }
+
+    public function testTheCaselessListingIsBuiltOncePerDirectoryPerWalk(): void
+    {
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        // 'CAFÉ0' reached as itself, listed only as its hard link 'café0'
+        // (on a volume that folds Unicode case, one name anyway), so
+        // segmentSpelling() gets as far as the case folds on any volume.
+        $dir = $this->testDir . '/src';
+        $upper = "CAF\u{00C9}0";
+        $lower = "caf\u{00e9}0";
+        file_put_contents($dir . '/' . $upper, '');
+        @link($dir . '/' . $upper, $dir . '/' . $lower);
+        $listings = new \ReflectionProperty(AbstractFileAnalyzer::class, 'listings');
+        $normalForms = new \ReflectionProperty(AbstractFileAnalyzer::class, 'normalForms');
+        $segmentSpelling = new \ReflectionMethod(AbstractFileAnalyzer::class, 'segmentSpelling');
+        $analyzer = new ConcreteFileAnalyzer();
+        $listings->setValue($analyzer, [$dir . '/' => ['.', '..', $lower]]);
+        $cached = [$dir . '/' => [$lower => $lower], $dir . "/\0" => [$lower => "cafe\u{0301}0"]];
+
+        $this->assertSame($lower, $segmentSpelling->invoke($analyzer, $dir, $upper));
+        $this->assertSame($cached, $normalForms->getValue($analyzer));
+
+        // A later segment in the same directory reuses them.
+        $listings->setValue($analyzer, [$dir . '/' => ['.', '..', $lower, "\u{00f1}"]]);
+        $this->assertSame($lower, $segmentSpelling->invoke($analyzer, $dir, $upper));
+        $this->assertSame($cached, $normalForms->getValue($analyzer));
+    }
+
+    public function testTheCaselessFormPutsTogetherWhatTheOtherFoldsDo(): void
+    {
+        // caselessForm() is Unicode's canonical caseless match, full folding
+        // between NFDs: for every code point it must put together whatever
+        // simple folding, mb_strtolower() and NFC do, so no fold a volume
+        // may follow is split by it (#153).
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'caselessForm');
+        $first = ['simple' => [], 'lower' => [], 'nfc' => []];
+        $split = [];
+
+        for ($code = 0; $code <= 0x2FFFF; $code++) {
+            if ($code >= 0xD800 && $code <= 0xDFFF) {
+                continue;
+            }
+
+            $char = (string) mb_chr($code, 'UTF-8');
+            $form = $method->invoke(null, (string) \Normalizer::normalize($char));
+
+            if (! is_string($form)) {
+                $split[] = sprintf('U+%04X', $code);
+
+                continue;
+            }
+
+            $keys = [
+                'simple' => mb_convert_case($char, MB_CASE_FOLD_SIMPLE, 'UTF-8'),
+                'lower' => mb_strtolower($char, 'UTF-8'),
+                'nfc' => (string) \Normalizer::normalize($char),
+            ];
+
+            foreach ($keys as $fold => $key) {
+                if (($first[$fold][$key] ??= $form) !== $form) {
+                    $split[] = sprintf('%s U+%04X', $fold, $code);
+                }
+            }
+        }
+
+        $this->assertSame([], $split);
+        $this->assertSame('ss', $method->invoke(null, "\u{00DF}"));
+        $this->assertSame("cafe\u{0301}0", $method->invoke(null, "CAF\u{00C9}0"));
+
+        // Each Greek letter whose fold decomposes meets its uppercase
+        // spelling typed with combining marks; folding the NFC form alone
+        // missed all eleven.
+        foreach ([0x0390, 0x03B0, 0x1FB7, 0x1FC7, 0x1FD2, 0x1FD3, 0x1FD7, 0x1FE2, 0x1FE3, 0x1FE7, 0x1FF7] as $code) {
+            $char = (string) mb_chr($code, 'UTF-8');
+            $typed = (string) \Normalizer::normalize(mb_strtoupper((string) \Normalizer::normalize($char, \Normalizer::FORM_D), 'UTF-8'));
+            $this->assertNotSame($char, $typed);
+            $this->assertSame($method->invoke(null, $char), $method->invoke(null, $typed), sprintf('U+%04X', $code));
+        }
+    }
+
+    public function testHardLinkFoldMatchTheVolumeDoesNotMakeIsAmbiguous(): void
+    {
+        // 'Σ' folds to 'σ' and to 'ς' in full, but HFS+ folds 'ς' to
+        // nothing else and ignores ZERO WIDTH NON-JOINER: there 'Σ' reaches
+        // 'U+200C σ', and 'ς' is a hard link to it. The fold step cannot
+        // tell, so a file with more names leaves it to the full comparison,
+        // which sees both (#153). Without $linked, every file may.
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $m = new \ReflectionMethod(AbstractFileAnalyzer::class, 'listedSpelling');
+        $listing = ['.', '..', "\u{200C}\u{03C3}", "\u{03C2}", 'other'];
+        $id = static fn (string $n): string => in_array($n, ["\u{03A3}", "\u{200C}\u{03C3}", "\u{03C2}"], true) ? '1:1' : '1:' . crc32($n);
+        $this->assertNull($m->invoke(null, "\u{03A3}", $listing, $id));
+    }
+
+    public function testGreekDialytikaTonosStatsOnlyTheFoldMatch(): void
+    {
+        // Typed 'Ϊ́0' folds to 'U+03CA U+0301 0', on-disk 'ΐ0' (U+0390) to
+        // 'U+03B9 U+0308 U+0301 0': only NFD around the fold meets them, so
+        // folding the NFC form stat'ed every sibling (#153).
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $m = new \ReflectionMethod(AbstractFileAnalyzer::class, 'listedSpelling');
+        $disk = "\u{0390}0";
+        $typed = "\u{03AA}\u{0301}0";
+        $l = ['.', '..'];
+        for ($i = 0; $i < 1000; $i++) {
+            $l[] = "\u{03B1}{$i}";
+            $l[] = "f{$i}";
+        }
+        $l[] = $disk;
+        $calls = [];
+        $id = static function (string $n) use (&$calls, $disk, $typed): string {
+            $calls[] = $n;
+
+            return in_array($n, [$disk, $typed], true) ? '1:1' : '1:' . crc32($n);
+        };
+        $this->assertSame($disk, $m->invoke(null, $typed, $l, $id, null, null, static fn (string $n): bool => false));
+        $this->assertCount(2, $calls);
+    }
+
+    public function testOnlyAFileWithMoreLinksMayHaveOtherNames(): void
+    {
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'mayHaveOtherNames');
+        $dir = $this->testDir . '/src';
+        file_put_contents($dir . '/one.php', '');
+        file_put_contents($dir . '/two.php', '');
+
+        $this->assertFalse($method->invoke(null, $dir . '/one.php'));
+        // A directory has one name, however many links its subdirectories
+        // give it.
+        mkdir($dir . '/sub/deeper', 0777, true);
+        $this->assertFalse($method->invoke(null, $dir . '/sub'));
+        // Not stat'able: nothing can be told.
+        $this->assertTrue($method->invoke(null, $dir . '/missing'));
+
+        if (! @link($dir . '/two.php', $dir . '/two-link.php')) {
+            $this->markTestSkipped('needs hard links');
+        }
+
+        $this->assertTrue($method->invoke(null, $dir . '/two.php'));
+    }
+
+    public function testAUnicodeCaseVariantOfAHardLinkedFileStaysUnsureOnDisk(): void
+    {
+        // The walk wires mayHaveOtherNames() in (#153): 'ÉLAN.php' folds to
+        // the on-disk 'élan.php', but that file is hard-linked to
+        // 'other.php', so the full comparison sees both and stays unsure,
+        // as master did.
+        $dir = $this->testDir . '/src';
+        touch($dir . "/\u{E9}lan.php");
+
+        if (! @link($dir . "/\u{E9}lan.php", $dir . '/other.php') || ! file_exists($dir . "/\u{C9}LAN.php")) {
+            $this->markTestSkipped('needs hard links on a volume that folds Unicode case');
+        }
+
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'segmentSpelling');
+        $this->assertNull($method->invoke(new ConcreteFileAnalyzer(), $dir, "\u{C9}LAN.php"));
+    }
+
+    public function testTheCaselessStepAnswersWithoutTheFullComparisonInTheWalk(): void
+    {
+        // And a file with one name answers from the caseless step alone: a
+        // decoy only the full comparison stats reaches the same directory,
+        // which would leave it unsure (#153).
+        $dir = $this->testDir . '/src';
+        mkdir($dir . "/caf\u{E9}0");
+
+        if (! is_dir($dir . "/CAF\u{C9}0")) {
+            $this->markTestSkipped('needs a volume that folds Unicode case');
+        }
+
+        $analyzer = new ConcreteFileAnalyzer();
+        (new \ReflectionProperty(AbstractFileAnalyzer::class, 'listings'))->setValue($analyzer, [$dir . '/' => ['.', '..', "caf\u{E9}0", "../src/caf\u{E9}0"]]);
+        $this->assertSame("caf\u{E9}0", (new \ReflectionMethod(AbstractFileAnalyzer::class, 'segmentSpelling'))->invoke($analyzer, $dir, "CAF\u{C9}0"));
+    }
+
+    public function testAUnicodeCaseOnlyExcludeStillAppliesOnAVolumeThatFoldsIt(): void
+    {
+        // The on-disk control: 'big/CAFÉ0/*', in either normal form,
+        // excludes what lies under 'big/café0' where the volume folds
+        // Unicode case (APFS), and nothing beside it.
+        $project = $this->unreadableProject();
+        $big = $project . '/big';
+        mkdir($big . "/caf\u{00e9}0", 0777, true);
+        file_put_contents($big . "/caf\u{00e9}0/X.php", "<?php\n");
+
+        for ($i = 1; $i <= 20; $i++) {
+            mkdir($big . "/caf\u{00e9}{$i}");
+        }
+
+        file_put_contents($big . "/caf\u{00e9}1/Y.php", "<?php\n");
+
+        if (! is_dir($big . "/CAF\u{00C9}0")) {
+            $this->markTestSkipped('needs a filesystem that folds Unicode case (APFS)');
+        }
+
+        $this->assertSame([$big . "/caf\u{00e9}0/X.php", $big . "/caf\u{00e9}1/Y.php"], $this->sortedPhpFiles($this->caseAnalyzer(['big'])));
+
+        foreach (["big/CAF\u{00C9}0/*", "big/CAFE\u{0301}0/*"] as $pattern) {
+            $walk = $this->caseAnalyzer(['big']);
+            $walk->setExcludePatterns([$pattern]);
+            $this->assertSame([$big . "/caf\u{00e9}1/Y.php"], $this->sortedPhpFiles($walk), bin2hex($pattern));
+        }
     }
 
     public function testAnExcludeThroughALinkToABaseNamedWithAStarIsLeftAsWritten(): void
@@ -6781,6 +7100,87 @@ class AbstractFileAnalyzerTest extends TestCase
             static fn (string $form): bool => \Normalizer::normalize($form, \Normalizer::FORM_D) === $form && preg_match($pattern, $form) !== 1
         );
         $this->assertSame([], array_values($unlisted));
+
+        // And nothing more (#156): outside the CJK ideograph ranges the
+        // class keeps broad on purpose, a code point matches it exactly when
+        // such a key starts with it, so 'U+2013' (EN DASH) or a CJK
+        // punctuation mark no longer builds the table for nothing. One
+        // preg_match_all() over every code point, not a call per code point.
+        $broad = [[0x3400, 0x9FFF], [0x20000, 0x2FFFF]];
+        $starts = [];
+
+        foreach (array_keys($sources) as $form) {
+            if (\Normalizer::normalize($form, \Normalizer::FORM_D) === $form) {
+                $starts[] = (int) mb_ord($form, 'UTF-8');
+            }
+        }
+
+        $outsideBroad = static function (int $code) use ($broad): bool {
+            foreach ($broad as [$first, $last]) {
+                if ($code >= $first && $code <= $last) {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+
+        $all = '';
+
+        for ($code = 0; $code <= 0x10FFFF; $code++) {
+            if (($code < 0xD800 || $code > 0xDFFF) && $outsideBroad($code)) {
+                $all .= (string) mb_chr($code, 'UTF-8');
+            }
+        }
+
+        preg_match_all($pattern, $all, $matches);
+        $matched = array_map(static fn (string $char): int => (int) mb_ord($char, 'UTF-8'), $matches[0]);
+        $expected = array_values(array_unique(array_filter($starts, $outsideBroad)));
+        sort($expected);
+        // As runs ('0300-0301 0308'), so a failure reads at a glance.
+        $runs = static function (array $codes): string {
+            $text = '';
+
+            foreach ($codes as $i => $code) {
+                $starts = ($codes[$i - 1] ?? null) !== $code - 1;
+                $ends = ($codes[$i + 1] ?? null) !== $code + 1;
+                $text .= ($starts ? sprintf(' %04X', $code) : '') . (! $starts && $ends ? sprintf('-%04X', $code) : '');
+            }
+
+            return ltrim($text);
+        };
+        $this->assertSame($runs($expected), $runs($matched));
+    }
+
+    public function testANameWithNoKeyOfTheCanonicalTableNeverBuildsIt(): void
+    {
+        // EN DASH, EURO SIGN, HORIZONTAL ELLIPSIS and RIGHT SINGLE QUOTATION
+        // MARK lie in U+2000-2AFF, which the precheck took whole, though the
+        // table has only U+2002, U+2003 and U+2ADD there: each built the
+        // 1,020-key table once per process for nothing (#156).
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'canonicalAlternative');
+        $table = new \ReflectionProperty(AbstractFileAnalyzer::class, 'canonicalSources');
+
+        foreach (["2024\u{2013}25", "\u{20AC}", "\u{2026}", "it\u{2019}s", "\u{3001}x"] as $name) {
+            $table->setValue(null, null);
+            $this->assertSame($name, $method->invoke(null, $name));
+            $this->assertTrue($table->getValue() === null, sprintf('table built for %s', bin2hex($name)));
+        }
+
+        // A name holding a key still builds it and gets its alternative:
+        // KELVIN SIGN for 'K', EN QUAD for EN SPACE (U+2000 normalises to
+        // U+2002), each name already in both normal forms.
+        foreach (['K1' => "\u{212A}1", "a\u{2002}b" => "a\u{2000}b"] as $name => $alternative) {
+            $this->assertSame($name, \Normalizer::normalize($name));
+            $this->assertSame($name, \Normalizer::normalize($name, \Normalizer::FORM_D));
+            $table->setValue(null, null);
+            $this->assertSame($alternative, $method->invoke(null, $name));
+            $this->assertIsArray($table->getValue());
+        }
     }
 
     // =========================================================================
