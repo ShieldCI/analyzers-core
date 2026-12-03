@@ -34,12 +34,31 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     private const CANONICAL_SOURCE_BLOCKS = [[0x0340, 0x0FFF], [0x1F00, 0x2FFF], [0xF900, 0xFB4F], [0x1D100, 0x1D1FF], [0x2F800, 0x2FA1F]];
 
     /**
-     * A character class holding at least one character of every NFD key of
-     * canonicalSources(): a name without one has no piece to replace, so
-     * canonicalAlternative() never builds the table for it ('привет', NFC
-     * 'café' on ext4). A test checks it against the table.
+     * A character class holding the first character of every key of
+     * canonicalSources() that is its own NFD: a name without one holds no
+     * such key, so canonicalAlternative() never builds the table for it
+     * ('привет', NFC 'café' on ext4, '2024–25', '€', '…', '’').
+     *
+     * It lists those first characters and nothing more (#156), but for the
+     * CJK ideographs: it took whole blocks before - U+2000-2AFF, where the
+     * keys begin only with U+2002, U+2003 and U+2ADD, and U+3000-303F, which
+     * has only U+3008-3009 - so a name with an EN DASH or a curly quote
+     * built the 1,020-key table once per process for nothing. A key that
+     * is not its own NFD (U+00C5, the precomposed Greek accented letters)
+     * is left out: canonicalAlternative() is asked only for a name in both
+     * normal forms, which holds no character NFD decomposes, and so no such
+     * key.
+     *
+     * The ideographs, U+3400-9FFF and U+20000-2FFFF, stay whole on purpose:
+     * their keys are about 900 code points scattered in over 860 runs, the
+     * targets of the CJK compatibility ideographs, so listing them would
+     * make a pattern of some ten kilobytes for little - a CJK name holding
+     * an ideograph, which nearly every one does, builds the table at most
+     * once per process. A test checks the class against the table both
+     * ways: every key matches it, and outside the two ideograph ranges no
+     * other code point does.
      */
-    private const CANONICAL_TARGET_CHARS = '/[K;`\x{00B4}\x{00B7}\x{02B9}\x{0300}-\x{03FF}\x{0590}-\x{05FF}\x{0900}-\x{0B7F}\x{0F00}-\x{0FFF}\x{2000}-\x{2AFF}\x{3000}-\x{303F}\x{3400}-\x{9FFF}\x{1D100}-\x{1D1FF}\x{20000}-\x{2FFFF}]/u';
+    private const CANONICAL_TARGET_CHARS = '/[K;`\x{00B4}\x{00B7}\x{02B9}\x{0300}-\x{0301}\x{0308}\x{0313}\x{03A9}\x{03B9}\x{05D0}-\x{05D6}\x{05D8}-\x{05DC}\x{05DE}\x{05E0}-\x{05E1}\x{05E3}-\x{05E4}\x{05E6}-\x{05EA}\x{05F2}\x{0915}-\x{0917}\x{091C}\x{0921}-\x{0922}\x{092B}\x{092F}\x{09A1}-\x{09A2}\x{09AF}\x{0A16}-\x{0A17}\x{0A1C}\x{0A2B}\x{0A32}\x{0A38}\x{0B21}-\x{0B22}\x{0F40}\x{0F42}\x{0F4C}\x{0F51}\x{0F56}\x{0F5B}\x{0F71}\x{0F90}\x{0F92}\x{0F9C}\x{0FA1}\x{0FA6}\x{0FAB}\x{0FB2}-\x{0FB3}\x{2002}-\x{2003}\x{2ADD}\x{3008}-\x{3009}\x{3400}-\x{9FFF}\x{1D157}-\x{1D158}\x{1D1B9}-\x{1D1BA}\x{20000}-\x{2FFFF}]/u';
 
     /**
      * The BMP blocks whose code points HFS+ never decomposes, as [first,
@@ -192,6 +211,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * as far as normalising (normalForms()), keyed like $listings, so one
      * directory is normalised once per walk however many segments are
      * matched in it (#113). Released with $listings, for the same reason.
+     *
+     * Under the same key with a NUL byte after the '/', the caseless forms
+     * of those names, for a listing listedSpelling() got as far as case
+     * folding (caselessForms(), #153), so a directory is folded once per
+     * walk too. No directory's key ends in a NUL byte, and keeping them
+     * here has them released, and swapped in by sameName(), with the NFC
+     * forms they are made from.
      *
      * @var array<string, array<string, string>>
      */
@@ -1020,7 +1046,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
             $part,
             $this->listings[$dir.'/'],
             static fn (string $name): ?string => self::fileIdentity($dir.'/'.$name),
-            fn (): array => $this->normalForms[$dir.'/'] ??= self::normalForms($this->listings[$dir.'/'])
+            fn (): array => $this->normalForms[$dir.'/'] ??= self::normalForms($this->listings[$dir.'/']),
+            fn (): array => $this->normalForms[$dir."/\0"] ??= self::caselessForms($this->normalForms[$dir.'/'] ??= self::normalForms($this->listings[$dir.'/'])),
+            static fn (string $name): bool => self::mayHaveOtherNames($dir.'/'.$name)
         );
     }
 
@@ -1637,19 +1665,36 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * (older Windows builds report 0 for every name). Only when no variant is
      * the same file are the names that normalise like it (NFC, ASCII case
      * aside) tried the same way, where ext-intl is loaded (#113). Only when
+     * none of those is the same file are the names that match it caselessly
+     * tried (caselessForm(), #153), where mbstring is loaded too: 'CAFÉ0'
+     * over an on-disk 'café0' differs from it in a non-ASCII letter's case,
+     * which neither strcasecmp() nor NFC folds, and so stat'ed every name in
+     * the directory - 20,002 lstat() calls in one of 20,003 names. Unlike
+     * an ASCII case variant, which every case-insensitive volume reaches,
+     * the one name this finds answers only when its file has no other name
+     * ($linked, mayHaveOtherNames()): a hard link to it could be the name
+     * the volume really folds to. Only when
      * none of those is the same file either is every listed name compared
-     * by identity, because the filesystem's folding is not strtolower() or
-     * NFC: APFS folds Unicode case too. Each step answers only when exactly
-     * one name it tried is the file.
+     * by identity, because the filesystem's folding is not exactly any of
+     * these (HFS+ folds case by its own table, Technical Note TN1150's, and
+     * ignores the zero-width code points besides), and the volume, not the
+     * step, has the last word. Each step answers only when exactly one name
+     * it tried is the file.
      *
-     * $forms answers normalForms() of $listing, so an instance caller can
-     * keep it for the walk; by default it is built on the spot.
+     * $forms answers normalForms() of $listing and $folds caselessForms() of
+     * those, so an instance caller can keep them for the walk; by default
+     * they are built on the spot. $linked answers whether the file a listed
+     * name reaches may have other names; by default every one may, so
+     * without it the caseless step never answers on its own. $mbstring is
+     * false in tests only.
      *
      * @param array<string> $listing
      * @param callable(string): (string|null) $identity
      * @param (\Closure(): array<string, string>)|null $forms
+     * @param (\Closure(): array<string, string>)|null $folds
+     * @param (\Closure(string): bool)|null $linked
      */
-    private static function listedSpelling(string $segment, array $listing, callable $identity, ?\Closure $forms = null): ?string
+    private static function listedSpelling(string $segment, array $listing, callable $identity, ?\Closure $forms = null, ?\Closure $folds = null, ?\Closure $linked = null, ?bool $mbstring = null): ?string
     {
         if (in_array($segment, $listing, true)) {
             return $segment;
@@ -1679,13 +1724,40 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         // so it is compared as listed, and only when the segment's form is
         // ASCII too (KELVIN SIGN normalises to 'K').
         if ($same === [] && class_exists(\Normalizer::class) && preg_match('//u', $segment) === 1 && ($form = \Normalizer::normalize($segment)) !== false) {
-            $near = array_keys(array_filter(($forms ?? static fn (): array => self::normalForms($listing))(), static fn (string $name): bool => strcasecmp($name, $form) === 0));
+            $forms ??= static fn (): array => self::normalForms($listing);
+            $near = array_keys(array_filter($forms(), static fn (string $name): bool => strcasecmp($name, $form) === 0));
 
             if (preg_match('/[\x80-\xff]/', $form) !== 1) {
                 $near = [...$near, ...array_filter($listing, static fn (string $name): bool => strcasecmp($name, $form) === 0)];
             }
 
             $same = array_values(array_filter($near, $isTyped));
+
+            // Then the names that match it caselessly (#153): 'CAFÉ0' for an
+            // on-disk 'café0' or 'cafe U+0301 0' stats one name, not the
+            // whole directory. A fold that ends in ASCII ('U+017F x' folds
+            // to 'sx') reaches the ASCII names too, which normalForms()
+            // leaves out; those the step above tried are not stat'ed again.
+            if ($same === [] && ($mbstring ?? function_exists('mb_convert_case'))) {
+                $caseless = self::caselessForm($form);
+                $tried = $near;
+                $near = array_keys(array_filter(($folds ?? static fn (): array => self::caselessForms($forms()))(), static fn (string $fold): bool => $fold === $caseless));
+
+                if (preg_match('/[\x80-\xff]/', $caseless) !== 1) {
+                    $near = [...$near, ...array_filter($listing, static fn (string $name): bool => strtolower($name) === $caseless)];
+                }
+
+                $same = array_values(array_filter(array_diff($near, $tried), $isTyped));
+
+                // Full folding is wider than any volume's (HFS+ keeps 'ς'
+                // and 'σ' apart), so a name that only folds alike may be a
+                // hard link the typed name does not reach. Where the file
+                // may have another name ($linked), the full comparison
+                // decides, as before #153.
+                if (count($same) === 1 && ($linked ?? static fn (string $name): bool => true)($same[0])) {
+                    $same = [];
+                }
+            }
         }
 
         // '.' and '..' are never candidates: neither is a name inside the
@@ -1725,6 +1797,65 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
         }
 
         return $forms;
+    }
+
+    /**
+     * caselessForm() of each NFC form in $forms, normalForms() of a
+     * listing, keyed by the name (#153); the NFC form folds as the name
+     * does. Called only with ext-intl and mbstring loaded.
+     *
+     * @param array<string, string> $forms
+     *
+     * @return array<string, string>
+     */
+    private static function caselessForms(array $forms): array
+    {
+        return array_map(self::caselessForm(...), $forms);
+    }
+
+    /**
+     * $name, a valid UTF-8 name, as Unicode's canonical caseless match
+     * compares it (#153): NFD(caseFold(NFD($name))), definition D145 of
+     * the Unicode Standard, so two names match when they differ only in
+     * case and normalisation - 'CAFÉ0' and 'café0', in either normal form.
+     *
+     * Full case folding (MB_CASE_FOLD), not simple, and not mb_strtolower():
+     * no one can tell which of these the volume follows - APFS folds by its
+     * own reading of Unicode, HFS+ by TN1150's table - and this puts
+     * together every two characters either other one does, plus some more
+     * ('ß' and 'SS'). Matching more names only costs an lstat() each, and
+     * the file's identity still decides. A test checks that against every
+     * code point up to U+2FFFF.
+     *
+     * Both NFDs are needed. Folding the NFC form alone missed eleven Greek
+     * letters whose fold decomposes: a typed 'U+03AA U+0301' folds to 'U+03CA
+     * U+0301' but the on-disk U+0390 to 'U+03B9 U+0308 U+0301', and
+     * folding after NFC never meets it, so such a name stat'ed every
+     * sibling still; U+0345 (ypogegrammeni) folds unlike the characters
+     * that hold it. The two normalize() calls cost about 40 ms on a
+     * directory of 20,000 names, once per walk. Called only with ext-intl
+     * and mbstring loaded.
+     */
+    private static function caselessForm(string $name): string
+    {
+        $nfd = static fn (string $text): string => \Normalizer::normalize($text, \Normalizer::FORM_D) ?: $text;
+
+        return $nfd(mb_convert_case($nfd($name), MB_CASE_FOLD, 'UTF-8'));
+    }
+
+    /**
+     * Whether the file $path names may have a name besides it in its
+     * directory (#153): not when it is a directory, which has one name, as
+     * unlistedSpelling() and sameName() take it (HFS+ hard-links
+     * directories only inside Time Machine backups), or a file with one
+     * link. An inode of 0 (older Windows builds) tells nothing, and nor
+     * does a path lstat() cannot reach, so both answer yes.
+     */
+    private static function mayHaveOtherNames(string $path): bool
+    {
+        $stat = @lstat($path);
+
+        return $stat === false || $stat['ino'] === 0 || (($stat['mode'] & 0170000) !== 0040000 && $stat['nlink'] !== 1);
     }
 
     /**
