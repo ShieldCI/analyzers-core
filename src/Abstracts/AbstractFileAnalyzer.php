@@ -932,8 +932,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * names: ext4; case-sensitive APFS for an ASCII name with no 'K', ';'
      * or '`'; any volume but case-insensitive HFS+ for a name with no
      * letter and no other canonically equivalent spelling ('123', '€4').
-     * Case-insensitive HFS+ also ignores zero-width code points, so it
-     * lists every directory a probe reaches there. On a case-insensitive
+     * That holds for a segment whose probes fit in 255 bytes: one longer
+     * that lstat() cannot reach lists its directory (#155), as
+     * mayBeSpelledOtherwise() says. Case-insensitive HFS+ also ignores
+     * zero-width code points, so it lists every directory a probe reaches
+     * there. On a case-insensitive
      * volume (default macOS) a lettered segment still lists its directory,
      * once per walk however many entries share it: only a listing tells a
      * name's stored case there. On Windows every segment is listed, as
@@ -1052,7 +1055,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
             return null;
         }
 
-        if ($this->mayBeSpelledOtherwise($dir, $segment, $identity, $entry)) {
+        if ($this->mayBeSpelledOtherwise($dir, $segment, $identity)) {
             return $this->segmentSpelling($dir, $segment, $entry);
         }
 
@@ -1092,7 +1095,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * directory is listed only for a segment mayBeSpelledOtherwise() says
      * the volume may fold: a pattern typed as on disk, or naming nothing,
      * costs a few lstat() calls rather than a listing per directory where
-     * the volume does not fold its names, non-ASCII ones included (#114).
+     * the volume does not fold its names, non-ASCII ones included (#114),
+     * unless a segment's probe is longer than 255 bytes (#155).
      * On a case-insensitive volume a lettered segment still lists its
      * directory, once per walk, for the reason onDiskSpelling() gives.
      * Called only from excludeReadings(), under fenced(): by the walk after
@@ -1297,14 +1301,26 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      *   mb_strtoupper() is not always the one the volume folds to ('ß'
      *   uppercases to 'SS').
      *
-     * An entry's segment, and a pattern's non-ASCII one, is also probed
-     * with ZERO WIDTH NON-JOINER in front: case-insensitive HFS+ ignores
-     * the zero-width code points (U+200C-200F, U+202A-202E, U+206A-206F,
+     * Every segment, an entry's or a pattern's, is also probed with ZERO
+     * WIDTH NON-JOINER in front: case-insensitive HFS+ ignores the
+     * zero-width code points (U+200C-200F, U+202A-202E, U+206A-206F,
      * U+FEFF) in every comparison, so '12' reaches an on-disk '1 U+200C 2'
-     * and the probe reaches the file there, and nowhere else. Those are the
-     * segments that were always listed before #114 ($entry is false for a
-     * pattern's): an ASCII pattern segment was kept as typed after its
-     * case probe since #113, and still is there.
+     * and the probe reaches the file there, and nowhere else. An ASCII
+     * pattern segment used to skip it, kept as typed after its case probe
+     * (#113), so the exclude 'src/12/*' missed that on-disk name (#157);
+     * the probe costs one lstat(), and a listing only on that volume.
+     *
+     * A probe lstat() cannot reach answers no, unless it is longer than
+     * 255 bytes: APFS and HFS+ look up 255 UTF-16 units at most, ext4 255
+     * bytes, so such a spelling may fail only for its length - the NFD of
+     * a 227-character NFC Hangul name, a 255-unit name with ZERO WIDTH
+     * NON-JOINER in front - and the directory is listed to tell, as before
+     * #114 (#155). The threshold is in bytes, Linux's NAME_MAX. Only a
+     * name near it pays that listing: one past 252 bytes, whose ZERO WIDTH
+     * NON-JOINER probe is 3 bytes longer, or one a probe lengthens further
+     * - a normal form of a non-ASCII name, or the KELVIN SIGN, GREEK
+     * QUESTION MARK and GREEK VARIA spelling of an ASCII one, 3, 2 and 3
+     * bytes for each 'K', ';' and '`', so 130 'K's lists.
      *
      * A name with no letter and no other spelling has nothing to fold.
      * Where a form cannot be read - no ext-intl (IntlChar included: a
@@ -1314,26 +1330,28 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      *
      * So on a volume that does not fold the name - ext4, case-sensitive
      * APFS for an ASCII name with no 'K', ';' or '`', any volume but
-     * case-insensitive HFS+ for '123' - a segment typed as on disk costs a
-     * few lstat() calls and no listing. On a case-insensitive
-     * volume (default macOS, Windows) every lettered segment still lists
-     * its directory, once per walk: PHP has no portable way to read a
-     * name's stored case but to list it.
+     * case-insensitive HFS+ for '123' - a segment typed as on disk whose
+     * probes fit in 255 bytes costs a few lstat() calls and no listing. On
+     * a case-insensitive volume (default macOS, Windows) every lettered
+     * segment still lists its directory, once per walk: PHP has no portable
+     * way to read a name's stored case but to list it.
      *
      * Below a directory that cannot be listed, the spelling
      * probedSpelling() records folds a later spelling of the same file into
      * the first whatever the probes said. onDiskSpelling() asks none of
      * this on Windows, whose aliases no probe of the typed name sees.
      */
-    private function mayBeSpelledOtherwise(string $dir, string $segment, string $identity, bool $entry = true, ?bool $mbstring = null): bool
+    private function mayBeSpelledOtherwise(string $dir, string $segment, string $identity, ?bool $mbstring = null): bool
     {
         $other = strtolower($segment) !== $segment ? strtolower($segment) : strtoupper($segment);
-        $same = static fn (string|false $name): bool => $name === false || ($name !== $segment && self::fileIdentity($dir.'/'.$name) === $identity);
-        $ignorable = $entry || preg_match('/[\x80-\xff]/', $segment) === 1;
+        // A probe lstat() cannot reach that is longer than 255 bytes may just
+        // be too long for the volume to look up, which tells nothing (#155).
+        $same = static fn (string|false $name): bool => $name === false
+            || ($name !== $segment && (($probed = self::fileIdentity($dir.'/'.$name)) === $identity || ($probed === null && strlen($name) > 255)));
 
         // ZERO WIDTH NON-JOINER: case-insensitive HFS+ ignores it, and the
         // other zero-width code points, in every name it compares.
-        if ($same($other) || ($ignorable && $same("\u{200C}".$segment)) || array_diff($this->unlistedSpellings[$dir.'/'][$identity] ?? [], [$segment]) !== []) {
+        if ($same($other) || $same("\u{200C}".$segment) || array_diff($this->unlistedSpellings[$dir.'/'][$identity] ?? [], [$segment]) !== []) {
             return true;
         }
 

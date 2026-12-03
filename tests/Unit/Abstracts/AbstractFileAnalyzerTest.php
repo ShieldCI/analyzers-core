@@ -4957,16 +4957,24 @@ class AbstractFileAnalyzerTest extends TestCase
 
     public function testRespellingAPatternListsNothingWhereNoNameCouldFold(): void
     {
-        // A name with no letter has no case to fold, and a name that cannot
-        // be stat'ed is not there in any spelling: neither needs a listing,
-        // on any volume.
+        // A name that cannot be stat'ed is not there in any spelling, on any
+        // volume; a name with no letter has no case to fold, on any volume
+        // but case-insensitive HFS+, where '123' may be an on-disk
+        // '1 U+200C 23' (#157). Neither needs a listing there.
         $project = $this->unreadableProject();
         mkdir($project . '/123/456', 0777, true);
         $listings = new \ReflectionProperty(AbstractFileAnalyzer::class, 'listings');
         $onDiskPattern = new \ReflectionMethod(AbstractFileAnalyzer::class, 'onDiskPattern');
         $analyzer = new ConcreteFileAnalyzer();
 
-        foreach (['123/456/*', '123/456', '123/9/*', 'gone/*', 'Gone/x/y.php', $project . '/123/*'] as $pattern) {
+        foreach (['gone/*', 'Gone/x/y.php'] as $pattern) {
+            $this->assertSame($pattern, $onDiskPattern->invoke($analyzer, $project, $pattern), $pattern);
+        }
+
+        $this->assertSame([], $listings->getValue($analyzer));
+        $this->skipWhereZeroWidthCodePointsFold();
+
+        foreach (['123/456/*', '123/456', '123/9/*', $project . '/123/*'] as $pattern) {
             $this->assertSame($pattern, $onDiskPattern->invoke($analyzer, $project, $pattern), $pattern);
         }
 
@@ -6229,7 +6237,7 @@ class AbstractFileAnalyzerTest extends TestCase
         $analyzer = new ConcreteFileAnalyzer();
 
         $this->assertTrue($method->invoke($analyzer, $project, "\xff4", $identity));
-        $this->assertTrue($method->invoke($analyzer, $project, "\u{20ac}4", $identity, true, false));
+        $this->assertTrue($method->invoke($analyzer, $project, "\u{20ac}4", $identity, false));
         // Control: with mbstring, '€4' is settled by probes - where the
         // volume does not ignore zero-width code points.
         $this->skipWhereZeroWidthCodePointsFold();
@@ -6439,12 +6447,12 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertCount(1, $a->getPhpFilesPublic());
     }
 
-    public function testADigitNameWithAnIgnorableMeetsItsStoredFormAsOnMaster(): void
+    public function testADigitNameWithAnIgnorableMeetsItsStoredForm(): void
     {
         // Case-insensitive HFS+ reaches '1 U+200C 2' as '12' and back. Both
         // entries were respelled from the listing; an ASCII exclude was kept
-        // as typed after its case probe (#113) and still is, so 'd/12/*'
-        // misses the on-disk name as it always did.
+        // as typed after its case probe (#113) until #157, so 'd/12/*'
+        // missed the on-disk name. Its zero-width probe now respells it.
         $base = $this->testDir . '/hfs';
         $disk = "1\u{200C}2";
         mkdir("$base/d/$disk", 0777, true);
@@ -6464,11 +6472,129 @@ class AbstractFileAnalyzerTest extends TestCase
 
         $a->setPaths(["d/$disk"]);
         $a->setExcludePatterns(['d/12/*']);
-        $this->assertSame(["$base/d/$disk/X.php"], $a->getPhpFilesPublic());
+        $this->assertSame([], $a->getPhpFilesPublic());
 
         $a->setPaths(['d/12']);
         $a->setExcludePatterns(["d/$disk/*"]);
         $this->assertSame([], $a->getPhpFilesPublic());
+    }
+
+    public function testAnAsciiExcludeWithNoLetterMeetsAnIgnorableOnDisk(): void
+    {
+        // Case-insensitive HFS+ reaches '1 U+200C 2' as '12': an exclude
+        // segment with no letter and no non-ASCII byte is probed with
+        // ZERO WIDTH NON-JOINER too, so it applies under 'src' (#157).
+        $base = $this->testDir . '/hfs';
+        $disk = "1\u{200C}2";
+        mkdir("$base/src/$disk", 0777, true);
+        file_put_contents("$base/src/$disk/F.php", "<?php\n");
+
+        if (! is_dir("$base/src/12")) {
+            $this->markTestSkipped('needs case-insensitive HFS+');
+        }
+
+        $a = new ConcreteFileAnalyzer();
+        $a->setBasePath($base);
+        $a->setPaths(['src']);
+        $a->setExcludePatterns(['src/12/*']);
+        $this->assertSame([], $a->getPhpFilesPublic());
+    }
+
+    public function testAProbeSpellingTooLongToLookUpListsItsDirectory(): void
+    {
+        // ZERO WIDTH NON-JOINER makes '<254 x 1>' 257 bytes, more than any
+        // of APFS, HFS+ or ext4 can look up: lstat() fails whether or not
+        // the volume would fold it, so the directory is listed to tell
+        // (#155). A probe that fits and reaches nothing still answers no.
+        $project = $this->testDir . '/long-probe';
+        mkdir($project . '/' . str_repeat('1', 254), 0777, true);
+        mkdir($project . '/' . str_repeat('1', 252));
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'mayBeSpelledOtherwise');
+        $analyzer = new ConcreteFileAnalyzer();
+        $identity = static function (string $path): string {
+            $stat = lstat($path);
+            self::assertNotFalse($stat);
+
+            return $stat['dev'] . ':' . $stat['ino'];
+        };
+
+        $long = str_repeat('1', 254);
+        $this->assertTrue($method->invoke($analyzer, $project, $long, $identity($project . '/' . $long)));
+
+        $this->skipWhereZeroWidthCodePointsFold();
+        $short = str_repeat('1', 252);
+        $this->assertFalse($method->invoke($analyzer, $project, $short, $identity($project . '/' . $short)));
+    }
+
+    public function testANameWhoseNormalFormIsTooLongToProbeIsStillRespelled(): void
+    {
+        // 254 characters on disk, half its Hangul syllables decomposed:
+        // typed in NFC (227 characters) its NFD probe has 454, which APFS
+        // cannot look up. The directory is listed, so the exclude applies
+        // and the two spellings walk one root (#155); as for a short name.
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $base = $this->testDir . '/long';
+
+        foreach ([200 => 27, 20 => 3] as $syllables => $pairs) {
+            $disk = str_repeat("\u{AC00}", $syllables) . str_repeat("\u{1100}\u{1161}", $pairs);
+            $typed = (string) \Normalizer::normalize($disk);
+            $src = "$base/$syllables/src";
+
+            if (! @mkdir("$src/$disk", 0777, true)) {
+                $this->markTestSkipped('needs a volume that stores the 254-character name as typed (APFS; HFS+ decomposes it past its limit)');
+            }
+
+            file_put_contents("$src/$disk/F.php", "<?php\n");
+            file_put_contents("$src/G.php", "<?php\n");
+
+            if (! is_dir("$src/$typed")) {
+                $this->markTestSkipped('needs a normalisation-insensitive filesystem (APFS)');
+            }
+
+            $a = new ConcreteFileAnalyzer();
+            $a->setBasePath("$base/$syllables");
+            $a->setPaths(['src']);
+            $a->setExcludePatterns(["src/$typed/*"]);
+            $this->assertSame(["$src/G.php"], $a->getPhpFilesPublic(), (string) $syllables);
+
+            $a->setExcludePatterns([]);
+            $a->setPaths(["src/$typed", "src/$disk"]);
+            $this->assertSame(["$src/$disk/F.php"], $a->getPhpFilesPublic(), (string) $syllables);
+        }
+    }
+
+    public function testANameOneIgnorableAwayAtTheLengthLimitIsStillRespelled(): void
+    {
+        // Case-insensitive HFS+ reaches '<254 x 1> U+200C' as
+        // '<254 x 1> U+200D'; the latter's ZERO WIDTH NON-JOINER probe has
+        // 256 units, too long to look up, so the directory is listed (#155).
+        $base = $this->testDir . '/hfs';
+        $disk = str_repeat('1', 254) . "\u{200C}";
+        $typed = str_repeat('1', 254) . "\u{200D}";
+
+        if (! @mkdir("$base/src/$disk", 0777, true)) {
+            $this->markTestSkipped('needs a volume that takes 255-character names (APFS, HFS+)');
+        }
+
+        file_put_contents("$base/src/$disk/F.php", "<?php\n");
+        file_put_contents("$base/src/G.php", "<?php\n");
+
+        if (! is_dir("$base/src/$typed")) {
+            $this->markTestSkipped('needs case-insensitive HFS+');
+        }
+
+        $a = new ConcreteFileAnalyzer();
+        $a->setBasePath($base);
+        $a->setPaths(['src']);
+        $a->setExcludePatterns(["src/$typed/*"]);
+        $this->assertSame(["$base/src/G.php"], $a->getPhpFilesPublic());
+
+        $a->setExcludePatterns([]);
+        $a->setPaths(["src/$typed", "src/$disk"]);
+        $this->assertSame(["$base/src/$disk/F.php"], $a->getPhpFilesPublic());
     }
 
     public function testTheHfsFormKeepsWhatHfsPlusKeeps(): void
