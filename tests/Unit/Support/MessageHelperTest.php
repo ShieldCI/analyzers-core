@@ -1643,6 +1643,487 @@ class MessageHelperTest extends TestCase
         $this->assertSame(str_replace("\n", ' ', $message), MessageHelper::sanitizeErrorMessage($message, 1000));
     }
 
+    // ---------------------------------------------------------------------
+    // #147: ANSI escape sequences are removed before redaction
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function ansiEscapeSequences(): array
+    {
+        $st = "\e".chr(92); // String Terminator: ESC then a backslash
+
+        return [
+            'sgr colour' => ["\e[31mError\e[0m", 'Error'],
+            'sgr reset without parameters' => ["\e[1mbold\e[m text", 'bold text'],
+            '256 colours' => ["\e[38;5;196mred\e[39m", 'red'],
+            'true colour' => ["\e[38;2;255;0;0mred\e[0m", 'red'],
+            'private mode' => ["\e[?25lhidden cursor\e[?25h", 'hidden cursor'],
+            'erase line' => ["progress\e[2K\rdone", 'progress done'],
+            'osc 8 hyperlink' => ["\e]8;;https://example.com".$st.'link'."\e]8;;".$st, 'link'],
+            'osc ended by bel' => ["\e]0;window title\x07text", 'text'],
+            'tput sgr0 charset select' => ["\e[31mError\e(B\e[m: done", 'Error: done'],
+            'two-byte sequences' => ["\e7saved\e8 done\eM\ec", 'saved done'],
+            'dcs string' => ["\eP1\$r0m".$st.'after', 'after'],
+            'between words' => ["Error: \e[1mconnection refused\e[0m by host", 'Error: connection refused by host'],
+        ];
+    }
+
+    #[DataProvider('ansiEscapeSequences')]
+    public function testRemovesAnsiEscapeSequences(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, PHP_INT_MAX));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function ansiColouredSecrets(): array
+    {
+        return [
+            'coloured key' => ["\e[33mpassword\e[0m: hunter2", 'password: ***'],
+            'coloured compound key' => ["\e[1mDB_PASSWORD\e[22m=hunter2", 'DB_PASSWORD=***'],
+            'reset glued to the key' => ["password\e[0m: hunter2", 'password: ***'],
+            'coloured key and value' => ["\e[33mapi_key\e[0m: \e[1mabc123xyz789\e[0m", 'api_key: ***'],
+            'coloured value after colon' => ["password: \e[1mhunter2\e[0m", 'password: ***'],
+            'coloured value after equals' => ["password=\e[1mhunter2\e[0m", 'password=***'],
+            'coloured authorization header' => ["\e[36mAuthorization\e[0m: Bearer abc123def456", 'Authorization: Bearer ***'],
+        ];
+    }
+
+    #[DataProvider('ansiColouredSecrets')]
+    public function testRedactsSecretsWrappedInAnsiColour(string $input, string $expected): void
+    {
+        $result = MessageHelper::sanitizeErrorMessage($input, PHP_INT_MAX);
+
+        $this->assertSame($expected, $result);
+        $this->assertStringNotContainsString("\e", $result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function incompleteAnsiEscapeSequences(): array
+    {
+        return [
+            // A sequence cut off before its final byte is not removed: its ESC is folded
+            // like any other control character, and the text after it is kept.
+            'truncated csi' => ["Error \e[31", 'Error  [31'],
+            'csi cut off by a line break' => ["\e[31\nnext", ' [31 next'],
+            'lone escape at the end' => ["Error\e", 'Error '],
+            // A letter right after ESC [ with a word character after it may be a stray ESC
+            // before "[mysql" or "[password", so it is folded rather than read as a sequence.
+            'bare letter csi before a word' => ["\e[mdone", ' [mdone'],
+            // A string sequence must end on its own line, so it never takes the next one.
+            'osc across a line break' => ["\e]0;title\nnext line\x07", ' ]0;title next line '],
+            'unterminated osc' => ["\e]8;;https://example.com link", ' ]8;;https://example.com link'],
+        ];
+    }
+
+    #[DataProvider('incompleteAnsiEscapeSequences')]
+    public function testFoldsTheEscapeOfAnIncompleteSequenceAndKeepsTheTextAfterIt(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, PHP_INT_MAX));
+    }
+
+    public function testAnsiEscapeControls(): void
+    {
+        $this->assertSame('password=***', MessageHelper::sanitizeErrorMessage('password=hunter2'));
+        $this->assertSame('line1 line2', MessageHelper::sanitizeErrorMessage("line1\nline2"));
+        $this->assertSame('key AKIA*** here', MessageHelper::sanitizeErrorMessage('key AKIAIOSFODNN7EXAMPLE here'));
+        $this->assertSame('key AKIA*** here', MessageHelper::sanitizeErrorMessage('key akiaiosfodnn7example here'));
+        $this->assertSame('key AKIA*** here', MessageHelper::sanitizeErrorMessage('key AkIaIOSFODNN7EXAMPLE here'));
+    }
+
+    public function testEscapeRemovalFailsClosedWhenTheRegexEngineGivesUp(): void
+    {
+        $backtrackLimit = ini_get('pcre.backtrack_limit');
+        $jit = ini_get('pcre.jit');
+        $leaks = [];
+
+        try {
+            ini_set('pcre.jit', '0');
+
+            foreach (range(1, 400) as $limit) {
+                ini_set('pcre.backtrack_limit', (string) $limit);
+
+                if (str_contains(MessageHelper::sanitizeErrorMessage("x \e[31mDB_PASSWORD\e[0m=\e[1mhunter2\e[0m"), 'hunter2')) {
+                    $leaks[] = $limit;
+                }
+            }
+        } finally {
+            ini_set('pcre.backtrack_limit', (string) $backtrackLimit);
+            ini_set('pcre.jit', (string) $jit);
+        }
+
+        $this->assertSame([], $leaks);
+    }
+
+    /**
+     * Inputs where removing an escape sequence used to expose a value: a letter after
+     * a stray ESC read as a sequence (F1), a string sequence that held the key (F2),
+     * two words joined so the key lost its word boundary (F3), and a value joined to
+     * the text after it (F4).
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function escapeRemovalLeaks(): array
+    {
+        $st = "\e".chr(92);
+
+        return [
+            'F1 aws key after esc' => ["\eAKIAIOSFODNN7EXAMPLE", 'IOSFODNN7EXAMPLE'],
+            'F1 password after esc' => ["\epassword=hunter2", 'hunter2'],
+            'F1 bearer after esc' => ["\eBearer abc123def456", 'abc123def456'],
+            'F1 api key after esc' => ["\eapi_key=abcdefgh", 'abcdefgh'],
+            'F1 paren after esc' => ["\e(password=hunter2", 'hunter2'],
+            'F1 space after esc' => ["\e password=hunter2", 'hunter2'],
+            'F1 hash after esc' => ["\e#password=hunter2", 'hunter2'],
+            'F1 charset letter before a word' => ["\e(Bearer abc123def456", 'abc123def456'],
+            'F2 key in osc ended by bel' => ["\e]0;password=\x07hunter2", 'hunter2'],
+            'F2 key in osc ended by st' => ["\e]0;DB_PASSWORD=".$st.'hunter2xyz', 'hunter2xyz'],
+            'F3 bearer after a csi' => ["x\e[2~bearer abcdefgh", 'abcdefgh'],
+            'F3 bearer after two sequences' => ["out\e[?1h\e=Bearer abcdefgh", 'abcdefgh'],
+            'F3 password after a csi' => ["x\e[2~password: hunter2", 'hunter2'],
+            'F4 value before a call' => ["password: hunter2\e[0m()", 'hunter2'],
+            'F1 csi letter before a colon key' => ["\e[password: hunter2", 'hunter2'],
+            'F1 csi letter before a token prefix' => ["\e[ghp_abcdefghijklmnopqrstuvwxyz", 'abcdefghijklmnopqrstuvwxyz'],
+            'F1 csi intermediate before a key' => ["\e[ api_key: abcdefgh", 'abcdefgh'],
+            'floor on the original message' => ["\e[token=abcdefgh1", 'abcdefgh1'],
+            // Round 2: a stray or truncated ESC eats real text, so the first pass runs on
+            // the message as given and escapes are removed only from its redacted result.
+            'R2 csi digit before an aws key' => ["\e[3AKIAIOSFODNN7EXAMPLE", 'IOSFODNN7EXAMPLE'],
+            'R2 pem after a csi' => ["\e[1;2-----BEGIN RSA PRIVATE KEY-----\nLy4fDX9LP5KxH\n-----END RSA PRIVATE KEY-----", 'Ly4fDX9LP5KxH'],
+            'R2 json key after a csi' => ["\e[1;2\"token\": \"Y85gD5YcWKnn\"", 'Y85gD5YcWKnn'],
+            'R2 php array after a csi' => ["\e[: 'password' => '83fP9Ss3XBKenH2Wm'", '83fP9Ss3XBKenH2Wm'],
+            'R2 password flag after a csi' => ["\e[1;2 (--password 6qrJwrgp6rgVWaxnG", '6qrJwrgp6rgVWaxnG'],
+            'R2 cookie with a keypad mode' => ["Set-Cookie: XSRF-TOKEN\e=qmMusH2Qtz7; path=/", 'qmMusH2Qtz7'],
+            'R2 slack hook after a csi' => ["\e[1;2https://hooks.slack.com/services/T0/B0/ZzZWiA3WSxN2", 'ZzZWiA3WSxN2'],
+            'R2 jwt after a csi' => ["Failed\e[1;2 (eyJhbGciOiJIUzI1.eyJBYAW6bzu3Cv58XLJWJKJ.sig", 'BYAW6bzu3Cv58XLJWJKJ'],
+            'R2 colon secret after a csi' => ["x\e[2~ secret: tKJ3SxShGrzun", 'tKJ3SxShGrzun'],
+            'R2 colon token after an osc 8' => ["Error\e]8;;".$st.' token: abc123def456ghi', 'abc123def456ghi'],
+            'R2 colon token after a keypad mode' => ["x \e=token: gkxm9Xs5", 'gkxm9Xs5'],
+            // Round 3: an escape before punctuation splits a second copy of a value the
+            // floor hides; removing it joins the copy again, so the second pass scrubs too.
+            'R3 second copy split by a reset' => ["password=abc.def and again abc\e[0m.def", 'abc.def'],
+            'R3 second copy after a short key' => ["bypass=hunter.twox; retry hunter\e[0m.twox", 'hunter.twox'],
+            'R3 coloured second copy' => ["password=hunter2.x, see \e[1mhunter2\e[0m.x", 'hunter2.x'],
+            // Round 4: the floor captures a value with the escape glued to it, so the second
+            // pass also scrubs each value with its escape sequences removed.
+            'R4 reset glued to the value' => ["password=abc.def\e[0m and again abc\e[0m.def", 'abc.def'],
+            'R4 coloured short key' => ["\e[31mbypass=hunter.twox\e[0m; retry hunter\e[0m.twox", 'hunter.twox'],
+            'R4 reset before a comma' => ["password=hunter2.x\e[0m, see \e[1mhunter2\e[0m.x", 'hunter2.x'],
+            'R4 coloured token value' => ["token=\e[1mabc.def\e[0m then abc\e[0m.def", 'abc.def'],
+            'R4 bearer value with a reset' => ["Authorization: Bearer abc.def\e[0m retry abc\e[2m.def", 'abc.def'],
+        ];
+    }
+
+    #[DataProvider('escapeRemovalLeaks')]
+    public function testEscapeRemovalNeverExposesAValue(string $input, string $secret): void
+    {
+        $this->assertStringNotContainsString($secret, MessageHelper::sanitizeErrorMessage($input, PHP_INT_MAX));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function escapeRemovalSpacing(): array
+    {
+        return [
+            // Between two other characters a removed run leaves a separator, folded to a
+            // space at the end, so no word or value is joined to another.
+            'between two words' => ["x\e[2~bearer abcdefgh", 'x bearer ***'],
+            'key after a word' => ["x\e[2~password: hunter2", 'x password: ***'],
+            'value before a call' => ["password: hunter2\e[0m()", 'password: ***)'],
+            // At an edge, next to a space, or before punctuation that ends a value, nothing.
+            'before a colon' => ["\e[33mpassword\e[0m: hunter2", 'password: ***'],
+            'before a full stop' => ["\e[1mDone\e[0m.", 'Done.'],
+            // A stray ESC before a letter is not a sequence: it is folded, the letter kept.
+            'stray esc before a word' => ["\eMysql error", ' Mysql error'],
+            'stray esc before a key' => ["\epassword=hunter2", ' password=***'],
+            // A string sequence holding a key is left for the rules, as before.
+            'key in a window title' => ["\e]0;password=\x07hunter2", ' ]0;password=***'],
+        ];
+    }
+
+    #[DataProvider('escapeRemovalSpacing')]
+    public function testEscapeRemovalKeepsWordsAndValuesApart(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, PHP_INT_MAX));
+    }
+
+    public function testSecondPassLeavesMarkersOfTheFirstWhole(): void
+    {
+        // A value captured from an original that already held a marker ("***'") is left
+        // out of the second pass, so it cannot eat the character after a new marker.
+        $message = "Bearer ***' seen; secret=hunter22 and 'hunter22' done";
+
+        $this->assertSame('Bearer *** seen; secret=*** and \'***\' done', MessageHelper::sanitizeErrorMessage($message, PHP_INT_MAX));
+        $this->assertSame('Bearer *** seen; secret=*** and \'***\' done', MessageHelper::sanitizeErrorMessage($message."\e[0m", PHP_INT_MAX));
+    }
+
+    public function testFloorHoldsAgainstTheOriginalMessage(): void
+    {
+        // The previous release read "bearer" after "~" as a whole word and hid the token;
+        // the floor captures on the original message as well as on the stripped one.
+        $this->assertStringNotContainsString('abcdefgh', MessageHelper::sanitizeErrorMessage("x\e[2~bearer abcdefgh"));
+        $this->assertStringNotContainsString('hunter2xyz', MessageHelper::sanitizeErrorMessage("\e]0;x=\e]0;password=\x07hunter2xyz"));
+    }
+
+    public function testManyColouredValuesAreNotWithheld(): void
+    {
+        // 600 distinct values, under the floor's cap of 1000. Capturing on the original
+        // and on the message without escapes counted each one twice.
+        $message = '';
+
+        for ($i = 0; $i < 600; $i++) {
+            $message .= "password=v{$i}abc\e[31mx ";
+        }
+
+        $result = MessageHelper::sanitizeErrorMessage($message, PHP_INT_MAX);
+
+        $this->assertNotSame(self::REDACTION_FAILED, $result);
+        $this->assertStringNotContainsString('v599abc', $result);
+        $this->assertStringNotContainsString("\e", $result);
+    }
+
+    /**
+     * ESC-free inputs from the data providers above, which all ran on master.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function escapeFreeInputs(): array
+    {
+        $inputs = [];
+
+        foreach (['benignMessages', 'reviewFalsePositives', 'reviewLeaks', 'roundThreeLeaks', 'roundThreeFalsePositives', 'roundFourLeaks',
+            'roundFourUnchanged', 'masterRedacts', 'masterOverRedactions', 'roundSixRedactions', 'roundSixUnchanged', 'scrubbedLeaks',
+            'issueFalsePositives', 'issueControls', 'issueGuardLeaks', 'narrowedGuardLeaks', 'narrowedGuardNeighbours',
+            'concatenatedAndTrailingValueLeaks', 'issueGuardUnchanged', 'colonSeparatedSecrets', 'underscoreTokenKeys'] as $provider) {
+            foreach (self::$provider() as $name => $row) {
+                if (! str_contains($row[0], "\e")) {
+                    $inputs[$provider.': '.$name] = [$row[0]];
+                }
+            }
+        }
+
+        return $inputs;
+    }
+
+    #[DataProvider('escapeFreeInputs')]
+    public function testEscapeFreeMessageIsRedactedInOnePass(string $message): void
+    {
+        $once = self::redactOnce($message, true);
+        $this->assertNotNull($once);
+
+        $this->assertSame(preg_replace('/[\x00-\x1F\x7F]++/', ' ', $once), MessageHelper::sanitizeErrorMessage($message, PHP_INT_MAX));
+    }
+
+    #[DataProvider('escapeFreeInputs')]
+    public function testSecondPassLeavesRedactedTextUnchanged(string $message): void
+    {
+        // The second pass (run only when the message holds an ESC) must not redact the
+        // first pass's markers again: '***', AKIA***, Bearer ***, ***:***@, PEM bodies.
+        $once = self::redactOnce($message, true);
+        $this->assertNotNull($once);
+
+        $this->assertSame($once, self::redactOnce($once, false, $message));
+    }
+
+    public function testSecondPassLeavesEveryRedactionMarkerUnchanged(): void
+    {
+        $bs = chr(92);
+        $markers = [
+            'key AKIA*** here', 'Authorization: Bearer ***', 'bearer ***', 'mysql://***:***@db/app', 'https://***:***@host',
+            "-----BEGIN RSA PRIVATE KEY----- *** -----END RSA PRIVATE KEY-----", 'password=***', "password='***'", '{"token":"***"}',
+            'Cookie: a=***; b=***', '***.*.*.*', 'ghp_***', 'eyJ***', 'Basic ***', 'mysql -u root -p***', '--password=***',
+            $bs.'"password'.$bs.'":'.$bs.'"***'.$bs.'"', '["password"]=> string(7) "***"', 'token=[***]', 'password=bcrypt(\'***\')',
+        ];
+
+        foreach ($markers as $marker) {
+            $this->assertSame($marker, self::redactOnce($marker, false), $marker);
+        }
+    }
+
+    /**
+     * One pass of redact(), with the floor values captured on $original (the message
+     * itself for a first pass; none for a lone marker).
+     */
+    private static function redactOnce(string $message, bool $firstPass, ?string $original = null): ?string
+    {
+        $values = $firstPass || $original !== null
+            ? (new \ReflectionMethod(MessageHelper::class, 'previousReleaseValues'))->invoke(null, $original ?? $message)
+            : [];
+        self::assertIsArray($values);
+
+        $result = (new \ReflectionMethod(MessageHelper::class, 'redact'))->invoke(null, $message, $values, $firstPass);
+        self::assertTrue($result === null || is_string($result));
+
+        return $result;
+    }
+
+    // ---------------------------------------------------------------------
+    // #148: the AWS key and bearer patterns stay linear with pcre.jit=0
+    // ---------------------------------------------------------------------
+
+    public function testEveryQuadraticPatternDisablesStartOptimisations(): void
+    {
+        // With pcre.jit=0, PCRE2 rescans to the end of the subject for the pattern's
+        // required last code unit from every start, so a run of 'a' or of "bearer "
+        // costs quadratic time. (*NO_START_OPT) skips that scan. Checked on the source
+        // text because the second copies are inline in redact(), and because a runtime
+        // ini_set('pcre.jit', '0') does not reach a pattern PHP has already compiled.
+        $source = file_get_contents(dirname(__DIR__, 3).'/src/Support/MessageHelper.php');
+        $this->assertIsString($source);
+
+        foreach (['AKIA[0-9A-Z]{16}/i', '\bbearer\s+', '\b(bearer)[ \t]++'] as $pattern) {
+            $this->assertGreaterThanOrEqual(1, substr_count($source, $pattern), $pattern);
+            $this->assertSame(substr_count($source, $pattern), substr_count($source, '(*NO_START_OPT)'.$pattern), $pattern);
+        }
+    }
+
+    /**
+     * @return array<string, array{int, string, int}>
+     */
+    public static function quadraticFloorPatterns(): array
+    {
+        return [
+            'aws key on a run of a' => [6, 'a', 65536],
+            'bearer on a run of bearer' => [3, 'bearer ', 524288],
+        ];
+    }
+
+    #[DataProvider('quadraticFloorPatterns')]
+    public function testPreviousReleasePatternIsLinearWithoutJit(int $index, string $seed, int $bytes): void
+    {
+        $pattern = self::previousReleasePattern($index);
+
+        // PHP caches each compiled pattern by its text, with the JIT setting it was
+        // compiled under, so the same regex is compiled afresh under other delimiters.
+        $fresh = '~'.substr($pattern, 1, (int) strrpos($pattern, '/') - 1).'~i';
+        $jit = ini_get('pcre.jit');
+
+        try {
+            ini_set('pcre.jit', '0');
+
+            $small = $this->fastestMatchAll($fresh, str_repeat($seed, intdiv($bytes, strlen($seed))));
+            $large = $this->fastestMatchAll($fresh, str_repeat($seed, intdiv(4 * $bytes, strlen($seed))));
+        } finally {
+            ini_set('pcre.jit', (string) $jit);
+        }
+
+        // 4x the input: about 4x the CPU time when linear, about 16x when quadratic
+        // (before: AKIA on 64/256 KB of 'a' about 0.14 s and 2.2 s, bearer on 512 KB/2 MB of
+        // "bearer " about 0.13 s and 2.7 s; fixed: 0.03 s or less). The 0.3 s floor keeps
+        // timer resolution on a fast run out of the result.
+        $this->assertLessThan(max(8 * $small, 0.3), $large, sprintf('%d KB: %.3fs, %d KB: %.3fs', $bytes / 1024, $small, 4 * $bytes / 1024, $large));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function awsKeyMatchSubjects(): array
+    {
+        $subjects = [
+            'upper' => ['key AKIAIOSFODNN7EXAMPLE here'],
+            'lower' => ['key akiaiosfodnn7example here'],
+            'mixed' => ['key AkIaIOSFODNN7EXAMPLE here'],
+            'too short' => ['AKIAIOSFODNN7EXAMPL'],
+            'glued to words' => ['xAKIAIOSFODNN7EXAMPLEXYZ'],
+            'repeated prefix' => ['AKIAAKIAAKIAIOSFODNN7EXAMPLE'],
+            'two keys' => ['AKIAIOSFODNN7EXAMPLEakiaiosfodnn7example'],
+            'run of a' => [str_repeat('a', 1000)],
+        ];
+
+        mt_srand(148);
+
+        for ($i = 0; $i < 200; $i++) {
+            $subject = '';
+
+            for ($length = mt_rand(0, 60); $length > 0; $length--) {
+                $subject .= 'aAkKiI0Z9- '[mt_rand(0, 10)];
+            }
+
+            $subjects['random '.$i] = [$subject];
+        }
+
+        return $subjects;
+    }
+
+    #[DataProvider('awsKeyMatchSubjects')]
+    public function testAwsKeyPatternMatchesExactlyWhatThePreviousReleaseMatched(string $subject): void
+    {
+        $this->assertNotFalse(preg_match_all('/AKIA[0-9A-Z]{16}/i', $subject, $expected, PREG_OFFSET_CAPTURE));
+        $this->assertNotFalse(preg_match_all(self::previousReleasePattern(6), $subject, $actual, PREG_OFFSET_CAPTURE));
+        $this->assertSame($expected, $actual);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function bearerMatchSubjects(): array
+    {
+        $subjects = [
+            'header' => ['Authorization: Bearer abc123def456'],
+            'lower' => ['bearer abc123def456'],
+            'redacted' => ['Bearer ***'],
+            'tab' => ["bearer\tabc"],
+            'glued' => ['xbearer abc'],
+            'run' => [str_repeat('bearer ', 100)],
+        ];
+
+        mt_srand(1481);
+
+        for ($i = 0; $i < 200; $i++) {
+            $subject = '';
+
+            for ($length = mt_rand(0, 40); $length > 0; $length--) {
+                $subject .= "bBeEaArR \t*x;"[mt_rand(0, 12)];
+            }
+
+            $subjects['random '.$i] = [$subject.(mt_rand(0, 1) === 1 ? ' bearer '.str_repeat('*', mt_rand(0, 4)) : '')];
+        }
+
+        return $subjects;
+    }
+
+    #[DataProvider('bearerMatchSubjects')]
+    public function testBearerPatternsMatchExactlyWhatTheyMatchedBefore(string $subject): void
+    {
+        $this->assertNotFalse(preg_match_all('/\bbearer\s+([^\s&;,)\]]+)/i', $subject, $expected, PREG_OFFSET_CAPTURE));
+        $this->assertNotFalse(preg_match_all(self::previousReleasePattern(3), $subject, $actual, PREG_OFFSET_CAPTURE));
+        $this->assertSame($expected, $actual);
+
+        // The Bearer rule, as written in redact().
+        $this->assertNotFalse(preg_match_all('/\b(bearer)[ \t]++(?!\*\*\*)[^\s&;,)\]]++/i', $subject, $expected, PREG_OFFSET_CAPTURE));
+        $this->assertNotFalse(preg_match_all('/(*NO_START_OPT)\b(bearer)[ \t]++(?!\*\*\*)[^\s&;,)\]]++/i', $subject, $actual, PREG_OFFSET_CAPTURE));
+        $this->assertSame($expected, $actual);
+    }
+
+    private static function previousReleasePattern(int $index): string
+    {
+        $patterns = (new \ReflectionClassConstant(MessageHelper::class, 'PREVIOUS_RELEASE_PATTERNS'))->getValue();
+        self::assertIsArray($patterns);
+        self::assertIsArray($patterns[$index]);
+        self::assertIsString($patterns[$index][0]);
+
+        return $patterns[$index][0];
+    }
+
+    private function fastestMatchAll(string $pattern, string $subject): float
+    {
+        $best = INF;
+
+        for ($run = 0; $run < 2; $run++) {
+            $start = $this->cpuSeconds();
+            $this->assertNotFalse(preg_match_all($pattern, $subject));
+            $best = min($best, $this->cpuSeconds() - $start);
+        }
+
+        return $best;
+    }
+
     /**
      * The previous release's redaction, embedded verbatim (without truncation), as
      * the reference the current helper must never fall below.

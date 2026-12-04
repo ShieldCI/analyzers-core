@@ -20,18 +20,51 @@ class MessageHelper
      * The previous release's seven redaction patterns, each with the number of the
      * group that holds the text it replaced. The pattern text is the previous
      * release's VERBATIM, except that the value part of the four key patterns and of
-     * the two token patterns is wrapped in one extra capturing group. Do not loosen
-     * or "fix" these: they define the compatibility floor (see previousReleaseValues()).
+     * the two token patterns is wrapped in one extra capturing group, and that the AWS
+     * key and bearer patterns start with (*NO_START_OPT). That option changes no match:
+     * it only stops PCRE2 without JIT (pcre.jit=0) from rescanning to the end of the
+     * message for the pattern's required code unit from every start, which costs
+     * quadratic time on a long run of 'a' or of "bearer ". Do not loosen or "fix" these:
+     * they define the compatibility floor (see previousReleaseValues()).
      */
     private const PREVIOUS_RELEASE_PATTERNS = [
         ['#(\w+://)([^/\s]+)@#i', 2],
         ['/(password|passwd|pwd|pass)(\s*=\s*)([^\s&;,)\]]+)/i', 3],
         ['/(api[_-]?key|auth[_-]?token)(\s*[=:]\s*)([^\s&;,)\]]+)/i', 3],
-        ['/\bbearer\s+([^\s&;,)\]]+)/i', 1],
+        ['/(*NO_START_OPT)\bbearer\s+([^\s&;,)\]]+)/i', 1],
         ['/\btoken\s*=\s*([^\s&;,)\]]+)/i', 1],
         ['/(private[_-]?key|secret|client[_-]?secret)(\s*=\s*)([^\s&;,)\]]+)/i', 3],
-        ['/AKIA[0-9A-Z]{16}/i', 0],
+        ['/(*NO_START_OPT)AKIA[0-9A-Z]{16}/i', 0],
     ];
+
+    /**
+     * A run of ANSI (ECMA-48) escape sequences, removed from the redacted message
+     * before the second pass, so that a colour code glued to a key
+     * ("\e[33mpassword\e[0m: x") cannot stop it being read as one (see
+     * redactSensitiveInfo() and removeEscapeRun()). Each sequence is one of:
+     * - a CSI: ESC [, parameter bytes, intermediate bytes, one final byte (colours,
+     *   cursor and erase codes); without parameter bytes, a letter final follows the
+     *   rule below for letters, since "\e[password" is a stray ESC before "[password";
+     * - a string: OSC (ESC ]), DCS (ESC P), SOS (ESC X), PM (ESC ^) or APC (ESC _), up
+     *   to BEL or ST (ESC \) on the same line (hyperlinks, window titles);
+     * - a charset designation, ESC ( ) * or + then B (ASCII), A (UK) or 0 (line
+     *   drawing), as tput sgr0 emits;
+     * - a two-byte sequence terminals emit on their own: ESC 7 / 8 (save, restore the
+     *   cursor), = / > (keypad modes), \ (a stray ST), c (reset), D E H M (index, next
+     *   line, tab set, reverse index), N (single shift), Z (identify).
+     * A letter final counts only when no word character follows it, so a stray ESC
+     * before a word ("\epassword=x", "\eAKIA...") is not read as a sequence that eats
+     * the word's first letter. Anything else after ESC, and an incomplete sequence,
+     * matches nothing: its ESC is folded like any other control character and the text
+     * after it is kept. Every part is bounded or possessive.
+     */
+    private const ESCAPE_SEQUENCE = '/(?:\x1B(?:\[(?:[\x30-\x3F]{1,64}+[\x20-\x2F]{0,16}+[\x40-\x7E]'
+        .'|[\x20-\x2F]{0,16}+(?:[\x40\x5B-\x60\x7B-\x7E]|[A-Za-z](?![A-Za-z0-9_])))'
+        .'|[\]PX^_][^\x00-\x1F\x7F]{0,4096}+(?:\x07|\x1B\\\\)'
+        .'|[()*+](?:0|[AB](?![A-Za-z0-9_]))|[78=>\\\\]|[cDEHMNZ](?![A-Za-z0-9_])))++/';
+
+    /** What a removed escape run may sit before and still leave nothing: punctuation that ends a value. */
+    private const ESCAPE_RUN_CLOSER = ':=,;.!?)]}';
 
     /** Literal values the floor does not scrub (compared case-insensitively). */
     private const FLOOR_KEEP_WORDS = ['null', 'true', 'false', 'none', 'undefined'];
@@ -211,9 +244,9 @@ class MessageHelper
     /**
      * Sanitize error message for display in recommendations.
      *
-     * Redacts sensitive information (passwords, credentials, API keys), folds
-     * control characters so the message stays on one line, and limits message
-     * length to prevent overly long recommendations.
+     * Removes ANSI escape sequences, redacts sensitive information (passwords,
+     * credentials, API keys), folds control characters so the message stays on one
+     * line, and limits message length to prevent overly long recommendations.
      */
     public static function sanitizeErrorMessage(string $error, int $maxLength = 200): string
     {
@@ -236,9 +269,16 @@ class MessageHelper
      * Redact sensitive information from error messages.
      *
      * Removes passwords, API keys, tokens, and credentials from error messages
-     * while preserving enough context for debugging, then folds control characters
-     * so the message stays on one line. Returns null when a pattern fails to run,
-     * so the caller can fail closed.
+     * while preserving enough context for debugging, removes ANSI escape sequences,
+     * then folds control characters so the message stays on one line. Returns null
+     * when a pattern fails to run, so the caller can fail closed.
+     *
+     * The message is redacted as given, escape sequences and all. Only when it holds
+     * an ESC are the escape sequences then removed from that redacted text, which can
+     * only drop bytes, so nothing the first pass hid can come back however the grammar
+     * reads a stray ESC; and the result is redacted again, so a key that a colour code
+     * split from its value ("\e[33mpassword\e[0m: x") is caught too. A message without
+     * an ESC takes the first pass only.
      *
      * The patterns run on bytes (no /u modifier), so invalid UTF-8 cannot make
      * them fail, and every repetition is possessive or bounded so that no input
@@ -247,13 +287,79 @@ class MessageHelper
      */
     private static function redactSensitiveInfo(string $message): ?string
     {
-        // Captured on the original, before any rule rewrites it.
+        // Captured on the original, before any rule rewrites it, for both passes.
         $previousReleaseValues = self::previousReleaseValues($message);
+        $redacted = $previousReleaseValues === null ? null : self::redact($message, $previousReleaseValues, true);
 
-        if ($previousReleaseValues === null) {
-            return null;
+        if ($redacted !== null && str_contains($message, "\x1B")) {
+            $redacted = preg_replace_callback(
+                self::ESCAPE_SEQUENCE,
+                static fn (array $match): string => self::removeEscapeRun($redacted, $match[0][0], $match[0][1]),
+                $redacted,
+                flags: PREG_OFFSET_CAPTURE
+            );
+
+            // The second pass scrubs the values the first captured on the original, also
+            // without their escapes, since removing an escape can join a copy of one back
+            // together ("abc\e[0m.def"). It does not capture again: on redacted text the
+            // previous release's patterns would read markers as values.
+            $secondPassValues = $redacted === null || $previousReleaseValues === null ? null : self::secondPassValues($previousReleaseValues);
+            $redacted = $redacted === null || $secondPassValues === null ? null : self::redact($redacted, $secondPassValues, false);
         }
 
+        // Last: fold each run of control characters (CR, LF, tab, other C0, DEL) into
+        // one space, so the message stays on one line.
+        return $redacted === null ? null : preg_replace('/[\x00-\x1F\x7F]++/', ' ', $redacted);
+    }
+
+    /**
+     * The floor values the second pass scrubs: each value captured on the original,
+     * and the same value with its escape sequences removed as the message's are (a
+     * value may hold one: "abc.def\e[0m"), kept when 4 bytes or more and not a literal
+     * such as null. A value that starts with "***" is left out: it came from a marker
+     * already in the original ("Bearer ***'"), and would eat the character after a
+     * marker the first pass made. The list is deduplicated and not capped again: the
+     * cap applies to the original capture, so it holds at most twice as many values.
+     * Returns null when the escape pattern fails to run.
+     *
+     * @param list<string> $values
+     *
+     * @return list<string>|null
+     */
+    private static function secondPassValues(array $values): ?array
+    {
+        $kept = [];
+        $failed = false;
+
+        foreach ($values as $value) {
+            $stripped = preg_replace_callback(
+                self::ESCAPE_SEQUENCE,
+                static fn (array $match): string => self::removeEscapeRun($value, $match[0][0], $match[0][1]),
+                $value,
+                flags: PREG_OFFSET_CAPTURE
+            );
+            $failed = $failed || $stripped === null;
+
+            foreach ([$value, $stripped ?? ''] as $candidate) {
+                if (strlen($candidate) >= 4 && ! str_starts_with($candidate, '***') && ! in_array(strtolower($candidate), self::FLOOR_KEEP_WORDS, true)) {
+                    $kept[$candidate] = $candidate;
+                }
+            }
+        }
+
+        return $failed ? null : array_values($kept);
+    }
+
+    /**
+     * One redaction pass over the message, ending with the compatibility floor's scrub
+     * of $previousReleaseValues. The second pass, over text the first already redacted,
+     * leaves a userinfo the floor reduced to "***" as it is. Returns null when a pattern
+     * fails to run.
+     *
+     * @param list<string> $previousReleaseValues
+     */
+    private static function redact(string $message, array $previousReleaseValues, bool $firstPass): ?string
+    {
         $message = preg_replace_callback_array([
             // PEM private key bodies, which span lines. An unterminated block is
             // redacted to the end of the message.
@@ -284,7 +390,8 @@ class MessageHelper
             // Connection string with userinfo but no password-like ':': scheme://token@host.
             // The userinfo ends at the last '@' before the path, query or fragment, so an
             // '@' in a path (https://host/user@x) or a query (?email=a@b.c) is not one.
-            '~(?<!\w)(\w++://)(?:[^\s/?#@]*+@)++~' => static fn (array $match): string => $match[1].'***:***@',
+            '~(?<!\w)(\w++://)(?:[^\s/?#@]*+@)++~'
+                => static fn (array $match): string => ! $firstPass && $match[0] === $match[1].'***@' ? $match[0] : $match[1].'***:***@',
 
             // MySQL client tools: -p<password> attached to the flag. Only within the
             // command's next 20 arguments, so a "-p..." flag of another tool is left alone.
@@ -299,7 +406,9 @@ class MessageHelper
 
             // Bearer tokens: "Bearer <token>", with master's stop set. A token already
             // redacted by the Authorization rule is left alone, so its quote survives.
-            '/\b(bearer)[ \t]++(?!\*\*\*)[^\s&;,)\]]++/i' => static fn (array $match): string => $match[1].' ***',
+            // (*NO_START_OPT) changes no match; without JIT it keeps a long run of
+            // "bearer " linear (see PREVIOUS_RELEASE_PATTERNS).
+            '/(*NO_START_OPT)\b(bearer)[ \t]++(?!\*\*\*)[^\s&;,)\]]++/i' => static fn (array $match): string => $match[1].' ***',
 
             // Basic credentials: "Basic <base64>", when it decodes to "user:password".
             '~\b((?i:basic))[ \t]++([A-Za-z0-9+/]{8,}+={0,2}+)(?![\w+/=])~'
@@ -316,8 +425,10 @@ class MessageHelper
             '/(?<![\w-])(eyJ)[\w-]{10,}+\.eyJ[\w-]++\.[\w-]*+/' => static fn (array $match): string => $match[1].'***',
             '~(https?://hooks\.slack\.com/services/)[\w/-]++~i' => static fn (array $match): string => $match[1].'***',
 
-            // AWS-style access keys (pattern: AKIA followed by 16 chars)
-            '/AKIA[0-9A-Z]{16}/i' => static fn (): string => 'AKIA***',
+            // AWS-style access keys (pattern: AKIA followed by 16 chars). (*NO_START_OPT)
+            // changes no match; without JIT it keeps a long run of 'a' linear (see
+            // PREVIOUS_RELEASE_PATTERNS).
+            '/(*NO_START_OPT)AKIA[0-9A-Z]{16}/i' => static fn (): string => 'AKIA***',
 
             // What looks like internal IP addresses (10.x.x.x, 172.16-31.x.x, 192.168.x.x)
             '/\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/'
@@ -325,11 +436,36 @@ class MessageHelper
         ], $message);
 
         // The compatibility floor: values the previous release hid, still present.
-        $message = $message === null ? null : self::scrubPreviousReleaseValues($message, $previousReleaseValues);
+        return $message === null ? null : self::scrubPreviousReleaseValues($message, $previousReleaseValues, $firstPass);
+    }
 
-        // Last: fold each run of control characters (CR, LF, tab, other C0, DEL) into
-        // one space, so the message stays on one line.
-        return $message === null ? null : preg_replace('/[\x00-\x1F\x7F]++/', ' ', $message);
+    /**
+     * Remove a run of escape sequences found at $offset in $message (already redacted).
+     *
+     * The run becomes nothing at the start or end of the message, next to whitespace
+     * or a control character, or before punctuation that ends a value
+     * ("\e[33mpassword\e[0m: x", "\e[31mError\e[0m"). Between any two other characters
+     * it becomes a single ESC, which the final fold turns into a space as it did the
+     * run's own ESC: the second pass sees a separator that is neither a word character
+     * nor whitespace, as the first did, so two words are not joined ("x\e[2~bearer t"),
+     * a key after one is not read as prose ("x\e[2~password: t"), and a value is not
+     * joined to the text after it ("hunter2\e[0m()").
+     */
+    private static function removeEscapeRun(string $message, string $run, int $offset): string
+    {
+        $before = $offset === 0 ? '' : $message[$offset - 1];
+        $after = substr($message, $offset + strlen($run), 1);
+
+        return self::isEscapeRunEdge($before) || self::isEscapeRunEdge($after) || str_contains(self::ESCAPE_RUN_CLOSER, $after) ? '' : "\x1B";
+    }
+
+    /**
+     * Whether a character next to an escape run already separates it: none (the start
+     * or end of the message), whitespace, or a control character.
+     */
+    private static function isEscapeRunEdge(string $character): bool
+    {
+        return $character === '' || ord($character) <= 0x20 || ord($character) === 0x7F;
     }
 
     /**
@@ -376,11 +512,14 @@ class MessageHelper
      * A newer rule may have redacted only part of a value the previous release hid
      * whole (Bearer ab'secret leaves 'secret after the token). So when a value is no
      * longer present intact, every run of 4 or more word characters left from it is
-     * scrubbed as a word too. Returns null when the word pass fails to run.
+     * scrubbed as a word too. Not in the second pass: the first already did that for
+     * the same values, and on its output a value scrubbed whole (":password") would
+     * leave only pieces that are ordinary words. Returns null when the word pass fails
+     * to run.
      *
      * @param list<string> $values
      */
-    private static function scrubPreviousReleaseValues(string $message, array $values): ?string
+    private static function scrubPreviousReleaseValues(string $message, array $values, bool $withPieces): ?string
     {
         $words = [];
         $others = [];
@@ -390,7 +529,7 @@ class MessageHelper
                 $words[$value] = true;
             } elseif (str_contains($message, $value)) {
                 $others[$value] = '***';
-            } else {
+            } elseif ($withPieces) {
                 $words += self::wordPieces($value);
             }
         }
