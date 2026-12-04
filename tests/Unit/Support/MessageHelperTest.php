@@ -1344,6 +1344,305 @@ class MessageHelperTest extends TestCase
         $this->assertLessThan(10.0, $this->cpuSeconds() - $start);
     }
 
+    // ---------------------------------------------------------------------
+    // Issues #143-#146: false positives of the redaction rewrite
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function issueFalsePositives(): array
+    {
+        return [
+            // #143: prose after an Authorization label
+            '#143 capitalised word then prose' => ['Authorization: Failed to verify the signature'],
+            '#143 sentence' => ['Authorization: This action is unauthorized.'],
+            '#143 status code' => ['Authorization: 403 Forbidden'],
+            '#143 gate prose' => ['Gate authorization: User 5 cannot update Post 3'],
+            // #144: a sentence or a symbol name as the value
+            '#144 json sentence' => ['{"token":"The token has expired."}'],
+            '#144 translation key list' => ['{"password":["validation.min.string"]}'],
+            '#144 spaced equals sentence' => ['password = The thing'],
+            '#144 env var name' => ['Secret: AWS_SECRET_ACCESS_KEY'],
+            '#144 no such file' => ["env: 'DB_PASSWORD': No such file or directory"],
+            // #145: a PHP expression as the value
+            '#145 property access' => ['\'api_key\' => $this->apiKey,'],
+            '#145 named argument variable' => ['Foo::make(token: $token) failed'],
+            '#145 var_dump bool' => ['["token"]=> bool(false)'],
+            '#145 symfony env placeholder' => ['Unable to parse at line 3 (near "password: %env(DB_PASSWORD)%").'],
+            // #146: an empty key at the end of a quoted string
+            '#146 empty token' => ['{"message":"token: "}'],
+            '#146 empty password' => ['{"message":"Password:"}'],
+            // Neighbours of the guards
+            'status code alone' => ['Authorization: 401'],
+            'error code then short number' => ['Authorization: Error 500 Internal Server Error'],
+            'static property' => ["'secret' => self::\$secret,"],
+            'nullsafe property' => ['"token" => $user?->token)'],
+            'array element' => ["'password' => \$config['password'];"],
+            'var_dump true' => ['["password"]=> bool(true)'],
+            'var_dump null' => ['["token"]=> NULL'],
+            'symfony env processor' => ['password: %env(resolve:DB_PASSWORD)%'],
+            'auth translation keys' => ['{"password":["auth.failed", "passwords.token"]}'],
+            'sentence with apostrophe' => ["{\"password\":\"The password doesn't match.\"}"],
+            'php sentence' => ["'token' => 'This password reset token is invalid.',"],
+            'empty key before comma' => ['["token: ", "x"]'],
+        ];
+    }
+
+    #[DataProvider('issueFalsePositives')]
+    public function testLeavesIssueFalsePositivesUnchanged(string $message): void
+    {
+        $this->assertSame($message, MessageHelper::sanitizeErrorMessage($message, 1000));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function issueControls(): array
+    {
+        return [
+            // #143: real credentials after an Authorization label
+            'bearer' => ['Authorization: Bearer abc123def456ghi', 'Authorization: Bearer ***'],
+            'basic' => ['Authorization: Basic dXNlcjpwYXNzd29yZA==', 'Authorization: Basic ***'],
+            'token scheme' => ['Authorization: Token abc123def456', 'Authorization: Token ***'],
+            'custom scheme' => ['Authorization: Custom abc123def456', 'Authorization: Custom ***'],
+            'custom scheme with trailing prose' => ['Authorization: MyScheme abc123def456 was rejected', 'Authorization: MyScheme ***'],
+            'shared key' => ['Authorization: SharedKey account:c2lnbmF0dXJl', 'Authorization: SharedKey ***'],
+            'hawk params' => ['Authorization: Hawk id="dh37", ts="1353832234", mac="6R4rV5"', 'Authorization: Hawk ***'],
+            'google login' => ['Authorization: GoogleLogin auth=abc123def456', 'Authorization: GoogleLogin ***'],
+            'digest' => ['Authorization: Digest username="u", realm="r", response="abc"', 'Authorization: Digest ***'],
+            'long number after scheme' => ['Authorization: Custom 1234567890', 'Authorization: Custom ***'],
+            'gate label with credential' => ['Gate authorization: User abc123def456', 'Gate authorization: User ***'],
+            'lone long number' => ['Authorization: 123456789', 'Authorization: ***'],
+            // #144: credentials, not sentences or names
+            'json token' => ['{"token":"abc123def456ghi789"}', '{"token":"***"}'],
+            'json jwt' => ['{"token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"}', '{"token":"***"}'],
+            'json passphrase without full stop' => ['{"password":"Correct horse battery staple"}', '{"password":"***"}'],
+            'json two-word sentence' => ['{"password":"Hunter two."}', '{"password":"***"}'],
+            'json sentence holding a secret' => ['{"password":"The password is hunter2."}', '{"password":"***"}'],
+            'list of secret' => ['{"password":["hunter2xyz"]}', '{"password":["***"]}'],
+            'translation key then secret' => ['{"password":["validation.min.string","hunter2xyz"]}', '{"password":["***","***"]}'],
+            'unknown dotted list entry' => ['{"password":["hunter.two.xyz"]}', '{"password":["***"]}'],
+            'spaced equals' => ['password = hunter2', 'password = ***'],
+            'spaced equals capitalised' => ['password = Hunter2', 'password = ***'],
+            'spaced equals capitalised then word' => ['password = Hunter2 extra', 'password = *** extra'],
+            'unspaced equals sentence' => ['secret=The thing', 'secret=*** thing'],
+            'aws key after colon' => ['secret: AKIAABCDEFGHIJKLMNOP', 'secret: ***'],
+            'mixed-case underscore value' => ['api_key: SK_LIVE_abc123', 'api_key: ***'],
+            'env name shape with equals' => ['token=AWS_SECRET_KEY', 'token=***'],
+            'quoted key colon' => ["'DB_PASSWORD': hunter2xyz", "'DB_PASSWORD': ***"],
+            'no glued to secret' => ['password: no!secret', 'password: ***'],
+            'colon token' => ['token: hunter2xyz', 'token: ***'],
+            // #145: literals, not expressions
+            'php array literal' => ["'api_key' => 'sk_live_abc123def456',", "'api_key' => '***',"],
+            'named argument literal' => ["Foo::make(token: 'abc123def456')", "Foo::make(token: '***')"],
+            'json password' => ['{"password":"hunter2"}', '{"password":"***"}'],
+            'variable key literal' => ["\$token = 'abc123def456'", "\$token = '***'"],
+            'dollar value with digits' => ['token = $abc123', 'token = ***'],
+            'dollar value with symbol' => ['password: $ecret!x', 'password: ***'],
+            'variable followed by word' => ['password: $pass word', 'password: *** word'],
+            'var_dump long int' => ['["token"]=> int(123456789)', '["token"]=> ***)'],
+            'percent value' => ['password: %hunter2%', 'password: ***'],
+            // #146: a value after the key inside a quoted string
+            'value inside a quoted string' => ['{"message":"token: abc123def456"}', '{"message":"token: ***"}'],
+            'closing quote then a space' => ['"PGPASSWORD=" hunter2xyz', '"PGPASSWORD="***'],
+            'quoted value inside a quoted string' => ['The command "PGPASSWORD="hunter2xyz" pg_dump" failed', 'The command "PGPASSWORD="***" pg_dump" failed'],
+        ];
+    }
+
+    #[DataProvider('issueControls')]
+    public function testStillRedactsIssueControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Credentials the previous release redacted that the first cut of the #143-#146
+     * guards let through.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function issueGuardLeaks(): array
+    {
+        return [
+            // F1: a declined scheme must not leave the lone-token branch to redact the scheme word
+            'F1 api key scheme' => ['Authorization: ApiKey hunterpassword', 'Authorization: ApiKey ***'],
+            'F1 all-caps scheme' => ['Authorization: SSWS abcdefghijklmnopqrstuvwxyz', 'Authorization: SSWS ***'],
+            // F2: one word after a scheme is a credential, not prose
+            'F2 lowercase word' => ['Authorization: Custom secretvalue', 'Authorization: Custom ***'],
+            'F2 word then credential' => ['Authorization: Custom key abc123secret', 'Authorization: Custom ***'],
+            'F2 quoted capitalised word' => ['"Authorization":"Key Hunterpassword"', '"Authorization":"Key ***"'],
+            'F2 five digits after scheme' => ['Authorization: Custom 12345', 'Authorization: Custom ***'],
+            'F2 lone five digits' => ['Authorization: 12345', 'Authorization: ***'],
+            'F2 digest with spaced params' => ['Authorization: Digest username = "admin", response="6629fae4"', 'Authorization: Digest ***'],
+            // F3: an upper-case value is a symbol name only when it names a secret
+            'F3 digits in parts' => ['password: P4SS_W0RD', 'password: ***'],
+            'F3 key-like' => ['token: SK_LIVE_ABC123DEF456', 'token: ***'],
+            'F3 placeholder words' => ['secret: CHANGE_ME_NOW', 'secret: ***'],
+            'F3 compound key' => ['DB_PASSWORD: S3CR3T_PASS', 'DB_PASSWORD: ***'],
+            'F3 quoted key' => ['"password": PROD_DB_PASS', '"password": ***'],
+            'F3 single-quoted key' => ["'client_secret': ABC_DEF_GHI", "'client_secret': ***"],
+            // F4: a passphrase with an end mark is not a message
+            'F4 exclamation in array' => ["'password' => 'My dog has fleas!',", "'password' => '***',"],
+            'F4 digits and exclamation' => ['{"password":"Welcome to 2024!"}', '{"password":"***"}'],
+            'F4 unquoted key' => ["token: 'Ilove my cat.'", "token: '***'"],
+            'F4 passphrase with full stop' => ['{"passphrase":"Correct horse battery staple."}', '{"passphrase":"***"}'],
+            'F4 equals form' => ['password="Summer 2024 vacation!"', 'password="***"'],
+            // F5: a capitalised word after a spaced '=' is a value
+            'F5 passphrase' => ['passphrase = Correct horse battery staple', 'passphrase = *** horse battery staple'],
+            'F5 access key' => ['access_key = Abcdef ghijk', 'access_key = *** ghijk'],
+            'F5 credential' => ['credential = Opensesame now', 'credential = *** now'],
+            'F5 double equals' => ['token == Abc def', 'token == *** def'],
+            // F6: a value that only starts with '$' is not a variable
+            'F6 dollar word' => ['secret: $ecretvalue', 'secret: ***'],
+            'F6 capitalised dollar word' => ['token: $Hunter;', 'token: ***;'],
+            'F6 unquoted index' => ['token: $x[hunter2secret]', 'token: ***]'],
+            'F6 unrelated static property' => ['passphrase: Foo::$barbaz', 'passphrase: ***'],
+            'F6 closing quote kept' => ['"PGPASSWORD=$ecretpw" psql', '"PGPASSWORD=***" psql'],
+            // F7
+            'F7 var_dump int' => ['["password"]=> int(12345)', '["password"]=> ***)'],
+            'F7 no then word' => ['password: no thanks', 'password: *** thanks'],
+            'F7 env placeholder with a literal' => ['password: %env(hunter2)%', 'password: ***)%'],
+            'F7 short var_dump int' => ['["token"]=> int(3)', '["token"]=> ***)'],
+        ];
+    }
+
+    /**
+     * Credentials the previous release redacted, kept redacted by the narrowed guards.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function narrowedGuardLeaks(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // R1: a sentence is a message only when it names what its key holds
+            'R1 array sentence' => ["'password' => 'My dog has fleas.',", "'password' => '***',"],
+            'R1 passphrase sentence' => ['{"passphrase":"My cat is called fluffy."}', '{"passphrase":"***"}'],
+            'R1 password sentence' => ['{"password":"Life is a long walk."}', '{"password":"***"}'],
+            'R1 escaped json sentence' => [$bs.'"password'.$bs.'":'.$bs.'"My dog is cute.'.$bs.'"', $bs.'"password'.$bs.'":'.$bs.'"***'.$bs.'"'],
+            'R1 api key sentence' => ['{"api_key":"Correct horse is staple."}', '{"api_key":"***"}'],
+            // R2: a scheme and one token, then prose
+            'R2 proxy custom scheme' => ['Proxy-Authorization: Custom abcdefghijkl was not accepted', 'Proxy-Authorization: Custom ***'],
+            'R2 quoted key scheme' => ['"Authorization": "Key abcdefghij is wrong"', '"Authorization": "Key ***"'],
+            'R2 capitalised token' => ['Authorization: Custom Hunter was not accepted', 'Authorization: Custom ***'],
+            'R2 equals form' => ['authorization=Custom hunter was not accepted', 'authorization=Custom ***'],
+            'R2 apikey scheme' => ['Authorization: Apikey abcdefghijklmnopqrst for user bob', 'Authorization: Apikey ***'],
+            // R3: an upper-case value is a symbol name only when it names a key
+            'R3 secret password name' => ['password: MY_SECRET_PASSWORD', 'password: ***'],
+            'R3 super secret' => ['token: SUPER_SECRET', 'token: ***'],
+            'R3 change me secret' => ['DB_PASSWORD: CHANGE_ME_SECRET', 'DB_PASSWORD: ***'],
+            'R3 default admin password' => ['password: DEFAULT_ADMIN_PASSWORD', 'password: ***'],
+            // R4: a secret word inside an ordinary word does not make a variable
+            'R4 monkey' => ['password: $monkey', 'password: ***'],
+            'R4 whiskey' => ['client_secret: $whiskey', 'client_secret: ***'],
+            'R4 passport' => ['GITHUB_TOKEN: $passport', 'GITHUB_TOKEN: ***'],
+            'R4 equals form' => ['AWS_SESSION_TOKEN=$monkey', 'AWS_SESSION_TOKEN=***'],
+            'R4 glued lower-case word' => ['token: $mytoken', 'token: ***'],
+            // R5: a translation-key list under an unquoted key keeps the previous output
+            'R5 token list' => ['token=["validation.required"]', 'token=["***"]'],
+            'R5 password list' => ['password=["validation.min.string"]', 'password=["***"]'],
+        ];
+    }
+
+    #[DataProvider('narrowedGuardLeaks')]
+    public function testRedactsNarrowedGuardLeaks(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function narrowedGuardNeighbours(): array
+    {
+        return [
+            'snake case variable' => ["'api_key' => \$api_key,"],
+            'camel case variable' => ['"token" => $tokenValue,'],
+            'camel case suffix variable' => ['token: $myToken)'],
+            'quoted key translation list' => ['{"token":["validation.required"]}'],
+            'sentence naming the key' => ['{"password":"The password field is required."}'],
+            'secret access key name' => ['secret: AWS_SECRET_ACCESS_KEY'],
+            'api key name' => ['secret: STRIPE_API_KEY'],
+        ];
+    }
+
+    #[DataProvider('narrowedGuardNeighbours')]
+    public function testLeavesNarrowedGuardNeighboursUnchanged(string $message): void
+    {
+        $this->assertSame($message, MessageHelper::sanitizeErrorMessage($message, 1000));
+    }
+
+    /**
+     * A literal concatenated after a kept sentence, and text after an empty value, that the previous release hid.
+     *
+     * @return array<string, array{string, string}> input, the secret that must not survive
+     */
+    public static function concatenatedAndTrailingValueLeaks(): array
+    {
+        return [
+            'sentence then concatenated literal' => ["'token' => 'The token has expired.' . 'abc123secret',", 'abc123secret'],
+            'json sentence then concatenated literal' => ['"token": "The token has expired." . "abc123secret"', 'abc123secret'],
+            'enclosing quote then semicolon and value' => ["'password=';hunter2xyz", 'hunter2xyz'],
+            'enclosing quote then comma and value' => ['"password:" , hunter2', 'hunter2'],
+        ];
+    }
+
+    #[DataProvider('concatenatedAndTrailingValueLeaks')]
+    public function testRedactsConcatenatedAndTrailingValueLeaks(string $input, string $secret): void
+    {
+        $result = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertStringNotContainsString($secret, $result);
+        $this->assertSame(substr_count($input, "'") % 2, substr_count($result, "'") % 2, 'single quotes stay balanced');
+        $this->assertSame(substr_count($input, '"') % 2, substr_count($result, '"') % 2, 'double quotes stay balanced');
+    }
+
+    public function testWordBeforeABareKeyIsJudgedTheSameInEveryLocale(): void
+    {
+        $locale = setlocale(LC_CTYPE, '0');
+
+        try {
+            if (setlocale(LC_CTYPE, 'C.UTF-8') === false) {
+                $this->markTestSkipped('The C.UTF-8 locale is not available.');
+            }
+
+            // A non-ASCII byte is not a word character, so the key is not "after a word".
+            $this->assertSame("\xe9 password: ***", MessageHelper::sanitizeErrorMessage("\xe9 password: hunter2xyz", 1000));
+        } finally {
+            setlocale(LC_CTYPE, $locale === false ? 'C' : $locale);
+        }
+
+        $this->assertSame("\xe9 password: ***", MessageHelper::sanitizeErrorMessage("\xe9 password: hunter2xyz", 1000));
+    }
+
+    #[DataProvider('issueGuardLeaks')]
+    public function testRedactsIssueGuardLeaks(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function issueGuardUnchanged(): array
+    {
+        return [
+            '#146 space before closing brace' => ['{"message": "token: " }'],
+            '#146 pretty-printed json' => ["{\n  \"message\": \"token: \"\n}"],
+            '#146 pretty-printed list' => ["[\n  \"Password:\",\n  \"x\"\n]"],
+            'status with reason' => ['Authorization: 401 Unauthorized'],
+            'var_dump zero' => ['["token"]=> int(0)'],
+        ];
+    }
+
+    #[DataProvider('issueGuardUnchanged')]
+    public function testLeavesIssueGuardNeighboursUnchanged(string $message): void
+    {
+        $this->assertSame(str_replace("\n", ' ', $message), MessageHelper::sanitizeErrorMessage($message, 1000));
+    }
+
     /**
      * The previous release's redaction, embedded verbatim (without truncation), as
      * the reference the current helper must never fall below.
