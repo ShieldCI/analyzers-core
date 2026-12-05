@@ -21,10 +21,25 @@ class FileParser
     /**
      * One member of a normalized import body: an optionally fully qualified name and an
      * optional `as` alias. Group 1 is the name without its leading backslash, group 2 the alias.
-     * Neither may be the bare reserved word `as` or `insteadof` (any case); a qualified name
-     * may still contain one as a segment (`As\Foo`).
+     * Neither may be the bare reserved word `as`, `insteadof`, `function` or `const` (any
+     * case); a qualified name may still contain one as a segment (`As\Foo`).
      */
-    private const IMPORT_MEMBER = '/^\\\\?(?!(?:as|insteadof)(?: |$))([A-Za-z_\x80-\xff][\w\x80-\xff]*(?:\\\\[A-Za-z_\x80-\xff][\w\x80-\xff]*)*)(?: as (?!(?:as|insteadof)$)([A-Za-z_\x80-\xff][\w\x80-\xff]*))?$/i';
+    private const IMPORT_MEMBER = '/^\\\\?(?!(?:as|insteadof|function|const)(?: |$))([A-Za-z_\x80-\xff][\w\x80-\xff]*(?:\\\\[A-Za-z_\x80-\xff][\w\x80-\xff]*)*)(?: as (?!(?:as|insteadof|function|const)$)([A-Za-z_\x80-\xff][\w\x80-\xff]*))?$/i';
+
+    /**
+     * Names PHP reserves for its own classes and types, which no import may take as its alias,
+     * explicit or implicit (`use X as Self;`, `use A\Int;`: "Cannot use ... because '...' is a
+     * special class name"). Compared lowercase.
+     */
+    private const SPECIAL_CLASS_NAMES = ['bool', 'false', 'float', 'int', 'iterable', 'mixed', 'never', 'null', 'object', 'parent', 'self', 'static', 'string', 'true', 'void'];
+
+    /**
+     * Code tokens an import body may hold: names, the group's braces and commas, `as`, and
+     * the `function` / `const` of a skipped import or group member. A namespace-relative
+     * name (`namespace\Foo`) or any other keyword (`use X as Fn;`) makes the statement one
+     * PHP rejects.
+     */
+    private const IMPORT_TOKENS = [T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NS_SEPARATOR, T_AS, T_FUNCTION, T_CONST, '{', '}', ','];
 
     /**
      * A normalized group import body, `Prefix\{members}`. Group 1 is the prefix without its
@@ -147,7 +162,11 @@ class FileParser
      * the first one wins, as in AstParser::resolveClassName(). The imports of every namespace
      * in a multi-namespace file are merged in source order under the same first-wins rule, so
      * an alias is not resolved per namespace. A statement that cannot be read whole (a stray
-     * token, an unclosed group, no terminating `;` or `?>`) is skipped; nothing throws.
+     * token, an unclosed group, no terminating `;` or `?>`) is skipped, as is one PHP rejects:
+     * a namespace-relative name (`use namespace\Foo;`), a fully qualified name in a group, a
+     * `function` or `const` with no name, a separator spaced from its name (`use A \ B;`), or
+     * an alias that is a keyword or a special class name (`as Fn`, `as Self`, `use A\Int;`).
+     * Nothing throws.
      *
      * @return array<string, string>
      */
@@ -361,6 +380,12 @@ class FileParser
      * null for the body when the statement does not end at `;` or `?>`. A brace that is not a
      * group import's own is left unconsumed, so the caller's depth count sees it.
      *
+     * The body is also null for a statement PHP rejects on its tokens, which the joined text
+     * no longer shows: a token outside IMPORT_TOKENS, a fully qualified name or a separator
+     * inside a group, and a separator standing alone (`use A \ B;`) other than the one that
+     * opens a group after a name (`use A \{B};`), which is joined to that name; a keyword is
+     * no group prefix (`use function\{X};`).
+     *
      * @param  array<int, \PhpToken>  $tokens
      * @return array{int, ?string}
      */
@@ -369,6 +394,7 @@ class FileParser
         $parts = [];
         $group = false;
         $last = null;
+        $valid = true;
 
         for ($j = $i + 1; isset($tokens[$j]); $j++) {
             $token = $tokens[$j];
@@ -377,7 +403,7 @@ class FileParser
             }
 
             if ($token->is([';', T_CLOSE_TAG])) {
-                return [$j, implode(' ', $parts)];
+                return [$j, $valid ? implode(' ', $parts) : null];
             }
 
             // A namespace declaration never belongs to an import: this one is missing its `;`.
@@ -394,7 +420,16 @@ class FileParser
                 return [$j - 1, null];
             }
 
-            $parts[] = $token->text;
+            if ($token->is(T_NS_SEPARATOR)) {
+                $next = self::adjacentIndex($tokens, $j, 1);
+                $valid = $valid && ! $group && $next !== null && $tokens[$next]->is('{')
+                    && $last?->is([T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED]) === true;
+                $parts[] = array_pop($parts).$token->text;
+            } else {
+                $valid = $valid && $token->is(self::IMPORT_TOKENS) && ! ($group && $token->is(T_NAME_FULLY_QUALIFIED));
+                $parts[] = $token->text;
+            }
+
             $last = $token;
         }
 
@@ -410,8 +445,10 @@ class FileParser
      */
     private static function parseImportBody(string $body): array
     {
-        // Tokens were joined by single spaces; drop those around the punctuation.
-        $body = (string) preg_replace('/ ?([\\\\{},]) ?/', '$1', $body);
+        // Tokens were joined by single spaces; drop those around the punctuation. A group's
+        // separator is already joined to its prefix, and any other space beside a backslash
+        // (`use A \B;`) is one PHP rejects, so it stays and fails to match.
+        $body = (string) preg_replace('/ ?([{},]) ?/', '$1', $body);
 
         if (preg_match('/^(?:function|const) /i', $body) === 1) {
             return [];
@@ -440,6 +477,10 @@ class FileParser
 
             $name = $prefix.$match[1];
             $alias = $match[2] ?? substr((string) strrchr('\\'.$name, '\\'), 1);
+            if (in_array(strtolower($alias), self::SPECIAL_CLASS_NAMES, true)) {
+                return [];
+            }
+
             $imports[$alias] ??= $name;
         }
 
@@ -802,6 +843,9 @@ class FileParser
     /**
      * Get line range from file (1-indexed, inclusive).
      *
+     * The range is clamped to the file's lines, so a bound far past either end costs no more
+     * than the file itself.
+     *
      * @return array<int, string>
      */
     public static function getLineRange(string $filePath, int $startLine, int $endLine): array
@@ -809,10 +853,8 @@ class FileParser
         $lines = self::getLines($filePath);
         $result = [];
 
-        for ($i = $startLine; $i <= $endLine; $i++) {
-            if (isset($lines[$i - 1])) {
-                $result[$i] = $lines[$i - 1];
-            }
+        for ($i = max(1, $startLine), $last = min($endLine, count($lines)); $i <= $last; $i++) {
+            $result[$i] = $lines[$i - 1];
         }
 
         return $result;
@@ -845,12 +887,12 @@ class FileParser
     }
 
     /**
-     * Count occurrences of string in file.
+     * Count occurrences of string in file. An empty needle occurs 0 times.
      */
     public static function countOccurrences(string $filePath, string $needle): int
     {
         $content = self::readFile($filePath);
-        if ($content === null) {
+        if ($content === null || $needle === '') {
             return 0;
         }
 
@@ -877,7 +919,10 @@ class FileParser
      * Uses token_get_all() to correctly distinguish between actual comments
      * and comment-like patterns inside strings (e.g., URLs containing "//").
      * Removes single-line (//, #), multi-line, and docblock comments while
-     * preserving line numbering (comments are replaced with blank lines).
+     * preserving line numbering: a comment spanning lines is replaced by its
+     * newlines. One without a newline is removed, or replaced by a single space
+     * where the code either side would otherwise run together (`new`, a comment,
+     * `User` gives `new User`, not `newUser`; see commentReplacement()).
      *
      * Unlike stripComments(), which only handles single-line // and # on a
      * per-line basis and breaks on URLs inside strings, this method handles
@@ -900,22 +945,7 @@ class FileParser
             $code = '<?php '.$code;
         }
 
-        $tokens = @token_get_all($code);
-        $result = '';
-
-        foreach ($tokens as $token) {
-            if (is_array($token)) {
-                if (in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)) {
-                    // Preserve newlines to maintain line numbering
-                    $result .= str_repeat("\n", substr_count($token[1], "\n"));
-
-                    continue;
-                }
-                $result .= $token[1];
-            } else {
-                $result .= $token;
-            }
-        }
+        $result = self::stripTokens(@token_get_all($code), false);
 
         if ($needsPrefix) {
             $result = (string) preg_replace('/^<\?php\s?/', '', $result);
@@ -962,57 +992,161 @@ class FileParser
             $code = '<?php '.$code;
         }
 
-        $tokens = @token_get_all($code);
-        $result = '';
-
-        foreach ($tokens as $token) {
-            if (is_array($token)) {
-                // Strip comments (same as stripAllComments)
-                if (in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)) {
-                    $result .= str_repeat("\n", substr_count($token[1], "\n"));
-
-                    continue;
-                }
-
-                // Strip single/double-quoted strings without interpolation.
-                // Preserve closing quote + newline count so line numbers are stable
-                // and the surrounding syntax remains roughly intact.
-                if ($token[0] === T_CONSTANT_ENCAPSED_STRING) {
-                    $quote = substr($token[1], -1);
-                    $newlines = substr_count($token[1], "\n");
-                    $result .= $quote.str_repeat("\n", $newlines).$quote;
-
-                    continue;
-                }
-
-                // Strip literal text chunks inside interpolated strings, heredocs,
-                // nowdocs, and backtick exec. Variables and code references in these
-                // contexts are separate tokens (T_VARIABLE, T_OBJECT_OPERATOR, ...)
-                // and pass through unchanged.
-                if ($token[0] === T_ENCAPSED_AND_WHITESPACE) {
-                    $result .= str_repeat("\n", substr_count($token[1], "\n"));
-
-                    continue;
-                }
-
-                // Strip inline HTML (content outside PHP open/close tags).
-                if ($token[0] === T_INLINE_HTML) {
-                    $result .= str_repeat("\n", substr_count($token[1], "\n"));
-
-                    continue;
-                }
-
-                $result .= $token[1];
-            } else {
-                $result .= $token;
-            }
-        }
+        $result = self::stripTokens(@token_get_all($code), true);
 
         if ($needsPrefix) {
             $result = (string) preg_replace('/^<\?php\s?/', '', $result);
         }
 
         return $result;
+    }
+
+    /**
+     * The tokens of stripAllComments() ($blankStrings false) or stripCommentsAndStrings()
+     * (true) put back together, each comment replaced by commentReplacement() and every
+     * other token by strippedText().
+     *
+     * @param  array<int, array{0: int, 1: string, 2: int}|string>  $tokens
+     */
+    private static function stripTokens(array $tokens, bool $blankStrings): string
+    {
+        $result = '';
+        $before = ['', ''];
+        $run = null;
+
+        foreach ($tokens as $i => $token) {
+            $text = is_array($token) && in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)
+                ? self::commentReplacement($tokens, $i, $before, $blankStrings, $run)
+                : self::strippedText($token, $blankStrings);
+
+            if ($text !== '') {
+                $result .= $text;
+                $before = [$before[1], $text];
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * What is emitted for a token that is not a comment: its text, or with $blankStrings the
+     * blanked form that keeps only its line count.
+     *
+     * @param  array{0: int, 1: string, 2: int}|string  $token
+     */
+    private static function strippedText(array|string $token, bool $blankStrings): string
+    {
+        if (! is_array($token)) {
+            return $token;
+        }
+
+        if (! $blankStrings) {
+            return $token[1];
+        }
+
+        // Strip single/double-quoted strings without interpolation.
+        // Preserve closing quote + newline count so line numbers are stable
+        // and the surrounding syntax remains roughly intact.
+        if ($token[0] === T_CONSTANT_ENCAPSED_STRING) {
+            $quote = substr($token[1], -1);
+
+            return $quote.str_repeat("\n", substr_count($token[1], "\n")).$quote;
+        }
+
+        // Strip literal text chunks inside interpolated strings, heredocs,
+        // nowdocs, and backtick exec (variables and code references in these
+        // contexts are separate tokens and pass through unchanged), and inline
+        // HTML outside PHP open/close tags.
+        if ($token[0] === T_ENCAPSED_AND_WHITESPACE || $token[0] === T_INLINE_HTML) {
+            return str_repeat("\n", substr_count($token[1], "\n"));
+        }
+
+        return $token[1];
+    }
+
+    /**
+     * What replaces the comment at position $i: its newlines, so line numbers stay put. A
+     * comment with no newline is removed, or becomes one space when removing it would let
+     * the code either side lex as one token: `new`, a comment, `User` would read `newUser`,
+     * `-`, a comment, `-` would read `--`, and `1`, a comment, `.5` a float. Where it would
+     * not (`get()`, `User::all()`, `?:`, `=-1`) nothing is added, as before.
+     *
+     * The lexer decides, on the last two pieces of text emitted ($before) joined to what is
+     * emitted for the first two code tokens after the whole run of comments: a space is
+     * needed when no token ends where the two sides meet. Two pieces a side cover the
+     * three-character operators built of one-character tokens (`.`, `.`, `.` is `...`) and
+     * keep `->` before a property name, which lexes as a plain label. None is needed when a
+     * comment in the run holds a newline. The run is decided at its first comment and
+     * remembered in $run (index of the token after it), so a long run of comments is scanned
+     * once and its later comments become nothing.
+     *
+     * @param  array<int, array{0: int, 1: string, 2: int}|string>  $tokens
+     * @param  array{string, string}  $before
+     */
+    private static function commentReplacement(array $tokens, int $i, array $before, bool $blankStrings, ?int &$run): string
+    {
+        $comment = $tokens[$i];
+        $text = is_array($comment) ? $comment[1] : $comment;
+        $newlines = substr_count($text, "\n");
+        if ($newlines > 0) {
+            return str_repeat("\n", $newlines);
+        }
+
+        if ($run !== null && $run > $i) {
+            return '';
+        }
+
+        // The run ends at its first code token, at a comment holding a newline, or at the end
+        // of input; $run is that index, whatever stopped the scan, so no later comment is
+        // taken for part of this run.
+        $after = [];
+        $run = null;
+        for ($j = $i + 1; isset($tokens[$j]) && count($after) < 2; $j++) {
+            $token = $tokens[$j];
+            if (is_array($token) && in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)) {
+                if (str_contains($token[1], "\n")) {
+                    break;
+                }
+
+                continue;
+            }
+
+            $run ??= $j;
+            $after[] = self::strippedText($token, $blankStrings);
+        }
+        $run ??= $j;
+
+        $last = $before[1];
+        $next = $after[0] ?? '';
+
+        // Whitespace on either side already separates, and an open tag or the closing quote
+        // of an interpolated string or backtick command ends its own lexeme. Either of those
+        // before $last is left out of the probe: on its own, a closing quote would open a
+        // string that swallows the junction.
+        if ($last === '' || $next === '' || self::endsLexeme($last)
+            || ctype_space(substr($last, -1)) || ctype_space($next[0])) {
+            return '';
+        }
+
+        $left = '<?php '.(self::endsLexeme($before[0]) ? '' : $before[0]).$last;
+        $offset = 0;
+        foreach (@token_get_all($left.implode('', $after)) as $token) {
+            $offset += strlen(is_array($token) ? $token[1] : $token);
+            if ($offset >= strlen($left)) {
+                return $offset === strlen($left) ? '' : ' ';
+            }
+        }
+
+        return ''; // @codeCoverageIgnore
+    }
+
+    /**
+     * Whether emitted text is an open tag or a lone `"` or backtick, a closing quote by the
+     * time a comment follows it.
+     */
+    private static function endsLexeme(string $text): bool
+    {
+        return str_starts_with($text, '<?') || $text === '"' || $text === '`';
     }
 
     /**

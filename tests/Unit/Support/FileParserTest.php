@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\FileParser;
 use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
@@ -852,6 +853,125 @@ class FileParserTest extends TestCase
     }
 
     /**
+     * Regression (#168): each statement here is one PHP rejects (`php -l`), so it yields no
+     * import, and the valid import after it is still read.
+     */
+    #[DataProvider('importsPhpRejects')]
+    public function testExtractImportsSkipsImportsPhpRejects(string $statement): void
+    {
+        $code = "<?php\n{$statement}\nuse Ok\\One;\n";
+
+        $this->assertSame(['One' => 'Ok\\One'], FileParser::extractImportsFromSource($code));
+        $this->assertSame(['One' => 'Ok\\One'], FileParser::extractImports($this->writeFixture($code)));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function importsPhpRejects(): array
+    {
+        return [
+            'namespace-relative name' => ["use namespace\\Foo;"],
+            'namespace-relative name in a list' => ["use A, namespace\\B;"],
+            'namespace-relative name in a group' => ["use A\\{namespace\\B};"],
+            'fully qualified name in a group' => ["use A\\{\\B};"],
+            'bare function in a group' => ["use A\\{B, function};"],
+            'bare const in a group' => ["use A\\{B, const};"],
+            'alias Fn' => ["use X as Fn;"],
+            'alias fn' => ["use X as fn;"],
+            'alias Readonly' => ["use X as Readonly;"],
+            'alias readonly' => ["use X as readonly;"],
+            'alias Static' => ["use X as Static;"],
+            'alias static' => ["use X as static;"],
+            'alias Self' => ["use X as Self;"],
+            'alias self' => ["use X as self;"],
+            'alias parent' => ["use X as parent;"],
+            'alias Int' => ["use X as Int;"],
+            'alias Mixed' => ["use X as Mixed;"],
+            'alias Never' => ["use X as Never;"],
+            'alias Match' => ["use X as Match;"],
+            'alias function' => ["use X as function;"],
+            'alias const' => ["use X as const;"],
+            'alias function in a group' => ["use A\\{B as function};"],
+            'alias const in a group' => ["use A\\{B as const};"],
+            'function as group prefix' => ["use function\\{X};"],
+            'const as group prefix' => ["use const\\{X};"],
+            'spaced function as group prefix' => ["use function \\{X};"],
+            'uppercase FUNCTION as group prefix' => ["use FUNCTION\\{X};"],
+            'keyword alias in a list' => ["use X\\Y as Fn, Z;"],
+            'keyword alias in a group' => ["use A\\{B as Fn};"],
+            'special alias in a group' => ["use A\\{B as Self};"],
+            'implicit special alias' => ["use A\\Int;"],
+            'implicit special alias in a group' => ["use A\\{Self};"],
+            'spaced separator' => ["use A \\ B;"],
+            'space before separator' => ["use A \\B;"],
+            'space after separator' => ["use A\\ B;"],
+            'lone leading separator' => ["use \\ A;"],
+            'spaced separator in a group' => ["use A\\{B \\ C};"],
+            'trailing separator in a group' => ["use A\\{B\\ C};"],
+        ];
+    }
+
+    /**
+     * Regression (#168 review): `function` and `const` are keywords, never an alias.
+     */
+    public function testFunctionOrConstAliasIsRejected(): void
+    {
+        $bs = chr(92);
+        foreach (['use X as function;', 'use X as const;', "use A{$bs}{B as function};", "use A{$bs}{B as const};"] as $s) {
+            $this->assertSame(['One' => "Ok{$bs}One"], FileParser::extractImportsFromSource("<?php\n{$s}\nuse Ok{$bs}One;\n"), $s);
+        }
+    }
+
+    /**
+     * Regression (#168 review): `function` and `const` are keywords, never a group prefix.
+     */
+    public function testKeywordGroupPrefixIsRejected(): void
+    {
+        $bs = chr(92);
+        foreach (["use function{$bs}{X};", "use const{$bs}{X};", "use function {$bs}{X};"] as $s) {
+            $this->assertSame([], FileParser::extractImportsFromSource("<?php\n{$s}\n"), $s);
+        }
+    }
+
+    /**
+     * Control for #168: valid imports around the rejected forms still resolve, including a
+     * separator spaced from its group's `{`, which PHP accepts.
+     *
+     * @param  array<string, string>  $expected
+     */
+    #[DataProvider('importsPhpAccepts')]
+    public function testExtractImportsKeepsImportsPhpAccepts(string $code, array $expected): void
+    {
+        $this->assertSame($expected, FileParser::extractImportsFromSource($code));
+    }
+
+    /**
+     * @return array<string, array{string, array<string, string>}>
+     */
+    public static function importsPhpAccepts(): array
+    {
+        return [
+            'group and use function' => ["<?php\nuse A\\{B, C as D};\nuse function F\\g;\n", ['B' => 'A\\B', 'D' => 'A\\C']],
+            'alias' => ["<?php\nuse X as Y;\n", ['Y' => 'X']],
+            'mixed group' => ["<?php\nuse A\\{B, function c, const D};\n", ['B' => 'A\\B']],
+            'trailing comma' => ["<?php\nuse A\\{B,};\n", ['B' => 'A\\B']],
+            'fully qualified at top level' => ["<?php\nuse \\A\\B;\n", ['B' => 'A\\B']],
+            'fully qualified group prefix' => ["<?php\nuse \\A\\{B};\n", ['B' => 'A\\B']],
+            'qualified member' => ["<?php\nuse A\\{B\\C};\n", ['C' => 'A\\B\\C']],
+            'space before group separator' => ["<?php\nuse A \\{B};\n", ['B' => 'A\\B']],
+            'space after group separator' => ["<?php\nuse A\\ {B};\n", ['B' => 'A\\B']],
+            'comment after group separator' => ["<?php\nuse A\\/* x */{B};\n", ['B' => 'A\\B']],
+            'alias Enum' => ["<?php\nuse X as Enum;\n", ['Enum' => 'X']],
+            'alias Resource' => ["<?php\nuse X as Resource;\n", ['Resource' => 'X']],
+            'alias Enum in a group' => ["<?php\nuse A\\{B as Enum};\n", ['Enum' => 'A\\B']],
+            'reserved word as last segment' => ["<?php\nuse A\\Readonly;\n", ['Readonly' => 'A\\Readonly']],
+            'keyword as first segment' => ["<?php\nuse function\\X;\nuse const\\Y;\n", ['X' => 'function\\X', 'Y' => 'const\\Y']],
+            'keyword as first segment of a group member' => ["<?php\nuse A\\{function\\X};\n", ['X' => 'A\\function\\X']],
+        ];
+    }
+
+    /**
      * Each `use` is read once: a rescan from every `use` to the next terminator would make this
      * input quadratic.
      */
@@ -1177,6 +1297,33 @@ class FileParserTest extends TestCase
         $this->assertArrayHasKey(2, $lines);
     }
 
+    /**
+     * Regression (#163): the range is clamped to the file's lines, so a huge bound costs no
+     * more than the file. On master each of these loops over the whole requested range.
+     */
+    public function testGetLineRangeClampsHugeRangeToTheFile(): void
+    {
+        $file = $this->testDir . '/test.php';
+        file_put_contents($file, "line 1\nline 2\n");
+
+        $both = [1 => "line 1\n", 2 => "line 2\n"];
+
+        // Bounded first, so a regression fails here (master takes seconds) rather than
+        // hanging on the unbounded calls below. Post-fix this is microseconds.
+        $start = microtime(true);
+        $this->assertSame($both, FileParser::getLineRange($file, 1, 200_000_000));
+        $this->assertLessThan(1.0, microtime(true) - $start);
+
+        $this->assertSame($both, FileParser::getLineRange($file, 1, PHP_INT_MAX));
+        $this->assertSame($both, FileParser::getLineRange($file, PHP_INT_MIN, 2));
+        $this->assertSame($both, FileParser::getLineRange($file, PHP_INT_MIN, PHP_INT_MAX));
+        $this->assertSame([2 => "line 2\n"], FileParser::getLineRange($file, 2, PHP_INT_MAX));
+        $this->assertSame([1 => "line 1\n"], FileParser::getLineRange($file, PHP_INT_MIN, 1));
+        $this->assertSame([], FileParser::getLineRange($file, 3, PHP_INT_MAX));
+        $this->assertSame([], FileParser::getLineRange($file, PHP_INT_MIN, 0));
+        $this->assertSame([], FileParser::getLineRange($file, 2, 1));
+    }
+
     public function testGetLineRangeReturnsEmptyArrayForNonExistentFile(): void
     {
         $lines = FileParser::getLineRange('/non/existent/file.php', 1, 3);
@@ -1264,6 +1411,17 @@ class FileParserTest extends TestCase
         $count = FileParser::countOccurrences('/non/existent/file.php', 'test');
 
         $this->assertEquals(0, $count);
+    }
+
+    /**
+     * Regression (#162): substr_count() throws ValueError on an empty needle.
+     */
+    public function testCountOccurrencesReturnsZeroForEmptyNeedle(): void
+    {
+        $file = $this->testDir . '/test.php';
+        file_put_contents($file, "<?php\nsome content");
+
+        $this->assertSame(0, FileParser::countOccurrences($file, ''));
     }
 
     // --- stripComments ---
@@ -1507,6 +1665,191 @@ class FileParserTest extends TestCase
         $result = FileParser::stripCommentsAndStrings($code);
 
         $this->assertIsString($result);
+    }
+
+    /**
+     * Regression (#161): a comment with no newline that sits between two non-whitespace
+     * characters becomes one space, so the tokens either side are not joined into one word.
+     */
+    #[DataProvider('commentsBetweenTokens')]
+    public function testStripCommentsKeepsTokensApartWhereAnInlineCommentJoinedThem(string $code, string $expected): void
+    {
+        $this->assertSame($expected, FileParser::stripAllComments($code));
+        $this->assertSame($expected, FileParser::stripCommentsAndStrings($code));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function commentsBetweenTokens(): array
+    {
+        return [
+            'block comment' => ['<?php $u = new/* x */User;', '<?php $u = new User;'],
+            'docblock' => ['<?php $u = new/** x */User;', '<?php $u = new User;'],
+            'tagless fragment' => ['$u = new/* x */User;', '$u = new User;'],
+            'instanceof' => ['<?php $ok = $a instanceof/* x */Foo;', '<?php $ok = $a instanceof Foo;'],
+            'operators' => ['<?php $b = $a -/**/- $c;', '<?php $b = $a - - $c;'],
+            'adjacent comments' => ['<?php $u = new/* a *//* b */User;', '<?php $u = new User;'],
+            'digit before dot' => ['<?php echo 1/* n */.$s;', '<?php echo 1 .$s;'],
+            'dot before digit' => ['<?php $s = $a ./* x */5;', '<?php $s = $a . 5;'],
+            'digit before spaced dot' => ['<?php $s = 1/* x */. 5;', '<?php $s = 1 . 5;'],
+            'namespace separator' => ['<?php $o = new/* x */\\Foo;', '<?php $o = new \\Foo;'],
+        ];
+    }
+
+    /**
+     * Control for #161: a comment with whitespace on either side, at either end of the
+     * input, or containing a newline is replaced exactly as before.
+     */
+    #[DataProvider('commentsBesideWhitespace')]
+    public function testStripCommentsLeavesCommentsBesideWhitespaceAsBefore(string $code, string $expected): void
+    {
+        $this->assertSame($expected, FileParser::stripAllComments($code));
+        $this->assertSame($expected, FileParser::stripCommentsAndStrings($code));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function commentsBesideWhitespace(): array
+    {
+        return [
+            'trailing comment' => ["<?php\n\$a = 1; /* c */", "<?php\n\$a = 1; "],
+            'space before comment' => ['<?php foo( /* x */ $a);', '<?php foo(  $a);'],
+            'space after comment' => ['<?php foo(/* x */ $a);', '<?php foo( $a);'],
+            'tagless leading comment' => ['/* x */User;', 'User;'],
+            'multi-line comment' => ["<?php \$u = new/* a\n b */User;", "<?php \$u = new\nUser;"],
+            'line comment' => ["<?php \$a = 1; // c\n\$b = 2;", "<?php \$a = 1; \n\$b = 2;"],
+            'empty call' => ['<?php $q->get(/* cols */);', '<?php $q->get();'],
+            'empty array' => ['<?php $a = [/* none */];', '<?php $a = [];'],
+            'static call' => ['<?php User::/* x */all();', '<?php User::all();'],
+            'attribute' => ['<?php #[Attr/* x */] class X {}', '<?php #[Attr] class X {}'],
+            'before close tag' => ['<?php $x = 1;/* x */?>', '<?php $x = 1;?>'],
+            'before semicolon' => ['<?php $a/* x */;', '<?php $a;'],
+            'paren after word' => ['<?php echo/* x */(1);', '<?php echo(1);'],
+            'variable after keyword' => ['<?php $o = new/* x */$cls;', '<?php $o = new$cls;'],
+            'short ternary' => ['<?php $x = $a ?/* c */: $b;', '<?php $x = $a ?: $b;'],
+            'negative number' => ['<?php $x =/* neg */-1;', '<?php $x =-1;'],
+            'double negation' => ['<?php $x = !/* c */!$y;', '<?php $x = !!$y;'],
+            'alternative syntax before close tag' => ['<?php if ($a): else:/* c */?>', '<?php if ($a): else:?>'],
+            'heredoc' => ["<?php \$x =/* c */<<<EOT\nEOT;\n", "<?php \$x =<<<EOT\nEOT;\n"],
+            'adjacent comments before a space' => ['<?php $a/* x *//* y */ $b;', '<?php $a $b;'],
+            'line comment after a block comment' => ["<?php \$a/* x */// y\n\$b;", "<?php \$a\n\$b;"],
+            'adjacent comments, one multi-line' => ["<?php \$u = new/* a *//* b\n */User;", "<?php \$u = new\nUser;"],
+        ];
+    }
+
+    /**
+     * Regression (#161 review): punctuation that cannot join keeps no space between it.
+     */
+    public function testCommentInsideEmptyParensLeavesThemEmpty(): void
+    {
+        $this->assertSame('<?php $q->get();', FileParser::stripAllComments('<?php $q->get(/* cols */);'));
+        $this->assertSame('<?php $q->get();', FileParser::stripCommentsAndStrings('<?php $q->get(/* cols */);'));
+    }
+
+    /**
+     * Regression (#161 review): stripCommentsAndStrings() decides the space by what it
+     * emits for the next token, so a blanked `b'...'` string, emitted from its quote, takes
+     * none, while stripAllComments() keeps the `b` and the space.
+     */
+    public function testCommentBeforeBlankedBinaryStringIsJudgedByTheEmittedQuote(): void
+    {
+        $this->assertSame("<?php echo'';", FileParser::stripCommentsAndStrings("<?php echo/* x */b'x';"));
+        $this->assertSame("<?php echo b'x';", FileParser::stripAllComments("<?php echo/* x */b'x';"));
+    }
+
+    /**
+     * Regression (#161 review): a digit and a dot either side of a comment lex as a float
+     * when joined, so they are kept apart; compared by token signature, as the reviewer did.
+     */
+    public function testDigitAndDotAcrossCommentStayApart(): void
+    {
+        foreach (['stripAllComments', 'stripCommentsAndStrings'] as $fn) {
+            foreach ([
+                "<?php echo 1/* n */.\$s;" => "<?php echo 1 .\$s;",
+                "<?php \$s = \$a ./* x */5;" => "<?php \$s = \$a . 5;",
+                "<?php \$s = 1/* x */. 5;" => "<?php \$s = 1 . 5;",
+            ] as $in => $ideal) {
+                $this->assertSame(self::sig($ideal), self::sig(FileParser::$fn($in)), $fn . ' ' . $in);
+            }
+        }
+    }
+
+    /**
+     * Regression (#161 review): operators that lex the same joined or apart keep master's
+     * output, with no space added.
+     */
+    public function testNoSpaceWhereOperatorsCannotJoin(): void
+    {
+        foreach ([
+            '<?php $x = $a ?/* c */: $b;' => '<?php $x = $a ?: $b;',
+            '<?php $x =/* neg */-1;' => '<?php $x =-1;',
+            '<?php $x = !/* c */!$y;' => '<?php $x = !!$y;',
+        ] as $in => $master) {
+            $this->assertSame($master, FileParser::stripAllComments($in), $in);
+        }
+    }
+
+    /**
+     * The decision is made once per run of comments: a rescan from every comment in the run
+     * would be quadratic (about 6k^2 / 2 token visits per call, several seconds), while one
+     * scan takes milliseconds. Sized, and each call timed on its own, so a regression fails
+     * rather than stalls the suite.
+     */
+    public function testLongCommentRunBetweenWordsStaysLinear(): void
+    {
+        $code = '<?php $u = new' . str_repeat('/**/', 6000) . 'User;';
+
+        foreach (['stripAllComments', 'stripCommentsAndStrings'] as $method) {
+            $start = microtime(true);
+            $this->assertSame('<?php $u = new User;', FileParser::$method($code), $method);
+            $this->assertLessThan(1.0, microtime(true) - $start, $method);
+        }
+    }
+
+    /**
+     * Code tokens of $code, whitespace dropped, as `NAME:text` or the bare character.
+     *
+     * @return list<string>
+     */
+    private static function sig(string $code): array
+    {
+        $out = [];
+        foreach (token_get_all($code) as $token) {
+            if (is_array($token) && $token[0] === T_WHITESPACE) {
+                continue;
+            }
+            $out[] = is_array($token) ? token_name($token[0]) . ':' . $token[1] : $token;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Regression (#161 review): a run of comments that a multi-line comment ends is
+     * remembered only up to that comment, so later comments are still decided.
+     */
+    public function testLaterCommentStillKeepsWordsApart(): void
+    {
+        foreach (['stripAllComments', 'stripCommentsAndStrings'] as $fn) {
+            $code = "<?php \$a = 1;/* x *//* note\n */\$u = new/* y */User;\n";
+            $this->assertSame("<?php \$a = 1;\n\$u = new User;\n", FileParser::$fn($code), $fn);
+            $code2 = "<?php \$u = new/* a *//* b\n */User;\n\$v = new/**/Post;\n";
+            $this->assertSame("<?php \$u = new\nUser;\n\$v = new Post;\n", FileParser::$fn($code2), $fn);
+        }
+    }
+
+    /**
+     * Regression (#161 review): the space is decided by the first token kept after a run of
+     * comments, not by the next comment.
+     */
+    public function testAdjacentCommentsBesideWhitespaceAreByteIdenticalToMaster(): void
+    {
+        foreach (['stripAllComments', 'stripCommentsAndStrings'] as $method) {
+            $this->assertSame('<?php $a $b;', FileParser::$method('<?php $a/* x *//* y */ $b;'), $method);
+            $this->assertSame("<?php \$a\n\$b;", FileParser::$method("<?php \$a/* x */// y\n\$b;"), $method);
+        }
     }
 
     /**
