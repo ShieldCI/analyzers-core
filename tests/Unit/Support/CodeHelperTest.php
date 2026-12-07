@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\CodeHelper;
 
@@ -567,4 +568,444 @@ class CodeHelperTest extends TestCase
         $this->assertSame('App\\Real', CodeHelper::extractNamespace($code));
     }
 
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function documentedDeclarationsWithModifiersProvider(): array
+    {
+        return [
+            'public static method' => ["/** Doc */\npublic static function f() {}", 'method'],
+            'abstract public method' => ["/** Doc */\nabstract public function f();", 'method'],
+            'final public method' => ["/** Doc */\nfinal public function f() {}", 'method'],
+            'final public static method' => ["/** Doc */\nfinal public static function f() {}", 'method'],
+            'static method without visibility' => ["/** Doc */\nstatic function f() {}", 'method'],
+            'by-reference method' => ["/** Doc */\npublic function &f() {}", 'method'],
+            'by-reference method with space' => ["/** Doc */\npublic static function & f() {}", 'method'],
+            'final class' => ["/** Doc */\nfinal class A {}", 'class'],
+            'abstract class' => ["/** Doc */\nabstract class A {}", 'class'],
+            'readonly class' => ["/** Doc */\nreadonly class A {}", 'class'],
+            'final readonly class' => ["/** Doc */\nfinal readonly class A {}", 'class'],
+            'public static property' => ["/** Doc */\npublic static \$x;", 'property'],
+            'var property' => ["/** Doc */\nvar \$x;", 'property'],
+            'nullable typed property' => ["/** Doc */\nprivate ?int \$x;", 'property'],
+            'readonly union typed property' => ["/** Doc */\npublic readonly int|string \$x;", 'property'],
+            'qualified class typed property' => ["/** Doc */\nprotected \\Foo\\Bar \$x;", 'property'],
+            'intersection typed property' => ["/** Doc */\nprivate A&B \$x;", 'property'],
+            'DNF typed property' => ["/** Doc */\nprivate (A&B)|null \$x;", 'property'],
+            'asymmetric visibility property' => ["/** Doc */\npublic private(set) string \$x;", 'property'],
+        ];
+    }
+
+    #[DataProvider('documentedDeclarationsWithModifiersProvider')]
+    public function testHasPhpDocAcceptsAnySequenceOfModifiers(string $code, string $elementType): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc($code, $elementType));
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function undocumentedDeclarationsWithModifiersProvider(): array
+    {
+        return [
+            'undocumented static method' => ["public static function f() {}", 'method'],
+            'undocumented final class' => ["final class A {}", 'class'],
+            'undocumented typed property' => ["private ?int \$x;", 'property'],
+            'docblock not followed by a method' => ["/** Doc */\n\$x = 1;", 'method'],
+            'parameter of a documented function is not a property' => ["/** Doc */\nfunction f(int \$a) {}", 'property'],
+            'functionname without a space' => ["/** Doc */\npublic functionf() {}", 'method'],
+        ];
+    }
+
+    #[DataProvider('undocumentedDeclarationsWithModifiersProvider')]
+    public function testHasPhpDocRejectsUndocumentedDeclarations(string $code, string $elementType): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc($code, $elementType));
+    }
+
+    public function testCountMethodParametersIgnoresCommaInsideArrayDefault(): void
+    {
+        $this->assertSame(1, CodeHelper::countMethodParameters('function f($a = [1, 2])'));
+        $this->assertSame(['$a = [1, 2]'], CodeHelper::extractMethodParameters('function f($a = [1, 2])'));
+    }
+
+    public function testExtractMethodParametersIgnoresCommaInsideCallDefault(): void
+    {
+        $this->assertSame(['$a = foo(1, 2)'], CodeHelper::extractMethodParameters('function f($a = foo(1, 2))'));
+    }
+
+    public function testExtractMethodParametersIgnoresCommaInsideAttribute(): void
+    {
+        $this->assertSame(
+            ['#[A(1, 2)] $a', '$b'],
+            CodeHelper::extractMethodParameters('function f(#[A(1, 2)] $a, $b)')
+        );
+    }
+
+    public function testExtractMethodParametersIgnoresCommaInsideStringDefault(): void
+    {
+        $this->assertSame(
+            ['$a = "x, y"', "\$b = 'p, q'"],
+            CodeHelper::extractMethodParameters("function f(\$a = \"x, y\", \$b = 'p, q')")
+        );
+    }
+
+    public function testExtractMethodParametersIgnoresCommaInsideInterpolation(): void
+    {
+        $this->assertSame(
+            ['$a = "{$x}, ${y}"', '$b'],
+            CodeHelper::extractMethodParameters('function f($a = "{$x}, ${y}", $b)')
+        );
+    }
+
+    public function testExtractMethodParametersHandlesNestedArraysAndBraces(): void
+    {
+        $this->assertSame(
+            ["\$a = ['k' => [1, 2]]", '$b = 2'],
+            CodeHelper::extractMethodParameters("function f(\$a = ['k' => [1, 2]], \$b = 2)")
+        );
+    }
+
+    public function testExtractMethodParametersDropsTrailingComma(): void
+    {
+        $this->assertSame(['$a', '$b'], CodeHelper::extractMethodParameters("function f(\n    \$a,\n    \$b,\n)"));
+    }
+
+    public function testExtractMethodParametersReadsToTheEndOfAnUnclosedList(): void
+    {
+        $this->assertSame(['$a', '$b'], CodeHelper::extractMethodParameters('function f($a, $b'));
+    }
+
+    public function testCountMethodParametersCountsPlainParameters(): void
+    {
+        $this->assertSame(2, CodeHelper::countMethodParameters('function f($a, $b)'));
+        $this->assertSame(0, CodeHelper::countMethodParameters('function f( )'));
+    }
+
+    public function testNormalizeCodeKeepsDoubleSlashInsideAString(): void
+    {
+        $this->assertSame('$u = "http://a.b"; $x = 1;', CodeHelper::normalizeCode('$u = "http://a.b"; $x = 1;'));
+    }
+
+    public function testNormalizeCodeKeepsCommentMarkersInsideStrings(): void
+    {
+        $this->assertSame(
+            '$p = "/*"; $x = 1; $q = "*/"; $y = 2;',
+            CodeHelper::normalizeCode('$p = "/*"; $x = 1; $q = "*/"; $y = 2;')
+        );
+    }
+
+    public function testNormalizeCodeStillStripsRealComments(): void
+    {
+        $this->assertSame(
+            '$x = 1; $y = 2;',
+            CodeHelper::normalizeCode("\$x = 1; // note\n/* block */ \$y = 2; # hash")
+        );
+    }
+
+    public function testCalculateSimilarityIsNotFooledByDoubleSlashInAString(): void
+    {
+        $this->assertLessThan(
+            100.0,
+            CodeHelper::calculateSimilarity('$u = "http://a.b"; $x = 1;', '$u = "http://a.b"; $y = 2;')
+        );
+    }
+
+    public function testCalculateComplexityIgnoresKeywordsInAComment(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity("<?php\n// if (x) for (y)\n\$a = 1;"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("/* while (x) && y */ \$a = 1;"));
+    }
+
+    public function testCalculateComplexityIgnoresKeywordsInAString(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('<?php $s = "if (x) while (y)";'));
+        $this->assertSame(1, CodeHelper::calculateComplexity("\$s = 'a ? b : c || d';"));
+    }
+
+    public function testCalculateComplexityStillCountsRealDecisionPoints(): void
+    {
+        $this->assertSame(3, CodeHelper::calculateComplexity("<?php\nif (\$a) { foreach (\$b as \$c) {} } // if (x)\n"));
+    }
+
+    public function testCalculateComplexityTreatsATaglessFragmentAsPhpEvenWhenItMentionsATag(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) { \$t = '<?php'; }"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) { \$t = '<?='; }"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) {} // see <?php docs"));
+        $this->assertSame(3, CodeHelper::calculateComplexity("if (\$a) {} ?>\n<div><?php if (\$b) {} ?>"));
+    }
+
+    public function testCalculateComplexityKeepsReadingInputThatStartsWithATagOrMarkup(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("<?php\nif (\$a) {}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("<div><?php if (\$a) {} ?></div>"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("  <?php if (\$a) {} // if (x)"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("<!DOCTYPE html><?= \$a ? 1 : 2 ?>"));
+    }
+
+    public function testNormalizeCodeTreatsATaglessFragmentAsPhpEvenWhenItMentionsATag(): void
+    {
+        $this->assertSame("\$t = '<?php';", CodeHelper::normalizeCode("// note\n\$t = '<?php';"));
+        $this->assertSame('$a = 1; $b = 2;', CodeHelper::normalizeCode("\$a = 1; // see <?php\n\$b = 2;"));
+        $this->assertSame(100.0, CodeHelper::calculateSimilarity("// x\n\$t = '<?php';", "\$t = '<?php';"));
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function statementsAfterADocblockProvider(): array
+    {
+        return [
+            'return' => ["/** @var Foo */\nreturn \$x;", 'property'],
+            'echo' => ["/** Doc */\necho \$x;", 'property'],
+            'uppercase echo' => ["/** Doc */\nECHO \$x;", 'property'],
+            'function keyword before a variable' => ["/** Doc */ public function \$x;", 'property'],
+            'method is not a property' => ["/** Doc */\nfinal public function f(int \$a) {}", 'property'],
+            'global' => ["/** @var Foo \$x */\nglobal \$x;", 'property'],
+        ];
+    }
+
+    #[DataProvider('statementsAfterADocblockProvider')]
+    public function testHasPhpDocDoesNotTakeAKeywordForAPropertyType(string $code, string $elementType): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc($code, $elementType));
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function documentedDeclarationsWithAttributesProvider(): array
+    {
+        return [
+            'method with Override' => ["/** Doc */\n#[\\Override]\npublic function f() {}", 'method'],
+            'final class with attribute' => ["/** Doc */\n#[Attr]\nfinal class A {}", 'class'],
+            'property with attribute' => ["/** Doc */\n#[Attr]\nprivate ?int \$x;", 'property'],
+            'nested brackets and strings' => ["/** Doc */\n#[Route('/x]', methods: ['GET'], n: \"a]\\\"b\")]\npublic function index() {}", 'method'],
+            'several attribute groups' => ["/** Doc */\n#[A] #[B([1, [2]])]\n#[C, D(\$x)]\nfinal public static function f() {}", 'method'],
+            'escaped quote in single-quoted argument' => ["/** Doc */\n#[A('it\\'s]')]\npublic function f() {}", 'method'],
+        ];
+    }
+
+    #[DataProvider('documentedDeclarationsWithAttributesProvider')]
+    public function testHasPhpDocLooksPastAttributes(string $code, string $elementType): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc($code, $elementType));
+    }
+
+    public function testHasPhpDocAttributeWithUnterminatedStringDoesNotMatch(): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** Doc */\n#[A('x)]\npublic function f() {}"));
+    }
+
+    public function testHasPhpDocRejectsAMethodBehindManyUnclosedAttributes(): void
+    {
+        $code = "/** Doc */\n".str_repeat('#[A([[', 20000).' public function f() {}';
+
+        $this->assertFalse(CodeHelper::hasPhpDoc($code));
+    }
+
+    public function testCountMethodParametersSkipsAttributesBeforeTheList(): void
+    {
+        $this->assertSame(1, CodeHelper::countMethodParameters("#[Route('/x', methods: ['GET'])] public function index(Request \$r)"));
+        $this->assertSame(
+            ['$a', '$b'],
+            CodeHelper::extractMethodParameters("#[A] #[B([1, 2], C(3))]\n#[D('(')] function f(\$a, \$b)")
+        );
+        $this->assertSame(1, CodeHelper::countMethodParameters('function f(#[A(1, 2)] $a)'));
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function documentedClassLikesProvider(): array
+    {
+        return [
+            'enum' => ["/** Doc */\nenum E {}"],
+            'backed enum' => ["/** Doc */\nenum E: string {}"],
+            'interface' => ["/** Doc */\ninterface I {}"],
+            'trait' => ["/** Doc */\ntrait T {}"],
+        ];
+    }
+
+    #[DataProvider('documentedClassLikesProvider')]
+    public function testHasPhpDocClassCoversEveryClassLike(string $code): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc($code, 'class'));
+    }
+
+    public function testHasPhpDocAcceptsPhp84PropertyModifiers(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** Doc */\nfinal public string \$x;", 'property'));
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** Doc */\nabstract public string \$x { get; }", 'property'));
+    }
+
+    /**
+     * A docblock that no declaration follows used to be scanned from every `/**` to the end of
+     * the input; on a large interface that exhausted PCRE's backtrack limit and the documented
+     * property at the end was reported undocumented. Deterministic: no timing involved.
+     */
+    public function testHasPhpDocFindsADocumentedPropertyAfterThousandsOfDocumentedMethods(): void
+    {
+        $code = "<?php\n/** File doc */\ndeclare(strict_types=1);\ninterface I {\n";
+        for ($i = 0; $i < 17000; $i++) {
+            $code .= "    /** Get {$i}. @return mixed */\n    public function thing{$i}(string \$key);\n";
+        }
+        $code .= "}\nclass P {\n    /** The id. */\n    public int \$id;\n}\n";
+
+        $this->assertTrue(CodeHelper::hasPhpDoc($code, 'property'));
+    }
+
+    public function testHasPhpDocDocblockEndsAtItsOwnCloser(): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** Class doc */\nclass X {\n    /* helper */\n    public function f() {}\n}", 'method'));
+    }
+
+    public function testCalculateComplexityCountsElseIfOnce(): void
+    {
+        $this->assertSame(3, CodeHelper::calculateComplexity('if ($a) {} elseif ($b) {}'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('if ($a) {} else if ($b) {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('if ($a) {} else {}'));
+    }
+
+    public function testHasPhpDocKeywordsAreCaseInsensitive(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc('/** d */ PUBLIC STATIC FUNCTION f() {}'));
+        $this->assertTrue(CodeHelper::hasPhpDoc('/** d */ FINAL CLASS X {}', 'class'));
+        $this->assertTrue(CodeHelper::hasPhpDoc('/** d */ Private ReadOnly Int $x;', 'property'));
+        $this->assertFalse(CodeHelper::hasPhpDoc('/** d */ Return $x;', 'property'));
+    }
+
+    public function testHasPhpDocAllowsLineCommentsBeforeTheDeclaration(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** d */\n// note\npublic function f() {}"));
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** d */\n#[\\Deprecated] // why\npublic function g() {}"));
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** d */\n# note\n#[A]\n// more\nfinal class X {}", 'class'));
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** d */\n// note\nprivate int \$x;", 'property'));
+    }
+
+    public function testHasPhpDocFindsNoDocblockAmongManyDocblockOpeners(): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc(str_repeat('/** ', 32000).' class Foo', 'class'));
+
+        $code = "<?php\n\$p = [".str_repeat("'app/**', ", 16000)."];\nclass Foo {}";
+
+        $this->assertFalse(CodeHelper::hasPhpDoc($code, 'class'));
+        $this->assertFalse(CodeHelper::hasPhpDoc($code, 'property'));
+    }
+
+    /**
+     * PHP keeps the docblock across a block comment (ReflectionMethod::getDocComment() returns
+     * it), so a block comment between the two does not undocument the method.
+     */
+    public function testHasPhpDocLooksPastABlockComment(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** Doc */\n/* note */\npublic function f() {}"));
+    }
+
+    public function testHasPhpDocDoesNotTakeACastForAPropertyType(): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** @var int */\n(int) \$y;", 'property'));
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function notADocblockProvider(): array
+    {
+        return [
+            'empty /***/' => ["/***/\npublic function f() {}"],
+            'no space after the opener' => ["/**Doc*/\npublic function f() {}"],
+            'inside a line comment' => ["// see /** x */\nfunction f() {}"],
+            'inside a string' => ["\$s = '/** x */ public function f() {}';"],
+        ];
+    }
+
+    #[DataProvider('notADocblockProvider')]
+    public function testHasPhpDocOnlyCountsRealDocComments(string $code): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc($code));
+    }
+
+    public function testHasPhpDocAcceptsASoftKeywordAsAPropertyType(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** @var Enum */\npublic Enum \$status;", 'property'));
+    }
+
+    public function testHasPhpDocTreatsCommentsInsideAnAttributeAsInert(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** c */\n#[A(/* ] */)]\npublic function f() {}"));
+    }
+
+    public function testHasPhpDocLooksPastADeeplyNestedAttribute(): void
+    {
+        $code = "/** d */\n#[A(".str_repeat('[', 5000).str_repeat(']', 5000).")]\npublic function f(){}";
+
+        $this->assertTrue(CodeHelper::hasPhpDoc($code));
+    }
+
+    public function testHasPhpDocAcceptsASemiReservedMethodName(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** d */\npublic function list() {}"));
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** d */\n\$f = function () {};"));
+    }
+
+    public function testHasPhpDocUsesTheSameTagRuleAsTheOtherMethods(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("\$t = '<?php';\n/** d */\nfunction f() {}"));
+        $this->assertFalse(CodeHelper::hasPhpDoc("<div>/** d */ function f() {}</div>"));
+    }
+
+    public function testCountMethodParametersDropsSegmentsWithOnlyComments(): void
+    {
+        $this->assertSame(1, CodeHelper::countMethodParameters("function f(\n    \$a,\n    // \$b,\n)"));
+        $this->assertSame(0, CodeHelper::countMethodParameters('function f(/* none */)'));
+        $this->assertSame(1, CodeHelper::countMethodParameters('function f($a, /* $b */)'));
+        $this->assertSame(['$a /* first */', '$b'], CodeHelper::extractMethodParameters('function f($a /* first */, $b)'));
+    }
+
+    public function testHasPhpDocDoesNotTakeACallForATypedProperty(): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** @var Foo \$x */\nfoo(\$x);", 'property'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** @var Foo \$x */\n(\$x);", 'property'));
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** d */\nprivate null|(A&B) \$x;", 'property'));
+    }
+
+    public function testHasPhpDocRejectsADeclarationCutOffBeforeItsName(): void
+    {
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** d */\nprivate ?int", 'property'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** d */\nfinal class", 'class'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("/** d */\npublic function", 'method'));
+        $this->assertFalse(CodeHelper::hasPhpDoc('/** d */', 'method'));
+    }
+
+    /**
+     * A fragment is PHP unless it starts as a file or template: a `<?php` that starts a line
+     * further down, here inside a heredoc or a string, does not make the text before it markup.
+     */
+    public function testATagStartingALineInsideAFragmentDoesNotMakeItATemplate(): void
+    {
+        $stub = "/** Make the stub. */\npublic function stub(): string\n{\n    if (\$this->force) {}\n\n"
+            ."    return <<<'PHP'\n    <?php\n    namespace App;\n    PHP;\n}";
+
+        $this->assertTrue(CodeHelper::hasPhpDoc($stub));
+        $this->assertSame(2, CodeHelper::calculateComplexity($stub));
+        $this->assertStringNotContainsString('/** Make', CodeHelper::normalizeCode($stub));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) {}\n\$s = '\n<?php\n';"));
+    }
+
+    /**
+     * Markup with no PHP tag is inline HTML: nothing in it is a comment or a string.
+     */
+    public function testNormalizeCodeLeavesMarkupWithoutATagAlone(): void
+    {
+        $this->assertSame('<style>#main { color: red }</style>', CodeHelper::normalizeCode('<style>#main { color: red }</style>'));
+        $this->assertSame('<a href=#top>Top // x</a>', CodeHelper::normalizeCode('<a href=#top>Top // x</a>'));
+        $this->assertSame('<p>a</p> <?php $x = 1; ?>', CodeHelper::normalizeCode("<p>a</p>\n<?php \$x = 1; // c\n?>"));
+        $this->assertNotSame(
+            100.0,
+            CodeHelper::calculateSimilarity('<style>#main { color: red }</style>', '<style>#side { color: blue }</style>')
+        );
+        $this->assertSame(1, CodeHelper::calculateComplexity('<p>if (a) || b ?: c</p>'));
+    }
 }
