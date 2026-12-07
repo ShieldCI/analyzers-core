@@ -595,6 +595,38 @@ PHP);
         $this->assertTrue((new FilamentPanelDetector(new AstParser()))->isConfigured($this->testDir));
     }
 
+    public function test_is_filament_configured_ignores_a_commented_out_panel_provider(): void
+    {
+        $this->createComposerLock(['filament/filament']);
+        $this->writeUnregisteredAdminPanelProvider();
+        $this->writeBootstrapProviders(<<<'PHP'
+<?php
+
+return [
+    App\Providers\AppServiceProvider::class,
+    // App\Providers\Filament\AdminPanelProvider::class,
+];
+PHP);
+
+        $this->assertFalse((new FilamentPanelDetector(new AstParser()))->isConfigured($this->testDir));
+    }
+
+    public function test_is_filament_configured_accepts_a_panel_provider_registered_beside_a_comment(): void
+    {
+        $this->createComposerLock(['filament/filament']);
+        $this->writeUnregisteredAdminPanelProvider();
+        $this->writeBootstrapProviders(<<<'PHP'
+<?php
+
+return [
+    // App\Providers\AppServiceProvider::class,
+    App\Providers\Filament\AdminPanelProvider::class, // admin
+];
+PHP);
+
+        $this->assertTrue((new FilamentPanelDetector(new AstParser()))->isConfigured($this->testDir));
+    }
+
     private function writeUnregisteredAdminPanelProvider(): void
     {
         $filamentDir = $this->testDir.'/app/Providers/Filament';

@@ -193,6 +193,11 @@ class PackageDetector
      * Checks both Laravel 11+ (bootstrap/providers.php) and Laravel 10- (config/app.php).
      * Either file is read through FileParser::readFile(), so one that cannot be read - outside
      * open_basedir, unreadable, a directory - counts as absent rather than warning (#124, #137).
+     * Each file is read as PHP runs it (#135): its comments and inline HTML are stripped first,
+     * so a provider only mentioned in a comment, or commented out, does not count as
+     * registered, nor does one in a file without an open tag or in the text after a `?>`. A
+     * `use` statement imports a name without registering it. A provider named anywhere else in
+     * the code, a string included, still counts.
      *
      * Public because FilamentPanelDetector asks the same question and isHorizonConfigured()
      * below still needs it here -- moving it would leave this class reaching into a detector
@@ -216,7 +221,8 @@ class PackageDetector
         foreach ($files as $file) {
             $content = FileParser::readFile($file);
 
-            if ($content !== null && self::isAnyProviderInContent($providers, $content)) {
+            // A commented-out registration, or one PHP outputs as text, registers nothing (#135)
+            if ($content !== null && self::isAnyProviderInContent($providers, FileParser::stripCommentsAndInlineHtml($content))) {
                 return true;
             }
         }
@@ -227,25 +233,34 @@ class PackageDetector
     /**
      * Check if any provider class appears in the file content.
      *
-     * A namespaced provider counts when its fully qualified name appears anywhere in the file,
-     * in any letter case. Otherwise each `Name::class` and each quoted string in the file is
-     * resolved the way PHP resolves it, and the provider counts when one of them names it. A
-     * provider in the global namespace counts only through that resolution, so a longer name
-     * that merely ends in its short name does not.
+     * The content arrives with its comments and inline HTML already stripped, so only code and
+     * strings are read here. A namespaced provider counts when its fully qualified name
+     * appears as a whole name (see wholeNameCount()), in any letter case, in that code or a
+     * string outside a `use` statement, since an import alone registers nothing. Otherwise each `Name::class` and each quoted string
+     * in the file is resolved the way PHP resolves it, imports included, and the provider
+     * counts when one of them names it. A provider in the global namespace counts only through
+     * that resolution, so a longer name that merely ends in its short name does not.
      *
      * @param  array<string>  $providerClasses  Fully qualified class names
-     * @param  string  $content  File content
+     * @param  string  $content  File content without its comments and inline HTML
      * @return bool True if any provider class is found
      */
     private static function isAnyProviderInContent(array $providerClasses, string $content): bool
     {
         $referenced = null;
+        $useStatements = null;
 
         foreach ($providerClasses as $provider) {
             $provider = ltrim($provider, '\\');
 
-            if (str_contains($provider, '\\') && stripos($content, $provider) !== false) {
-                return true;
+            if (str_contains($provider, '\\') && ($mentions = self::wholeNameCount($content, $provider)) > 0) {
+                // Each `use` statement is a verbatim slice of the content, so a mention beyond
+                // those inside them lies outside every import
+                $useStatements ??= implode("\n", FileParser::extractUseStatementsFromSource($content));
+
+                if ($mentions > self::wholeNameCount($useStatements, $provider)) {
+                    return true;
+                }
             }
 
             $referenced ??= self::referencedClasses($content);
@@ -261,18 +276,57 @@ class PackageDetector
     }
 
     /**
+     * How many times $name appears in $text as a whole name, in any letter case.
+     *
+     * An occurrence counts when no identifier character or backslash follows it, and none
+     * precedes it either, except one leading backslash (`\App\Foo`) that is itself not
+     * preceded by one, so `App\FooBar`, `Vendor\App\Foo` and `App\Foo\Bar` do not contain
+     * `App\Foo`. A plain scan rather than a pattern, so no PCRE limit can make it miss.
+     */
+    private static function wholeNameCount(string $text, string $name): int
+    {
+        $text = strtolower($text);
+        $name = strtolower($name);
+        $length = strlen($name);
+        $count = 0;
+
+        for ($at = strpos($text, $name); $at !== false; $at = strpos($text, $name, $at + 1)) {
+            $before = $at > 0 ? $text[$at - 1] : '';
+            if ($before === '\\') {
+                $before = $at > 1 ? $text[$at - 2] : '';
+            }
+
+            if (! self::continuesName($before) && ! self::continuesName(substr($text, $at + $length, 1))) {
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
+    /**
+     * Whether $char, one byte or none, would carry a class name on: an identifier character or
+     * a namespace separator.
+     */
+    private static function continuesName(string $char): bool
+    {
+        return $char !== '' && ($char === '\\' || $char === '_' || ctype_alnum($char) || ord($char) >= 0x80);
+    }
+
+    /**
      * The fully qualified classes a file names through `Name::class` constants and quoted strings.
      *
      * Quoted strings are read from the lexer's tokens and are already fully qualified once
-     * their doubled backslashes are unescaped. `Name::class` references are read from the raw
-     * text, comments included. One with a leading backslash is fully qualified, and a
-     * `namespace\` prefix is relative to the file's namespace. Otherwise its first segment is
-     * replaced by the class or namespace a namespace-level `use` imports under that alias, or
-     * failing that the name is prefixed with the file's namespace. A file declaring several
-     * namespaces resolves the name against each of them, since the text does not say which
-     * one encloses it.
+     * their doubled backslashes are unescaped. `Name::class` references are read from the
+     * text, which the caller has stripped of comments and inline HTML, so neither a
+     * commented-out reference nor a comment between the name, `::` and `class` misleads the
+     * scan. One with a leading backslash is fully qualified, and a `namespace\` prefix is
+     * relative to the file's namespace. Otherwise its first segment is replaced by the class
+     * or namespace a namespace-level `use` imports under that alias, or failing that the name
+     * is prefixed with the file's namespace. A file declaring several namespaces resolves the
+     * name against each of them, since the text does not say which one encloses it.
      *
-     * @param  string  $content  File content
+     * @param  string  $content  File content without its comments and inline HTML
      * @return array<string> Class names without a leading backslash
      */
     private static function referencedClasses(string $content): array

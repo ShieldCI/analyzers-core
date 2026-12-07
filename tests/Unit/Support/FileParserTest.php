@@ -1521,6 +1521,41 @@ class FileParserTest extends TestCase
         $this->assertStringContainsString('User::all()', $result);
     }
 
+    // --- stripCommentsAndInlineHtml ---
+
+    public function testStripCommentsAndInlineHtmlRemovesCommentsAndKeepsStrings(): void
+    {
+        $code = "<?php\n\$url = 'http://x//y'; // note\n/* block */ \$b = \"# not a comment\";";
+
+        $this->assertSame(
+            "<?php\n\$url = 'http://x//y'; \n \$b = \"# not a comment\";",
+            FileParser::stripCommentsAndInlineHtml($code)
+        );
+    }
+
+    public function testStripCommentsAndInlineHtmlBlanksInlineHtmlToItsNewlines(): void
+    {
+        $code = "<p>a\nb</p>\n<?php \$a = 1; // end ?> tail\n<?php \$b = 2;";
+
+        $this->assertSame(
+            "\n\n<?php \$a = 1; ?>\n<?php \$b = 2;",
+            FileParser::stripCommentsAndInlineHtml($code)
+        );
+    }
+
+    public function testStripCommentsAndInlineHtmlReadsSourceWithoutAnOpenTagAsInlineHtml(): void
+    {
+        $this->assertSame("\n", FileParser::stripCommentsAndInlineHtml("\$a = 'x'; // c\nfoo();"));
+    }
+
+    public function testStripCommentsAndInlineHtmlLeavesTheOtherStrippersAsTheyWere(): void
+    {
+        $code = "<p>x</p>\n<?php \$a = 'y'; // c";
+
+        $this->assertSame("<p>x</p>\n<?php \$a = 'y'; ", FileParser::stripAllComments($code));
+        $this->assertSame("\n<?php \$a = ''; ", FileParser::stripCommentsAndStrings($code));
+    }
+
     // --- stripCommentsAndStrings ---
 
     public function testStripCommentsAndStringsRemovesPatternsFromSingleQuotedStrings(): void
