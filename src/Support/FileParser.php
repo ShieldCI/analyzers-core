@@ -955,6 +955,28 @@ class FileParser
     }
 
     /**
+     * Strip all PHP comments and inline HTML from a whole file, keeping its strings.
+     *
+     * Reads the file as PHP runs it: unlike stripAllComments(), no open tag is prepended, so a
+     * file without one is inline HTML throughout, and the text after a `?>` that ends a `//` or
+     * `#` comment is inline HTML up to the next open tag. Inline HTML is replaced by its
+     * newlines, comments as in stripAllComments(), and string literals are kept as written.
+     *
+     * @param  string  $code  The full contents of a PHP file
+     */
+    public static function stripCommentsAndInlineHtml(string $code): string
+    {
+        $tokens = array_map(
+            static fn (array|string $token): array|string => is_array($token) && $token[0] === T_INLINE_HTML
+                ? [T_INLINE_HTML, str_repeat("\n", substr_count($token[1], "\n")), $token[2]]
+                : $token,
+            @token_get_all($code)
+        );
+
+        return self::stripTokens($tokens, false);
+    }
+
+    /**
      * Strip all PHP comments AND string literal content from code.
      *
      * Intended for analyzers that pattern-match (str_contains / preg_match)
@@ -1002,9 +1024,9 @@ class FileParser
     }
 
     /**
-     * The tokens of stripAllComments() ($blankStrings false) or stripCommentsAndStrings()
-     * (true) put back together, each comment replaced by commentReplacement() and every
-     * other token by strippedText().
+     * The tokens of stripAllComments() or stripCommentsAndInlineHtml() ($blankStrings false)
+     * or stripCommentsAndStrings() (true) put back together, each comment replaced by
+     * commentReplacement() and every other token by strippedText().
      *
      * @param  array<int, array{0: int, 1: string, 2: int}|string>  $tokens
      */

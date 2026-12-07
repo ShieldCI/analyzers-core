@@ -587,33 +587,352 @@ PHP],
         $this->assertTrue($result);
     }
 
-    public function test_is_horizon_configured_still_counts_a_commented_out_registration(): void
+    #[DataProvider('commentedOutHorizonRegistrations')]
+    public function test_is_horizon_configured_ignores_a_commented_out_registration(string $providersFile): void
     {
-        // Unchanged behaviour, tracked separately in #135: comments are not told apart from code
         $this->createInstalledHorizon('App\Providers');
-        $this->writeAppFile('bootstrap/providers.php', <<<'PHP'
-<?php
+        $this->writeAppFile('bootstrap/providers.php', $providersFile);
 
-use App\Providers\HorizonServiceProvider;
+        $this->assertFalse(PackageDetector::isHorizonConfigured($this->testDir));
+    }
 
-return [
-    App\Providers\AppServiceProvider::class,
-    // HorizonServiceProvider::class,
-];
-PHP);
-
-        $this->assertTrue(PackageDetector::isHorizonConfigured($this->testDir));
-
-        $this->writeAppFile('bootstrap/providers.php', <<<'PHP'
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function commentedOutHorizonRegistrations(): array
+    {
+        return [
+            '// line comment' => [<<<'PHP'
 <?php
 
 return [
     App\Providers\AppServiceProvider::class,
     // App\Providers\HorizonServiceProvider::class,
 ];
+PHP],
+            '# line comment' => [<<<'PHP'
+<?php
+
+return [
+    App\Providers\AppServiceProvider::class,
+    # App\Providers\HorizonServiceProvider::class,
+];
+PHP],
+            'block comment' => [<<<'PHP'
+<?php
+
+return [
+    App\Providers\AppServiceProvider::class,
+    /* App\Providers\HorizonServiceProvider::class, */
+];
+PHP],
+            'docblock mention' => [<<<'PHP'
+<?php
+
+/**
+ * Register App\Providers\HorizonServiceProvider here once Horizon is wanted.
+ */
+return [
+    App\Providers\AppServiceProvider::class,
+];
+PHP],
+            'commented string' => [<<<'PHP'
+<?php
+
+return [
+    App\Providers\AppServiceProvider::class,
+    // 'App\Providers\HorizonServiceProvider',
+];
+PHP],
+            'commented short name in a namespaced file' => [<<<'PHP'
+<?php
+
+namespace App\Providers;
+
+return [
+    AppServiceProvider::class,
+    // HorizonServiceProvider::class
+];
+PHP],
+        ];
+    }
+
+    public function test_is_horizon_configured_ignores_a_commented_out_registration_in_config_app(): void
+    {
+        $this->createInstalledHorizon('App\Providers');
+        $this->writeAppFile('config/app.php', <<<'PHP'
+<?php
+
+return [
+    'providers' => [
+        App\Providers\AppServiceProvider::class,
+        // App\Providers\HorizonServiceProvider::class,
+    ],
+];
 PHP);
 
+        $this->assertFalse(PackageDetector::isHorizonConfigured($this->testDir));
+    }
+
+    #[DataProvider('importsWithoutARegistration')]
+    public function test_is_horizon_configured_does_not_count_an_import_as_a_registration(string $providersFile): void
+    {
+        $this->createInstalledHorizon('App\Providers');
+        $this->writeAppFile('bootstrap/providers.php', $providersFile);
+
+        $this->assertFalse(PackageDetector::isHorizonConfigured($this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function importsWithoutARegistration(): array
+    {
+        return [
+            'import, commented short name' => ["<?php use App\Providers\HorizonServiceProvider; return [ // HorizonServiceProvider::class\n];"],
+            'aliased import, commented alias' => ["<?php use App\Providers\HorizonServiceProvider as H; return [ // H::class\n];"],
+            'group import, commented short name' => ["<?php use App\Providers\{HorizonServiceProvider}; return [ // HorizonServiceProvider::class\n];"],
+        ];
+    }
+
+    #[DataProvider('importsWithARegistration')]
+    public function test_is_horizon_configured_resolves_a_registration_through_an_import(string $providersFile): void
+    {
+        $this->createInstalledHorizon('App\Providers');
+        $this->writeAppFile('bootstrap/providers.php', $providersFile);
+
         $this->assertTrue(PackageDetector::isHorizonConfigured($this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function importsWithARegistration(): array
+    {
+        return [
+            'import, short name' => ['<?php use App\Providers\HorizonServiceProvider; return [HorizonServiceProvider::class];'],
+            'aliased import, alias' => ['<?php use App\Providers\HorizonServiceProvider as H; return [H::class];'],
+            'import, full name registered as well' => ['<?php use App\Providers\HorizonServiceProvider; return [App\Providers\HorizonServiceProvider::class];'],
+        ];
+    }
+
+    #[DataProvider('fullNamesOfAnotherClass')]
+    public function test_is_service_provider_registered_matches_the_full_name_only_as_a_whole_name(string $providersFile): void
+    {
+        $this->writeAppFile('bootstrap/providers.php', $providersFile);
+
+        $this->assertFalse(PackageDetector::isServiceProviderRegistered('App\Providers\HorizonServiceProvider', $this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function fullNamesOfAnotherClass(): array
+    {
+        return [
+            'longer class name' => ['<?php return [App\Providers\HorizonServiceProviderLegacy::class];'],
+            'deeper namespace' => ['<?php return [Modules\Billing\App\Providers\HorizonServiceProvider::class];'],
+            'imported and registered under a deeper namespace' => ['<?php use Vendor\App\Providers\HorizonServiceProvider; return [Vendor\App\Providers\HorizonServiceProvider::class];'],
+            'name continues past a backslash' => ['<?php return [App\Providers\HorizonServiceProvider\Inner::class];'],
+            'import of a longer class name' => ['<?php use App\Providers\HorizonServiceProviderX; return [];'],
+            'two leading backslashes' => ['<?php return [\\\\App\Providers\HorizonServiceProvider::class];'],
+        ];
+    }
+
+    #[DataProvider('wholeFullNames')]
+    public function test_is_service_provider_registered_accepts_the_full_name_as_a_whole_name(string $providersFile): void
+    {
+        $this->writeAppFile('bootstrap/providers.php', $providersFile);
+
+        $this->assertTrue(PackageDetector::isServiceProviderRegistered('App\Providers\HorizonServiceProvider', $this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function wholeFullNames(): array
+    {
+        $b = chr(92);
+
+        return [
+            'string form' => ["<?php return ['App{$b}Providers{$b}HorizonServiceProvider'];"],
+            'double-quoted string with doubled backslashes' => ["<?php return [\"App{$b}{$b}Providers{$b}{$b}HorizonServiceProvider\"];"],
+            'leading backslash' => ["<?php return [{$b}App{$b}Providers{$b}HorizonServiceProvider::class];"],
+            'followed by ::class' => ["<?php return [App{$b}Providers{$b}HorizonServiceProvider::class];"],
+            'followed by a comma' => ["<?php return [App{$b}Providers{$b}HorizonServiceProvider::class, 'x' => new App{$b}Providers{$b}HorizonServiceProvider, 1];"],
+            'followed by ]' => ["<?php \$p = [App{$b}Providers{$b}HorizonServiceProvider::class]; return [new App{$b}Providers{$b}HorizonServiceProvider];"],
+            'followed by whitespace' => ["<?php return [new App{$b}Providers{$b}HorizonServiceProvider ];"],
+            'at the end of the file' => ["<?php return [new App{$b}Providers{$b}HorizonServiceProvider"],
+            'different letter case' => ["<?php return [app{$b}providers{$b}horizonserviceprovider::CLASS];"],
+            'import of a longer name, registration of the provider' => ["<?php use App{$b}Providers{$b}HorizonServiceProviderX; return [App{$b}Providers{$b}HorizonServiceProvider::class];"],
+            'import, short name' => ["<?php use App{$b}Providers{$b}HorizonServiceProvider; return [HorizonServiceProvider::class];"],
+        ];
+    }
+
+    public function test_is_service_provider_registered_matches_whole_names_when_pcre_fails(): void
+    {
+        $b = chr(92);
+        $this->writeAppFile('bootstrap/providers.php', "<?php return [new App{$b}Providers{$b}HorizonServiceProvider];");
+
+        $limit = ini_get('pcre.backtrack_limit');
+        $jit = ini_get('pcre.jit');
+        ini_set('pcre.jit', '0');
+        ini_set('pcre.backtrack_limit', '1');
+
+        try {
+            $result = PackageDetector::isServiceProviderRegistered('App\Providers\HorizonServiceProvider', $this->testDir);
+        } finally {
+            ini_set('pcre.backtrack_limit', (string) $limit);
+            ini_set('pcre.jit', (string) $jit);
+        }
+
+        $this->assertTrue($result);
+    }
+
+    public function test_is_service_provider_registered_resolves_an_aliased_global_import(): void
+    {
+        $this->writeAppFile('bootstrap/providers.php', '<?php use H as H2; return [H2::class];');
+
+        $this->assertTrue(PackageDetector::isServiceProviderRegistered('H', $this->testDir));
+    }
+
+    #[DataProvider('registrationsInInlineHtml')]
+    public function test_is_horizon_configured_ignores_a_registration_in_inline_html(string $providersFile): void
+    {
+        $this->createInstalledHorizon('App\Providers');
+        $this->writeAppFile('bootstrap/providers.php', $providersFile);
+
+        $this->assertFalse(PackageDetector::isHorizonConfigured($this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function registrationsInInlineHtml(): array
+    {
+        $b = chr(92);
+
+        return [
+            '// comment ended by a close tag' => ["<?php\n// disabled ?> App{$b}Providers{$b}HorizonServiceProvider::class\n<?php return [App{$b}Providers{$b}AppServiceProvider::class];\n"],
+            '# comment ended by a close tag' => ["<?php\n# disabled ?> App{$b}Providers{$b}HorizonServiceProvider::class\n<?php return [App{$b}Providers{$b}AppServiceProvider::class];\n"],
+            'no open tag' => ["return [ App{$b}Providers{$b}HorizonServiceProvider::class ];"],
+            'no open tag, string form' => ["return [ 'App{$b}Providers{$b}HorizonServiceProvider' ];"],
+        ];
+    }
+
+    #[DataProvider('registrationsBesideInlineHtml')]
+    public function test_is_horizon_configured_accepts_a_registration_beside_inline_html(string $providersFile): void
+    {
+        $this->createInstalledHorizon('App\Providers');
+        $this->writeAppFile('bootstrap/providers.php', $providersFile);
+
+        $this->assertTrue(PackageDetector::isHorizonConfigured($this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function registrationsBesideInlineHtml(): array
+    {
+        $b = chr(92);
+
+        return [
+            'after inline html' => ["<!-- providers -->\n<?php return [App{$b}Providers{$b}HorizonServiceProvider::class];"],
+            'string form after a close tag and inline html' => ["<?php \$x = 1; ?>\nnote\n<?php return ['App{$b}Providers{$b}HorizonServiceProvider'];"],
+        ];
+    }
+
+    #[DataProvider('registrationsBesideComments')]
+    public function test_is_horizon_configured_accepts_a_registration_beside_a_comment(string $providersFile): void
+    {
+        $this->createInstalledHorizon('App\Providers');
+        $this->writeAppFile('bootstrap/providers.php', $providersFile);
+
+        $this->assertTrue(PackageDetector::isHorizonConfigured($this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function registrationsBesideComments(): array
+    {
+        return [
+            'trailing comment' => [<<<'PHP'
+<?php
+
+return [
+    App\Providers\AppServiceProvider::class,
+    App\Providers\HorizonServiceProvider::class, // horizon
+];
+PHP],
+            'after a string holding //' => [<<<'PHP'
+<?php
+
+return [
+    'url' => 'http://x//y',
+    App\Providers\HorizonServiceProvider::class,
+];
+PHP],
+            'string after a string holding //' => [<<<'PHP'
+<?php
+
+return [
+    'url' => 'http://x//y',
+    'App\Providers\HorizonServiceProvider',
+];
+PHP],
+            'next to an attribute' => [<<<'PHP'
+<?php
+
+#[SomeAttribute]
+function f() {}
+
+return [
+    App\Providers\HorizonServiceProvider::class,
+];
+PHP],
+            'short name next to an attribute in a namespaced file' => [<<<'PHP'
+<?php
+
+namespace App\Providers;
+
+#[SomeAttribute]
+function f() {}
+
+return [
+    HorizonServiceProvider::class,
+];
+PHP],
+            'CRLF line endings' => [str_replace("\n", "\r\n", <<<'PHP'
+<?php
+
+return [
+    // App\Providers\AppServiceProvider::class,
+    App\Providers\HorizonServiceProvider::class,
+];
+PHP)],
+        ];
+    }
+
+    public function test_is_service_provider_registered_reads_a_class_constant_with_a_comment_inside(): void
+    {
+        $this->writeAppFile('bootstrap/providers.php', '<?php namespace P; return [ HorizonServiceProvider:: /* x */ class ];');
+
+        $this->assertTrue(PackageDetector::isServiceProviderRegistered('P\HorizonServiceProvider', $this->testDir));
+    }
+
+    public function test_is_service_provider_registered_reads_a_global_class_constant_with_a_comment_inside(): void
+    {
+        $this->writeAppFile('bootstrap/providers.php', '<?php return [ HorizonServiceProvider /* x */ :: /* y */ class ];');
+
+        $this->assertTrue(PackageDetector::isServiceProviderRegistered('HorizonServiceProvider', $this->testDir));
+    }
+
+    public function test_is_service_provider_registered_ignores_a_commented_out_global_provider(): void
+    {
+        $this->writeAppFile('bootstrap/providers.php', '<?php return [ AppServiceProvider::class, /* HorizonServiceProvider::class */ ];');
+
+        $this->assertFalse(PackageDetector::isServiceProviderRegistered('HorizonServiceProvider', $this->testDir));
     }
 
     public function test_is_horizon_configured_reads_a_quoted_registration_after_an_apostrophe_in_a_comment(): void
