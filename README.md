@@ -40,6 +40,7 @@ composer require shieldci/analyzers-core
    - `ReporterInterface` - Contract for result formatters
    - `ParserInterface` - Contract for code parsers
    - `RecordingParserInterface` - A parser that also keeps a readable log of what it could not parse
+   - `RecordsPathGapsInterface` - An analyzer that records the paths its file walk could not read or find
 
 2. **Abstract Base Classes**
    - `AbstractAnalyzer` - Base class with timing, error handling, and helper methods
@@ -151,6 +152,31 @@ echo "Status: " . $result->getStatus()->value . PHP_EOL;
 echo "Message: " . $result->getMessage() . PHP_EOL;
 echo "Issues: " . count($result->getIssues()) . PHP_EOL;
 ```
+
+### Reporting Paths a Walk Could Not Cover
+
+A file analyzer that cannot read a directory, or is given a path that does not exist, scans less than it was asked to and can still pass. Every `AbstractFileAnalyzer` implements `RecordsPathGapsInterface`, so a runner can ask after `analyze()`:
+
+```php
+<?php
+
+use ShieldCI\AnalyzersCore\Contracts\RecordsPathGapsInterface;
+
+$result = $analyzer->analyze();
+
+if ($analyzer instanceof RecordsPathGapsInterface) {
+    foreach ($analyzer->unreadablePaths() as $path) {
+        echo "Could not read: {$path}" . PHP_EOL;
+    }
+
+    foreach ($analyzer->missingPaths() as $path) {
+        // '' stands for the base path itself, when no paths are configured.
+        echo 'Not found: ' . ($path === '' ? '(base path)' : $path) . PHP_EOL;
+    }
+}
+```
+
+Both records describe the latest walk. They reset when an outermost `analyze()` starts (an `analyze()` nested inside a running one does not reset them), so a run skipped without walking, failing before its walk, or never walking leaves them empty, while a run that walks and then fails or is skipped keeps what the walk found. A walk abandoned part-way records only what it reached, and an analyzer that replaces `getFilesToAnalyze()` records nothing, so an empty pair does not prove a walk happened.
 
 ### Using Result Collection
 
