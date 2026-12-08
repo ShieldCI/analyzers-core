@@ -1721,8 +1721,9 @@ class MessageHelperTest extends TestCase
             'csi cut off by a line break' => ["\e[31\nnext", ' [31 next'],
             'lone escape at the end' => ["Error\e", 'Error '],
             // A letter right after ESC [ with a word character after it may be a stray ESC
-            // before "[mysql" or "[password", so it is folded rather than read as a sequence.
-            'bare letter csi before a word' => ["\e[mdone", ' [mdone'],
+            // before "[done" or "[password", so it is folded rather than read as a sequence;
+            // except m and K, which grep --color emits bare before a word (#209).
+            'bare letter csi before a word' => ["\e[done", ' [done'],
             // A string sequence must end on its own line, so it never takes the next one.
             'osc across a line break' => ["\e]0;title\nnext line\x07", ' ]0;title next line '],
             'unterminated osc' => ["\e]8;;https://example.com link", ' ]8;;https://example.com link'],
@@ -1894,6 +1895,362 @@ class MessageHelperTest extends TestCase
         $this->assertNotSame(self::REDACTION_FAILED, $result);
         $this->assertStringNotContainsString('v599abc', $result);
         $this->assertStringNotContainsString("\e", $result);
+    }
+
+    // ---------------------------------------------------------------------
+    // #206–#210: escape sequences next to keys, in prose, and over-long ones
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function escapeIssueRows(): array
+    {
+        $st = "\e".chr(92);
+
+        return [
+            '#206 colour code before an empty key in a json string' => ["{\"message\":\"\e[1mtoken: \"}", '{"message":"token: "}'],
+            '#206 colour code before an empty key in a list' => ["[\"\e[31mpassword:\", \"x\"]", '["password:", "x"]'],
+            '#206 colour code before a key with a value in a json string' => ["{\"message\":\"\e[1mtoken: abc123def456\"}", '{"message":"token: ***"}'],
+            '#207 authorization prose with a trailing reset' => ["Authorization: This action is unauthorized.\e[0m", 'Authorization: This action is unauthorized.'],
+            '#207 colon prose with a colour code' => ["password: The \e[1mthing", 'password: The thing'],
+            '#208 ordinary word value' => ['Login failed: token=invalid (the session is invalid)', 'Login failed: token=*** (the session is invalid)'],
+            '#208 coloured ordinary word value' => ["Login failed: token=\e[33minvalid\e[0m (the session is invalid)", 'Login failed: token=*** (the session is invalid)'],
+            '#208 ordinary word after a colon key' => ['api_key: invalid and invalid', 'api_key: *** and invalid'],
+            '#208 ordinary word after a spaced key' => ['auth_token=expired; expired', 'auth_token=***; expired'],
+            '#209 bare reset before a word' => ["\e[mdone", 'done'],
+            '#209 grep colour codes between words' => ["match\e[m\e[Krest", 'match rest'],
+            '#209 bare reset before a key' => ["\e[mpassword=hunter2xyz", 'password=***'],
+            '#210 csi with over 64 parameter bytes' => ["\e[".str_repeat('1;', 40).'31mError', 'Error'],
+            '#210 osc 8 with a url over 4096 bytes' => ["\e]8;;https://example.com/".str_repeat('a', 4100).$st.'link'."\e]8;;".$st, 'link'],
+            '#210 osc 8 around a token' => ["\e]8;;https://example.com/".$st.'token=abc123def456'."\e]8;;".$st, 'token=***'],
+        ];
+    }
+
+    #[DataProvider('escapeIssueRows')]
+    public function testEscapeSequencesLeaveTheMessageAsWithoutThem(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 10000));
+    }
+
+    /**
+     * Secrets around the #206–#210 changes, each still hidden.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function escapeIssueControls(): array
+    {
+        $st = "\e".chr(92);
+
+        return [
+            'coloured key and value' => ["\e[1mtoken: abc123def456\e[0m", 'token: ***'],
+            'coloured value after a colon' => ["password: \e[1mhunter2xyz\e[0m", 'password: ***'],
+            'bearer with a trailing reset' => ["Authorization: Bearer abc123def456ghi\e[0m", 'Authorization: Bearer ***'],
+            'reset splitting a value' => ["password=hunter\e[0m2xyz", 'password=***'],
+            'reset splitting a colon value' => ["password: hunter\e[0m2xyz rest", 'password: *** rest'],
+            'coloured credential in authorization prose' => ["Authorization: This action is \e[1mabc123def\e[0m", 'Authorization: This ***'],
+            'escape inside an authorization word' => ["Authorization: This action is unauth\e[1morized", 'Authorization: This ***'],
+            'osc in authorization prose' => ["Authorization: This action is \e]0;abc123def".$st.'unauthorized', 'Authorization: This ***'],
+            'word value' => ['password=sunshine, then sunshine', 'password=***, then ***'],
+            'token value' => ['token=abc123def456 and abc123def456', 'token=*** and ***'],
+            'mixed case word value' => ['password=Invalid1 and Invalid1', 'password=*** and ***'],
+            'capitalised ordinary word' => ['password=Invalid and Invalid', 'password=*** and ***'],
+            'coloured word value' => ["token=\e[33msunshine\e[0m (sunshine)", 'token=*** (***)'],
+            'bare reset before a colon key' => ["\e[mtoken: abc123def456", 'token: ***'],
+            'stray esc before a bracketed key' => ["\e[password: hunter2", ' [password: ***'],
+            'long csi before a key' => ["\e[".str_repeat('1;', 40).'31mpassword=hunter2xyz', 'password=***'],
+            'long osc before a key' => ["\e]8;;".str_repeat('a', 5000).$st.'api_key: abc123def456', 'api_key: ***'],
+            'osc 8 around a token after a space' => ['x token=abc123def456'."\e]8;;".$st, 'x token=***'],
+            'colour code between a separator and a quoted value' => ["password=\e[1m\"hunter2xyz\"", 'password="***"'],
+            'colour code after a colon before a key' => ["Error:\e[1mpassword: hunter2xyz", 'Error:password: ***'],
+        ];
+    }
+
+    #[DataProvider('escapeIssueControls')]
+    public function testEscapeIssueControlsStayHidden(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 10000));
+    }
+
+    /**
+     * Colour codes between a key's separator and its value, as Symfony's OutputFormatter
+     * and VarDumper write them: the value is read past them, not as their first bytes.
+     *
+     * @return array<string, array{string, string}> input, the secret that must not show
+     */
+    public static function escapesBeforeAValue(): array
+    {
+        return [
+            'formatter env password' => ["\e[32mDB_PASSWORD=\e[39m\e[37;41mSunshinex\e[39;49m", 'Sunshinex'],
+            'formatter app key' => ["\e[33mAPP_KEY=\e[39m\e[32;1mbase64:c2VjcmV0a2V5Zm9yYXBw\e[39;22m", 'c2VjcmV0a2V5Zm9yYXBw'],
+            'formatter token after prose' => ["Error: \e[32mtoken=\e[39m\e[1;31mabc123def456\e[0m", 'abc123def456'],
+            'resets around a password' => ["\e[0mpassword=\e[0m\e[1;31mSunshinex\e[0m", 'Sunshinex'],
+            'multi-parameter sgr at the value start' => ["password=\e[1;31mhunter2xyz\e[0m", 'hunter2xyz'],
+            'short key then a reset and a colour' => ["\e[22mpass=\e[0m\e[1;31mWv7Ux", 'Wv7Ux'],
+            'short key then a key code and a colour' => ["\e[0mpass=\e[2~\e[38;5;196mWv7Ux", 'Wv7Ux'],
+            'vardumper coloured array entry' => ["\e[33m'password' =>\e[39m \e[32m'Sunshinex'\e[39m", 'Sunshinex'],
+            // A colour code between a value and the next key does not make the key part of the value.
+            'key after a value and a colour code' => ["x token=abc123\e[1mDB_PASSWORD: Zq8Wv7Ux", 'Zq8Wv7Ux'],
+            'authorization after a value and a reset' => ["token=\e]0;t\x07Kqwertyu\e[0mAuthorization:\e[38;5;196mSunshinex", 'Sunshinex'],
+        ];
+    }
+
+    #[DataProvider('escapesBeforeAValue')]
+    public function testValueIsReadPastTheEscapesBeforeIt(string $input, string $secret): void
+    {
+        $this->assertStringNotContainsString($secret, MessageHelper::sanitizeErrorMessage($input, 10000));
+    }
+
+    /**
+     * A colour code at a value's start leaves no residue of its parameters (F2).
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function colouredValueResidue(): array
+    {
+        return [
+            'formatter env password' => ["\e[32mDB_PASSWORD=\e[39m\e[37;41mSunshinex\e[39;49m", 'DB_PASSWORD=***'],
+            'ordinary word on a red background' => ["client_secret=\e[37;41minvalid\e[39;49m", 'client_secret=***'],
+            '256-colour api key' => ["api_key=\e[38;5;196mabc123\e[0m", 'api_key=***'],
+            'grep match at the value start' => ["DB_PASSWORD=\e[01;31m\e[Khunter\e[m\e[K2xyz", 'DB_PASSWORD=***'],
+        ];
+    }
+
+    #[DataProvider('colouredValueResidue')]
+    public function testColouredValueLeavesNoResidue(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 10000));
+    }
+
+    /**
+     * A multi-parameter colour code inside a value (grep --color=always), and a coloured
+     * Authorization scheme word.
+     *
+     * @return array<string, array{string, string}> input, the secret that must not show
+     */
+    public static function escapesInsideAValue(): array
+    {
+        return [
+            'grep match inside a value' => ["DB_PASSWORD=Zq8\e[01;31m\e[KWv7\e[m\e[KUx", 'Wv7'],
+            'grep match inside a colon value' => ["password: abc\e[01;31m\e[Kdef\e[m\e[Kghi123", 'ghi123'],
+            'grep match inside an aws secret' => ["AWS_SECRET_ACCESS_KEY=wJalr\e[01;31m\e[KXUtn\e[m\e[KFEMI/K7MDENG", 'FEMI/K7MDENG'],
+            '256 colours inside a value' => ["DB_PASSWORD=hunter\e[38;5;196m2xyz\e[0m", '2xyz'],
+            'reset after an authorization scheme' => ["Authorization: Token\e[0m abc123def456", 'abc123def456'],
+            'coloured authorization scheme' => ["Authorization: \e[1mApiKey\e[0m abc123def456", 'abc123def456'],
+        ];
+    }
+
+    #[DataProvider('escapesInsideAValue')]
+    public function testEscapesInsideAValueDoNotExposeItsTail(string $input, string $secret): void
+    {
+        $this->assertStringNotContainsString($secret, MessageHelper::sanitizeErrorMessage($input, 10000));
+    }
+
+    /**
+     * Round 3: a token split by colour codes after an Authorization scheme.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function splitAuthorizationTokens(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'bearer split by colour codes' => ["Authorization: Bearer Zq8Wv7".$bs."/Ux3kPq9\e[0m\e[1m\e[31mLm4\e[0mRt6Yh2"],
+            'bearer split in json' => ["{\"Authorization\":\"Bearer Zq8Wv7".$bs."/Ux3kPq9\e[0m\e[1m\e[31mLm4\e[0mRt6Yh2\"}"],
+            'proxy authorization split' => ["Proxy-Authorization: Bearer Zq8Wv7".$bs."/Ux3kPq9\e[0m\e[1m\e[31mLm4\e[0mRt6Yh2"],
+            'bearer split by bold' => ["Authorization: Bearer Zq8Wv7".$bs."/Ux3kPq9\e[1mLm4\e[22mRt6Yh2"],
+            'bearer with a quote and bold' => ["Authorization: Bearer abc123'def\e[1m456ghi"],
+            'bearer with grep codes' => ["Authorization: Bearer abc123".$bs."/def\e[m\e[K456ghi"],
+        ];
+    }
+
+    /**
+     * Round 6: a second grep-highlighted copy of a secret, in git grep's style or after a
+     * longer visible start.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function highlightedSecondCopies(): array
+    {
+        return [
+            'git grep colours' => ["DB_PASSWORD=my\e[1;31mdatabase\e[mpass\nlog: using password 'my\e[1;31mdatabase\e[mpass'"],
+            'longer visible start' => ["DB_PASSWORD=hunter\e[01;31m\e[Kdatabase\e[m\e[Kpass\nlog: using password 'hunter\e[01;31m\e[Kdatabase\e[m\e[Kpass'"],
+            'prose copy after a colon' => ["DB_PASSWORD=my\e[01;31m\e[Kdatabase\e[m\e[Kpass\nlog: my\e[01;31m\e[Kdatabase\e[m\e[Kpass rejected"],
+        ];
+    }
+
+    #[DataProvider('highlightedSecondCopies')]
+    public function testHighlightedSecondCopyStaysHidden(string $input): void
+    {
+        $result = MessageHelper::sanitizeErrorMessage($input, 10000);
+
+        // "pass" alone is part of the word "password" in the prose around the copy.
+        foreach (['database', ';31m', "pass'", 'pass rejected'] as $piece) {
+            $this->assertStringNotContainsString($piece, $result);
+        }
+    }
+
+    #[DataProvider('splitAuthorizationTokens')]
+    public function testSplitAuthorizationTokenStaysHidden(string $input): void
+    {
+        $result = MessageHelper::sanitizeErrorMessage($input, 10000);
+
+        foreach (['Lm4', 'Rt6Yh2', '456ghi'] as $piece) {
+            $this->assertStringNotContainsString($piece, $result);
+        }
+    }
+
+    /**
+     * Round 3: a key word or a highlighted word is not scrubbed from the rest of the
+     * message, and an ordinary-word value followed by an escape keeps the prose (#208).
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function roundThreeEscapeOutputs(): array
+    {
+        $st = "\e".chr(92);
+
+        return [
+            'two coloured token pairs' => ["\e[32mtoken=abc123def456\e[39m\e[33mtoken=zzz999yyy888\e[39m and token rotation", 'token=*** and token rotation'],
+            'two token pairs in hyperlinks' => ["\e]8;;https://x.test".$st."token=abc123def456\e]8;;".$st."token=zzz999yyy888", 'token=***'],
+            'grep match inside a password' => ["DB_PASSWORD=my\e[01;31m\e[Kdatabase\e[m\e[Kpass (could not connect to database)", 'DB_PASSWORD=*** (could not connect to database)'],
+            'grep match inside a secret' => ["JWT_SECRET=my\e[01;31m\e[Ksecret\e[m\e[Kvalue: the secret was rejected", 'JWT_SECRET=*** the secret was rejected'],
+            'coloured ordinary word value' => ["\e[31mLogin failed: token=invalid\e[0m (the session is invalid)", 'Login failed: token=*** (the session is invalid)'],
+            'ordinary word value before a full stop' => ["token=invalid\e[0m. The session is invalid", 'token=*** The session is invalid'],
+            'grep match in another key on the line before' => [".env:12:DB_DATABASE=laravel_\e[01;31m\e[Kdatabase\e[m\e[K\n.env:15:DB_PASSWORD=my\e[01;31m\e[Kdatabase\e[m\e[Kpass", '.env:12:DB_DATABASE=laravel_ database .env:15:DB_PASSWORD=***'],
+            'grep match inside another value' => ["DB_DATABASE=app_\e[01;31m\e[Kdatabase\e[m\e[K_main\nDB_PASSWORD=my\e[01;31m\e[Kdatabase\e[m\e[Kpass", 'DB_DATABASE=app_ database _main DB_PASSWORD=***'],
+            'grep match inside another key' => ["DB_CONNECTION_\e[01;31m\e[Kdatabase\e[m\e[K=mysql\nDB_PASSWORD=my\e[01;31m\e[Kdatabase\e[m\e[Kpass", 'DB_CONNECTION_ database=mysql DB_PASSWORD=***'],
+            'grep-split password copied with another split' => ["DB_PASSWORD=my\e[01;31m\e[Kdatabase\e[m\e[Kpass, retry with my\e[1mdatabasepass", 'DB_PASSWORD=***, retry with ***'],
+            'grep-split password copied with a bold split' => ["DB_PASSWORD=Zq8\e[01;31m\e[KWv7\e[m\e[KUx and Zq\e[1m8Wv7Ux", 'DB_PASSWORD=*** and ***'],
+            'second grep-highlighted copy of the password' => [".env:15:DB_PASSWORD=my\e[01;31m\e[Kdatabase\e[m\e[Kpass\nstorage/logs/laravel.log:3:SQLSTATE[HY000] [1045] Access denied (using password 'my\e[01;31m\e[Kdatabase\e[m\e[Kpass')", ".env:15:DB_PASSWORD=*** storage/logs/laravel.log:3:SQLSTATE[HY000] [1045] Access denied (using password '***')"],
+            'grep-split password with a copy of its start' => ["DB_PASSWORD=Zq8\e[01;31m\e[KWv7\e[m\e[KUx9 and Zq\e[1m8Wv7.", 'DB_PASSWORD=*** and ***.'],
+            'ordinary word value before a colon' => ["\e[1mapi_key=missing\e[22m: the api_key is missing", 'api_key=*** the api_key is missing'],
+        ];
+    }
+
+    #[DataProvider('roundThreeEscapeOutputs')]
+    public function testRoundThreeEscapeOutputs(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 10000));
+    }
+
+    public function testSecondPassFailsClosedAboveTheValueCapWithoutEscapes(): void
+    {
+        // An escape between each key and its '=' hides every value from the capture on
+        // the original; without the escapes there are more than the cap of 1000.
+        $message = '';
+
+        for ($i = 0; $i < 1001; $i++) {
+            $message .= "password\e[2~=v{$i}abc ";
+        }
+
+        $this->assertSame(self::REDACTION_FAILED, MessageHelper::sanitizeErrorMessage($message, PHP_INT_MAX));
+    }
+
+    public function testOrdinaryWordScrubFailsClosedWhenTheRegexEngineGivesUp(): void
+    {
+        $backtrackLimit = ini_get('pcre.backtrack_limit');
+        $jit = ini_get('pcre.jit');
+        $results = [];
+
+        try {
+            ini_set('pcre.jit', '0');
+
+            foreach (range(1, 400) as $limit) {
+                ini_set('pcre.backtrack_limit', (string) $limit);
+                $results[] = MessageHelper::sanitizeErrorMessage('Login failed: auth_token=invalid; retry with token=invalid', 1000);
+            }
+        } finally {
+            ini_set('pcre.backtrack_limit', (string) $backtrackLimit);
+            ini_set('pcre.jit', (string) $jit);
+        }
+
+        foreach ($results as $result) {
+            $this->assertStringNotContainsString('=invalid', $result);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function longEscapeSeeds(): array
+    {
+        return [
+            'csi introducers' => ["\e["],
+            'csi parameters' => ["\e[1;"],
+            'osc 8 introducers' => ["\e]8;;"],
+            'bare resets before words' => ["\e[mword "],
+            'colon prose with colour codes' => ["password: The \e[1mthing "],
+            'authorization prose with colour codes' => ["Authorization: This action is \e[1mdenied\e[0m "],
+            'ordinary word values' => ['token=invalid invalid '],
+            'values each followed by a reset' => ["token=abc\e[0m"],
+            'values each followed by a colour' => ["DB_PASSWORD=Zq8\e[32m"],
+            'colon values each followed by a reset' => ["api_key:abc\e[0m"],
+            'keys each followed by a colour' => ["password=\e[1m"],
+        ];
+    }
+
+    #[DataProvider('longEscapeSeeds')]
+    public function testLongEscapeInputScalesLinearly(string $seed): void
+    {
+        [$small, $smallResult] = $this->fastestOfTwo(str_repeat($seed, intdiv(131072, strlen($seed)) + 1));
+        [$large, $largeResult] = $this->fastestOfTwo(str_repeat($seed, intdiv(524288, strlen($seed)) + 1));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+
+        // 4x the input: about 4x the CPU time when linear, about 16x when quadratic.
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function splitCopyScalingShapes(): array
+    {
+        return [
+            'long word run before an escape' => ['run'],
+            'many word runs in a split value' => ['runs'],
+        ];
+    }
+
+    #[DataProvider('splitCopyScalingShapes')]
+    public function testSplitCopyScrubScalesLinearly(string $shape): void
+    {
+        $build = static function (int $bytes) use ($shape): string {
+            $value = "DB_PASSWORD=my\e[01;31m\e[Kdatabase\e[m\e[Kpass\n";
+
+            if ($shape === 'run') {
+                return $value.str_repeat('a', $bytes)."-\e[1mb";
+            }
+
+            $words = [];
+
+            for ($i = 0, $length = 0; $length < intdiv($bytes, 2); $i++) {
+                $words[] = 'w'.$i;
+                $length += strlen('w'.$i) + 1;
+            }
+
+            return "DB_PASSWORD=a\e[01;31m\e[Kb\e[m\e[K".implode('.', $words)."\n".str_repeat("zz\e[1mq ", intdiv($bytes, 16));
+        };
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
+    public function testUnterminatedLongStringSequenceScalesLinearly(): void
+    {
+        [$small, $smallResult] = $this->fastestOfTwo("\e]".str_repeat('a', 131072));
+        [$large, $largeResult] = $this->fastestOfTwo("\e]".str_repeat('a', 524288));
+
+        $this->assertSame(' ]'.str_repeat('a', 524288), $largeResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
     }
 
     /**
