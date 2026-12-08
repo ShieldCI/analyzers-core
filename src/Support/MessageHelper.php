@@ -965,6 +965,7 @@ class MessageHelper
         $guarded = str_contains($message, "\x1B") ? self::guardView($message) : [$message, []];
         [$view, $runs] = $guarded ?? ['', []];
         $failed = $guarded === null;
+        $found = 0;
 
         // One candidate at a time: the search resumes after the separator, or after a
         // redacted value, so the text inside a redacted value is never searched again.
@@ -985,7 +986,7 @@ class MessageHelper
             $offset = max($valueStart, $cursor);
         }
 
-        return $failed || ($found ?? 0) === false ? null : $output.substr($message, $cursor);
+        return $failed || $found === false ? null : $output.substr($message, $cursor);
     }
 
     /**
