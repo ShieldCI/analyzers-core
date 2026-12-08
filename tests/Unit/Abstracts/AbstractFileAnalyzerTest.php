@@ -7,6 +7,8 @@ namespace ShieldCI\AnalyzersCore\Tests\Unit\Abstracts;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Abstracts\AbstractFileAnalyzer;
+use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
+use ShieldCI\AnalyzersCore\Contracts\RecordsPathGapsInterface;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\{Category, Severity, Status};
 use ShieldCI\AnalyzersCore\Support\FileParser;
@@ -1746,6 +1748,338 @@ class AbstractFileAnalyzerTest extends TestCase
 
         $this->assertSame([], $analyzer->getPhpFilesPublic());
         $this->assertSame([], $analyzer->getUnreadablePathsPublic());
+    }
+
+    // =========================================================================
+    // Path gaps a runner can read - ShieldCI/analyzers-core#149
+    //
+    // The unreadable and missing records were reachable only through protected
+    // getters, so a runner holding a list of analyzers could not report them.
+    // =========================================================================
+
+    public function testAFileAnalyzerRecordsPathGapsForARunner(): void
+    {
+        /** @var list<AnalyzerInterface> $analyzers */
+        $analyzers = [new ConcreteFileAnalyzer()];
+
+        $this->assertInstanceOf(RecordsPathGapsInterface::class, $analyzers[0]);
+    }
+
+    public function testMissingPathsReportsAMissingEntryAfterAnalyze(): void
+    {
+        $project = $this->unreadableProject();
+
+        $analyzer = new WalkingFileAnalyzer();
+        $analyzer->setBasePath($project);
+        $analyzer->setPaths(['app', 'gone']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertSame('passed', $result->getStatus()->value, $result->getMessage());
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+        $this->assertSame($analyzer->getMissingPathsPublic(), $analyzer->missingPaths());
+        $this->assertSame([], $analyzer->unreadablePaths());
+    }
+
+    public function testUnreadablePathsReportsALockedDirectoryAfterAnalyze(): void
+    {
+        $project = $this->unreadableProject();
+        $this->lock($project . '/app/Providers');
+
+        $analyzer = new WalkingFileAnalyzer();
+        $analyzer->setBasePath($project);
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertSame('passed', $result->getStatus()->value, $result->getMessage());
+        $this->assertSame([$project . '/app/Providers'], $analyzer->unreadablePaths());
+        $this->assertSame($analyzer->getUnreadablePathsPublic(), $analyzer->unreadablePaths());
+        $this->assertSame([], $analyzer->missingPaths());
+    }
+
+    public function testPathGapsAreEmptyBeforeAWalkAndResetOnTheNextOne(): void
+    {
+        $project = $this->unreadableProject();
+        $this->lock($project . '/app/Providers');
+
+        $analyzer = new WalkingFileAnalyzer();
+        $analyzer->setBasePath($project);
+        $analyzer->setPaths(['app', 'gone']);
+
+        $this->assertSame([], $analyzer->unreadablePaths());
+        $this->assertSame([], $analyzer->missingPaths());
+
+        $analyzer->analyze();
+
+        $this->assertSame([$project . '/app/Providers'], $analyzer->unreadablePaths());
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+
+        chmod($project . '/app/Providers', 0755);
+        mkdir($project . '/gone');
+
+        $analyzer->analyze();
+
+        $this->assertSame([], $analyzer->unreadablePaths());
+        $this->assertSame([], $analyzer->missingPaths());
+    }
+
+    public function testPathGapsReflectASubclassOverridingTheProtectedGetters(): void
+    {
+        // The override keeps the getters protected, as a third-party subclass
+        // written before #149 does: loading it at all proves the public pair
+        // did not widen them.
+        $analyzer = new GapOverridingFileAnalyzer();
+        $analyzer->setBasePath($this->unreadableProject());
+        $analyzer->setPaths(['app']);
+
+        $analyzer->analyze();
+
+        $this->assertInstanceOf(RecordsPathGapsInterface::class, $analyzer);
+        $this->assertSame(['overridden-unreadable'], $analyzer->unreadablePaths());
+        $this->assertSame(['overridden-missing'], $analyzer->missingPaths());
+    }
+
+    public function testMissingPathsSpellsEntriesAsNormalisedNotAsConfigured(): void
+    {
+        $project = $this->unreadableProject();
+
+        $analyzer = new WalkingFileAnalyzer();
+        $analyzer->setBasePath($project);
+        $analyzer->setPaths(['ap/', 'gone//x']);
+
+        $analyzer->analyze();
+
+        $this->assertSame(['ap', 'gone/x'], $analyzer->missingPaths());
+    }
+
+    public function testAnExcludedBlockerOfAnEntryIsRecordedInNeitherList(): void
+    {
+        // The entry cannot be reached, but the directory in the way is
+        // excluded, so it is not reported as unreadable - and the entry is
+        // not missing either. The interface documents this gap.
+        $project = $this->unreadableProject();
+        $this->lock($project . '/app/Providers');
+
+        $analyzer = new WalkingFileAnalyzer();
+        $analyzer->setBasePath($project);
+        $analyzer->setPaths(['app/Providers/Sub']);
+        $analyzer->setExcludePatterns(['app/Providers/*']);
+
+        $analyzer->analyze();
+
+        $this->assertSame([], $analyzer->missingPaths());
+        $this->assertSame([], $analyzer->unreadablePaths());
+    }
+
+    public function testAnEntryBehindALockedDirectoryThroughASymlinkIsRecordedAsMissing(): void
+    {
+        // Judged by its own spelling: the walk does not follow the link to
+        // find the locked directory above its target.
+        mkdir($this->testDir . '/locked/inner', 0777, true);
+
+        if (! @symlink($this->testDir . '/locked/inner', $this->testDir . '/intoLocked')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        try {
+            $this->lock($this->testDir . '/locked');
+
+            $analyzer = new WalkingFileAnalyzer();
+            $analyzer->setBasePath($this->testDir);
+            $analyzer->setPaths(['intoLocked']);
+
+            $analyzer->analyze();
+
+            $this->assertSame(['intoLocked'], $analyzer->missingPaths());
+            $this->assertSame([], $analyzer->unreadablePaths());
+        } finally {
+            unlink($this->testDir . '/intoLocked');
+        }
+    }
+
+    public function testAnAnalyzeThatSkipsTheWalkClearsTheRecords(): void
+    {
+        $analyzer = $this->gappedSwitchableAnalyzer();
+
+        $analyzer->walk = false;
+        $analyzer->setPaths(['app']);
+        $analyzer->analyze();
+
+        $this->assertSame([], $analyzer->missingPaths());
+        $this->assertSame([], $analyzer->unreadablePaths());
+    }
+
+    public function testAnAnalyzeThatShouldNotRunClearsTheRecords(): void
+    {
+        $analyzer = $this->gappedSwitchableAnalyzer();
+
+        $analyzer->run = false;
+        $result = $analyzer->analyze();
+
+        $this->assertSame('skipped', $result->getStatus()->value);
+        $this->assertSame([], $analyzer->missingPaths());
+        $this->assertSame([], $analyzer->unreadablePaths());
+    }
+
+    public function testAnAnalyzeThatThrowsBeforeTheWalkClearsTheRecords(): void
+    {
+        $analyzer = $this->gappedSwitchableAnalyzer();
+
+        $analyzer->throw = true;
+        $result = $analyzer->analyze();
+
+        $this->assertSame('error', $result->getStatus()->value);
+        $this->assertSame([], $analyzer->missingPaths());
+        $this->assertSame([], $analyzer->unreadablePaths());
+    }
+
+    public function testANestedAnalyzeDoesNotClearTheOuterRunsRecords(): void
+    {
+        $analyzer = new SwitchableWalkFileAnalyzer();
+        $analyzer->setBasePath($this->unreadableProject());
+        $analyzer->setPaths(['gone']);
+        $analyzer->nestOnce = true;
+
+        $analyzer->analyze();
+
+        $this->assertSame(1, $analyzer->nestedRuns);
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+    }
+
+    public function testADirectWalkOutsideAnalyzeStillRecords(): void
+    {
+        $project = $this->unreadableProject();
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($project);
+        $analyzer->setPaths(['gone']);
+
+        $analyzer->getPhpFilesPublic();
+
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+    }
+
+    public function testAShouldRunThatWalksKeepsTheRecordOfASkippedRun(): void
+    {
+        // shouldRun() walks after the run-start reset, so the record explains
+        // the skip rather than being cleared by it.
+        $analyzer = new SwitchableWalkFileAnalyzer();
+        $analyzer->setBasePath($this->unreadableProject());
+        $analyzer->setPaths(['gone']);
+        $analyzer->walkInShouldRun = true;
+
+        $result = $analyzer->analyze();
+
+        $this->assertSame('skipped', $result->getStatus()->value);
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+    }
+
+    public function testARunThatFailsAfterItsWalkKeepsTheRecords(): void
+    {
+        $analyzer = new SwitchableWalkFileAnalyzer();
+        $analyzer->setBasePath($this->unreadableProject());
+        $analyzer->setPaths(['gone']);
+        $analyzer->failAfterWalk = true;
+
+        $result = $analyzer->analyze();
+
+        $this->assertSame('failed', $result->getStatus()->value);
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+    }
+
+    public function testARunThatThrowsAfterItsWalkKeepsTheRecords(): void
+    {
+        $analyzer = new SwitchableWalkFileAnalyzer();
+        $analyzer->setBasePath($this->unreadableProject());
+        $analyzer->setPaths(['gone']);
+        $analyzer->throwAfterWalk = true;
+
+        $result = $analyzer->analyze();
+
+        $this->assertSame('error', $result->getStatus()->value);
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+    }
+
+    public function testCaseVariantsOfAMissingEntryAreEachListedOnACaseInsensitiveFilesystem(): void
+    {
+        // Variants fold only as far as the entry exists: a name that is not
+        // on disk has no canonical spelling to fold onto.
+        $t = $this->caseFixture();
+        $this->requireCaseInsensitive($t);
+
+        $analyzer = new WalkingFileAnalyzer();
+        $analyzer->setBasePath($t . '/proj');
+        $analyzer->setPaths(['gone', 'Gone', 'GONE']);
+
+        $analyzer->analyze();
+
+        $this->assertSame(['gone', 'Gone', 'GONE'], $analyzer->missingPaths());
+    }
+
+    public function testAMissingBasePathIsListedAsTheEmptyEntry(): void
+    {
+        $analyzer = new WalkingFileAnalyzer();
+        $analyzer->setBasePath($this->testDir . '/does-not-exist');
+
+        $analyzer->analyze();
+
+        $this->assertSame([''], $analyzer->missingPaths());
+        $this->assertSame([], $analyzer->unreadablePaths());
+    }
+
+    public function testACloneOfAnAnalyzedInstanceStartsWithEmptyRecords(): void
+    {
+        $project = $this->unreadableProject();
+        $this->lock($project . '/app/Providers');
+
+        $analyzer = new WalkingFileAnalyzer();
+        $analyzer->setBasePath($project);
+        $analyzer->setPaths(['app', 'gone']);
+        $analyzer->analyze();
+
+        $clone = clone $analyzer;
+
+        $this->assertSame([], $clone->missingPaths());
+        $this->assertSame([], $clone->unreadablePaths());
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+        $this->assertSame([$project . '/app/Providers'], $analyzer->unreadablePaths());
+
+        // The clone's own walk records again, once per directory.
+        $clone->analyze();
+
+        $this->assertSame(['gone'], $clone->missingPaths());
+        $this->assertSame([$project . '/app/Providers'], $clone->unreadablePaths());
+    }
+
+    public function testANestedAnalyzeThatWalksReplacesTheOuterRunsRecords(): void
+    {
+        $analyzer = new SwitchableWalkFileAnalyzer();
+        $analyzer->setBasePath($this->unreadableProject());
+        $analyzer->setPaths(['gone']);
+        $analyzer->nestOnce = true;
+        $analyzer->nestedWalks = true;
+        $analyzer->nestedPaths = ['app'];
+
+        $analyzer->analyze();
+
+        $this->assertSame(1, $analyzer->nestedRuns);
+        $this->assertSame([], $analyzer->missingPaths());
+    }
+
+    /**
+     * An analyzer whose last analyze() walked and recorded a missing entry.
+     */
+    private function gappedSwitchableAnalyzer(): SwitchableWalkFileAnalyzer
+    {
+        $analyzer = new SwitchableWalkFileAnalyzer();
+        $analyzer->setBasePath($this->unreadableProject());
+        $analyzer->setPaths(['gone']);
+        $analyzer->analyze();
+
+        $this->assertSame(['gone'], $analyzer->missingPaths());
+
+        return $analyzer;
     }
 
     /**
@@ -8519,5 +8853,96 @@ class ProductionOnlyFileAnalyzer extends ConcreteFileAnalyzer
     public function shouldRun(): bool
     {
         return $this->isRelevantForCurrentEnvironment();
+    }
+}
+
+// Overrides both protected gap getters, keeping them protected, as a subclass
+// written before the public RecordsPathGapsInterface pair existed would.
+class GapOverridingFileAnalyzer extends WalkingFileAnalyzer
+{
+    /**
+     * @return list<string>
+     */
+    protected function getUnreadablePaths(): array
+    {
+        return ['overridden-unreadable'];
+    }
+
+    /**
+     * @return list<string>
+     */
+    protected function getMissingPaths(): array
+    {
+        return ['overridden-missing'];
+    }
+}
+
+// Walks, skips the walk, declines to run or throws on demand, and can run one
+// analyze() nested inside its own runAnalysis(), so a test can tell which
+// analyze() calls reset the path-gap records.
+class SwitchableWalkFileAnalyzer extends ConcreteFileAnalyzer
+{
+    public bool $walk = true;
+
+    public bool $run = true;
+
+    public bool $walkInShouldRun = false;
+
+    public bool $throw = false;
+
+    public bool $throwAfterWalk = false;
+
+    public bool $failAfterWalk = false;
+
+    public bool $nestOnce = false;
+
+    public bool $nestedWalks = false;
+
+    /** @var list<string>|null */
+    public ?array $nestedPaths = null;
+
+    public int $nestedRuns = 0;
+
+    public function shouldRun(): bool
+    {
+        if ($this->walkInShouldRun) {
+            return $this->getPhpFiles() !== [];
+        }
+
+        return $this->run;
+    }
+
+    protected function runAnalysis(): ResultInterface
+    {
+        if ($this->throw) {
+            throw new \RuntimeException('failed before the walk');
+        }
+
+        if ($this->walk) {
+            $this->getPhpFiles();
+        }
+
+        if ($this->throwAfterWalk) {
+            throw new \RuntimeException('failed after the walk');
+        }
+
+        if ($this->nestOnce) {
+            $this->nestOnce = false;
+            $this->walk = $this->nestedWalks;
+
+            if ($this->nestedPaths !== null) {
+                $this->setPaths($this->nestedPaths);
+            }
+
+            $this->nestedRuns++;
+            $this->analyze();
+            $this->walk = true;
+        }
+
+        if ($this->failAfterWalk) {
+            return $this->failed('failed after the walk');
+        }
+
+        return $this->passed('done');
     }
 }

@@ -7,6 +7,7 @@ namespace ShieldCI\AnalyzersCore\Abstracts;
 use RecursiveCallbackFilterIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ShieldCI\AnalyzersCore\Contracts\RecordsPathGapsInterface;
 use ShieldCI\AnalyzersCore\Support\PathHelper;
 use ShieldCI\AnalyzersCore\Support\QuietProbe;
 use SplFileInfo;
@@ -15,7 +16,7 @@ use SplFileInfo;
  * Base class for analyzers that scan files.
  * Provides file filtering and iteration utilities.
  */
-abstract class AbstractFileAnalyzer extends AbstractAnalyzer
+abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsPathGapsInterface
 {
     /**
      * The ASCII characters a canonical singleton normalises to, each mapped
@@ -1930,6 +1931,39 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
     }
 
     /**
+     * Clear the path-gap records, so they describe this analyze() even when it
+     * is skipped without walking, fails before its walk, or never walks (#149).
+     *
+     * The walk in getFilesToAnalyze() still resets them itself, so a walk
+     * called outside analyze(), from shouldRun(), or from an analyze() nested
+     * inside runAnalysis() records too.
+     */
+    protected function beginAnalyzeRun(): void
+    {
+        parent::beginAnalyzeRun();
+
+        $this->clearPathGaps();
+    }
+
+    /**
+     * A clone has not walked: it starts with empty path-gap records rather
+     * than the original's (#149).
+     */
+    public function __clone()
+    {
+        parent::__clone();
+
+        $this->clearPathGaps();
+    }
+
+    private function clearPathGaps(): void
+    {
+        $this->unreadablePaths = [];
+        $this->unreadableKeys = [];
+        $this->missingPaths = [];
+    }
+
+    /**
      * Directories the latest getFilesToAnalyze() walk skipped as unreadable.
      *
      * Spelled like the pathnames of the files the walk yields (so relative when
@@ -1937,17 +1971,34 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * in which the exclude patterns would drop every PHP file is skipped
      * silently.
      *
-     * The record resets when a walk starts, so on a cached instance it never carries a
-     * directory fixed since the last run - but it also describes only that walk:
+     * The record resets when a walk starts, when analyze() starts
+     * (beginAnalyzeRun()) and on clone, so on a cached instance it never
+     * carries a directory fixed since the last run, and an analyze() skipped
+     * without walking, failing before its walk, or never walking leaves it
+     * empty - but it also describes only that walk:
      * read it after the walk you care about, and know that a walk abandoned
      * part-way has recorded only the directories it reached. Subclasses that
-     * replace getFilesToAnalyze() record nothing here.
+     * replace getFilesToAnalyze() record nothing here. Runners read it
+     * through unreadablePaths().
      *
      * @return list<string>
      */
     protected function getUnreadablePaths(): array
     {
         return $this->unreadablePaths;
+    }
+
+    /**
+     * The getUnreadablePaths() record, for a runner (#149).
+     *
+     * Reads through the protected getter, so a subclass that overrides it is
+     * answered here too.
+     *
+     * @return list<string>
+     */
+    public function unreadablePaths(): array
+    {
+        return $this->getUnreadablePaths();
     }
 
     /**
@@ -1974,17 +2025,34 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer
      * is recorded here too: every stat answers false for it, so it cannot be
      * told apart from one that is missing (#106).
      *
-     * The record resets when a walk starts, so on a cached instance it never
-     * carries an entry created since the last run - but it also describes
-     * only that walk: read it after the walk you care about, and know that a
-     * walk abandoned part-way has recorded only the entries it reached.
+     * The record resets when a walk starts, when analyze() starts
+     * (beginAnalyzeRun()) and on clone, so on a cached instance it never
+     * carries an entry created since the last run, and an analyze() skipped
+     * without walking, failing before its walk, or never walking leaves it
+     * empty - but it also describes only that walk: read it after the walk
+     * you care about, and know that a walk abandoned part-way has recorded
+     * only the entries it reached.
      * Subclasses that replace getFilesToAnalyze() record nothing here.
+     * Runners read it through missingPaths().
      *
      * @return list<string>
      */
     protected function getMissingPaths(): array
     {
         return $this->missingPaths;
+    }
+
+    /**
+     * The getMissingPaths() record, for a runner (#149).
+     *
+     * Reads through the protected getter, so a subclass that overrides it is
+     * answered here too.
+     *
+     * @return list<string>
+     */
+    public function missingPaths(): array
+    {
+        return $this->getMissingPaths();
     }
 
     /**

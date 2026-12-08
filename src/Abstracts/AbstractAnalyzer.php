@@ -140,6 +140,14 @@ abstract class AbstractAnalyzer implements AnalyzerInterface
      */
     final public function analyze(): ResultInterface
     {
+        // Before shouldRun(), so a run that is skipped still starts clean; only
+        // the outermost run, so an analyze() nested inside runAnalysis() does
+        // not reset the outer run's state here (it may still replace it by
+        // doing work of its own, such as walking files).
+        if ($this->runDepth === 0) {
+            $this->beginAnalyzeRun();
+        }
+
         if (! $this->shouldRun()) {
             // getSkipReason() is on AnalyzerInterface and implemented below, so it is
             // always callable here — the old method_exists() guard was unreachable.
@@ -180,6 +188,21 @@ abstract class AbstractAnalyzer implements AnalyzerInterface
                 $this->clearSnippetFiles();
             }
         }
+    }
+
+    /**
+     * Called once at the start of each outermost analyze(), before shouldRun().
+     *
+     * A place to reset state that describes a single run, so a run that is
+     * skipped, or fails or ends before reaching the code that would refill it,
+     * does not leave the previous run's state behind. Not called for an
+     * analyze() nested inside runAnalysis() - though work the nested run does
+     * may still replace that state - nor for anything called outside analyze().
+     * Does nothing here; a subclass that overrides it must call
+     * parent::beginAnalyzeRun().
+     */
+    protected function beginAnalyzeRun(): void
+    {
     }
 
     public function getMetadata(): AnalyzerMetadata
