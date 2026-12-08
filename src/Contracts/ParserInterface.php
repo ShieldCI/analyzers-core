@@ -63,6 +63,13 @@ interface ParserInterface
      * Must not throw on a name that parses but would not compile, such as a second import
      * reusing an alias: that name is ignored (the first import wins) and the rest resolves.
      *
+     * By default, returns a resolved copy and leaves $ast unchanged. With
+     * `['replaceNodes' => false]`, annotates the nodes of $ast in place (the `resolvedName`
+     * attribute, the `namespacedName` property) and returns them. In both modes an
+     * unqualified function or constant name inside a namespace that no `use function` or
+     * `use const` imports stays a plain Name with no `resolvedName`, since PHP may fall back
+     * to the global one at run time.
+     *
      * @param  array<Node>  $ast
      * @param  array<string, bool>  $options  Options passed to NameResolver
      * @return array<Node>

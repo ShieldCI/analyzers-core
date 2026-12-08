@@ -1046,6 +1046,147 @@ PHP;
         $this->assertSame('Foo\Bar', $resolvedName->toString());
     }
 
+    /**
+     * The New_ node of a tree parsed from "namespace App; use Foo\Bar; new Bar();".
+     *
+     * @param  array<\PhpParser\Node>  $ast
+     */
+    private function onlyNew(array $ast): Expr\New_
+    {
+        $newNodes = $this->parser->findNodes($ast, Expr\New_::class);
+        $this->assertCount(1, $newNodes);
+        $this->assertInstanceOf(Expr\New_::class, $newNodes[0]);
+
+        return $newNodes[0];
+    }
+
+    public function testResolveNamesDoesNotRewriteTheTreeParseFileCached(): void
+    {
+        $file = $this->testDir . '/Imports.php';
+        file_put_contents($file, "<?php\nnamespace App;\n\nuse Foo\\Bar;\n\nnew Bar();\n");
+
+        $resolved = $this->parser->resolveNames($this->parser->parseFile($file));
+
+        // The returned tree is resolved, as it always was.
+        $resolvedClass = $this->onlyNew($resolved)->class;
+        $this->assertInstanceOf(\PhpParser\Node\Name\FullyQualified::class, $resolvedClass);
+        $this->assertSame('Foo\Bar', $resolvedClass->toString());
+
+        // The next analyzer to parse the file still sees the name as it was written.
+        $cachedClass = $this->onlyNew($this->parser->parseFile($file))->class;
+        $this->assertInstanceOf(\PhpParser\Node\Name::class, $cachedClass);
+        $this->assertNotInstanceOf(\PhpParser\Node\Name\FullyQualified::class, $cachedClass);
+        $this->assertSame('Bar', $cachedClass->toString());
+    }
+
+    public function testResolveNamesDoesNotRewriteTheCallersTree(): void
+    {
+        $ast = $this->parser->parseCode("<?php\nnamespace App;\n\nuse Foo\\Bar;\n\nnew Bar();\n");
+        $before = serialize($ast);
+
+        $resolved = $this->parser->resolveNames($ast);
+
+        $this->assertSame($before, serialize($ast));
+        $this->assertNotSame($ast[0], $resolved[0]);
+
+        $resolvedClass = $this->onlyNew($resolved)->class;
+        $this->assertInstanceOf(\PhpParser\Node\Name\FullyQualified::class, $resolvedClass);
+        $this->assertSame('Foo\Bar', $resolvedClass->toString());
+    }
+
+    public function testResolveNamesLeavesFunctionConstantAndSpecialNamesUnqualified(): void
+    {
+        // What the resolveNames() docblock and README promise about the names it does not resolve.
+        $code = "<?php\nnamespace App;\nclass C { function f() { return [strlen('x'), FOO, new self()]; } }\n";
+
+        foreach ([[], ['replaceNodes' => false]] as $options) {
+            $names = [];
+            foreach ($this->parser->findNodes($this->parser->resolveNames($this->parser->parseCode($code), $options), \PhpParser\Node\Name::class) as $name) {
+                $this->assertInstanceOf(\PhpParser\Node\Name::class, $name);
+                $names[$name->toString()] = $name;
+            }
+
+            foreach (['strlen' => 'App\strlen', 'FOO' => 'App\FOO'] as $written => $namespaced) {
+                $this->assertNotInstanceOf(\PhpParser\Node\Name\FullyQualified::class, $names[$written]);
+                $this->assertNull($names[$written]->getAttribute('resolvedName'));
+                $namespacedName = $names[$written]->getAttribute('namespacedName');
+                $this->assertInstanceOf(\PhpParser\Node\Name::class, $namespacedName);
+                $this->assertSame($namespaced, $namespacedName->toString());
+            }
+
+            $this->assertNotInstanceOf(\PhpParser\Node\Name\FullyQualified::class, $names['self']);
+            $resolvedSelf = $names['self']->getAttribute('resolvedName');
+            if ($options === []) {
+                $this->assertNull($resolvedSelf);
+            } else {
+                $this->assertInstanceOf(\PhpParser\Node\Name::class, $resolvedSelf);
+                $this->assertSame('self', $resolvedSelf->toString());
+            }
+        }
+    }
+
+    public function testResolveNamesCopyKeepsParentLinksInsideTheCopy(): void
+    {
+        $ast = $this->parser->parseCode("<?php\nnamespace App;\nuse Foo\\Bar;\nfunction f() { return new Bar(); }\n");
+        (new \PhpParser\NodeTraverser(new \PhpParser\NodeVisitor\ParentConnectingVisitor()))->traverse($ast);
+
+        $resolved = $this->parser->resolveNames($ast);
+
+        $new = (new \PhpParser\NodeFinder())->findFirstInstanceOf($resolved, Expr\New_::class);
+        $this->assertInstanceOf(Expr\New_::class, $new);
+        $this->assertFalse($new->hasAttribute('origNode'));
+
+        $top = $new;
+        while (($parent = $top->getAttribute('parent')) instanceof \PhpParser\Node) {
+            $top = $parent;
+        }
+        $this->assertSame($resolved[0], $top);
+    }
+
+    public function testResolveNamesCopyDoesNotCarryTheOriginalTree(): void
+    {
+        $code = "<?php\nnamespace App;\nuse Foo\\Bar;\n";
+        for ($i = 0; $i < 50; $i++) {
+            $code .= "function f{$i}(Bar \$b) { return new Bar(strlen('x'), \$b); }\n";
+        }
+        $ast = $this->parser->parseCode($code);
+        $original = strlen((string) json_encode($ast));
+
+        $resolved = $this->parser->resolveNames($ast);
+
+        $this->assertCount(0, array_filter(
+            $this->parser->findNodes($resolved, \PhpParser\Node::class),
+            static fn (\PhpParser\Node $node): bool => $node->hasAttribute('origNode'),
+        ));
+        // Resolving lengthens names a little; carrying the original along would double it.
+        $this->assertLessThan($original * 1.2, strlen((string) json_encode($resolved)));
+    }
+
+    public function testResolveNamesWithReplaceNodesFalseWritesAttributesOntoTheCallersNodes(): void
+    {
+        // Consumers call resolveNames($ast, ['replaceNodes' => false]) without using the
+        // return value and read the attributes off their own tree. Cloning here would
+        // silently leave every one of those reads null.
+        $ast = $this->parser->parseCode("<?php\nnamespace App;\n\nuse Foo\\Bar;\n\nclass Baz {}\n\nnew Bar();\n");
+
+        $resolved = $this->parser->resolveNames($ast, ['replaceNodes' => false]);
+
+        $this->assertSame($ast[0], $resolved[0]);
+
+        $class = $this->onlyNew($ast)->class;
+        $this->assertInstanceOf(\PhpParser\Node\Name::class, $class);
+        $this->assertSame('Bar', $class->toString());
+        $resolvedName = $class->getAttribute('resolvedName');
+        $this->assertInstanceOf(\PhpParser\Node\Name\FullyQualified::class, $resolvedName);
+        $this->assertSame('Foo\Bar', $resolvedName->toString());
+
+        $classes = $this->parser->findNodes($ast, Stmt\Class_::class);
+        $this->assertCount(1, $classes);
+        $this->assertInstanceOf(Stmt\Class_::class, $classes[0]);
+        $this->assertInstanceOf(\PhpParser\Node\Name::class, $classes[0]->namespacedName);
+        $this->assertSame('App\Baz', $classes[0]->namespacedName->toString());
+    }
+
     public function testCollectStringLinesReturnsEmptyForCodeWithNoStrings(): void
     {
         $ast = $this->parser->parseCode('<?php $x = Auth::user()->name;');
@@ -1308,6 +1449,123 @@ PHP;
         $failures = $parser->failures();
         $this->assertCount(1, $failures);
         $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+    }
+
+    /**
+     * Code whose grammar is fine but that PHP refuses to compile. token_get_all() with
+     * TOKEN_PARSE stops before the compile pass, so it accepts all three; php-parser raises
+     * the same error PHP does at compile time.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function codeThatParsesButDoesNotCompile(): array
+    {
+        return [
+            'empty array element' => ["<?php\n\$a = ['auth', , 'verified'];\n"],
+            'reserved class name' => ["<?php\nclass self {}\n"],
+            'reserved class name, any case' => ["<?php\nclass Parent {}\n"],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('codeThatParsesButDoesNotCompile')]
+    public function testCodeThatDoesNotCompileIsASyntaxError(string $code): void
+    {
+        $this->parser->parseCode($code, '/app/Broken.php');
+
+        $failures = $this->parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('codeThatParsesButDoesNotCompile')]
+    public function testCodeThatDoesNotCompileIsASyntaxErrorToAPinnedParserToo(string $code): void
+    {
+        $parser = new AstParser((new ParserFactory())->createForVersion(PhpVersion::fromString('8.0')));
+
+        $parser->parseCode($code, '/app/Broken.php');
+
+        $failures = $parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+    }
+
+    public function testPinnedParserRejectsNewSyntaxInAFileWithACompileErrorElsewhere(): void
+    {
+        // The pinned parser stops at the enum on line 2, which is valid. The file is broken
+        // because of line 3, so the failure must point there, not at the valid line.
+        $parser = new AstParser((new ParserFactory())->createForVersion(PhpVersion::fromString('8.0')));
+
+        $parser->parseCode("<?php\nenum E { case A; }\n\$a = [1, , 2];\n", '/app/x.php');
+
+        $failures = $parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+        $this->assertSame(3, $failures[0]->line);
+        $this->assertSame('Cannot use empty array elements in arrays', $failures[0]->message);
+    }
+
+    public function testPinnedParserRejectsNewSyntaxInAFileWithAGrammarErrorElsewhere(): void
+    {
+        // The runtime rejects this file too, but for line 4, not the valid enum on line 2.
+        $parser = new AstParser((new ParserFactory())->createForVersion(PhpVersion::fromString('8.0')));
+
+        $parser->parseCode("<?php\nenum E { case A; }\n\$a = 1\n\$b = 2;\n", '/app/x.php');
+
+        $failures = $parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+        $this->assertSame(4, $failures[0]->line);
+        $this->assertSame('Syntax error, unexpected T_VARIABLE', $failures[0]->message);
+    }
+
+    public function testTheHostParsersLineIsTranslatedWhenItIsTheOneReported(): void
+    {
+        $parser = new AstParser((new ParserFactory())->createForVersion(PhpVersion::fromString('8.0')));
+        $seen = [];
+
+        $parser->parseCode(
+            "<?php\nenum E { case A; }\n\$a = [1, , 2];\n",
+            '/app/x.blade.php',
+            static function (int $line) use (&$seen): int {
+                $seen[] = $line;
+
+                return $line + 100;
+            },
+        );
+
+        $failures = $parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame([3], $seen);
+        $this->assertSame(103, $failures[0]->line);
+    }
+
+    public function testAMissingSemicolonIsStillASyntaxError(): void
+    {
+        $this->parser->parseCode("<?php\n\$a = 1\n\$b = 2;\n", '/app/Broken.php');
+
+        $failures = $this->parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+    }
+
+    public function testNewSyntaxThePinnedParserReportsWithoutTheSyntaxErrorPrefixIsStillUnsupported(): void
+    {
+        // A parser pinned to 8.0 rejects asymmetric visibility (PHP 8.4) with "Multiple
+        // access type modifiers are not allowed" -- the wording of a semantic check, not of
+        // a grammar error. Telling the causes apart by message would call this file broken.
+        // Asymmetric visibility is itself new in 8.4, so an older runtime rejects it too and
+        // it is a genuine syntax error there: the classification is relative to the runtime.
+        $parser = new AstParser((new ParserFactory())->createForVersion(PhpVersion::fromString('8.0')));
+
+        $parser->parseCode("<?php\nclass A\n{\n    public private(set) int \$x = 1;\n}\n", '/app/A.php');
+
+        $failures = $parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame('Multiple access type modifiers are not allowed', $failures[0]->message);
+        $this->assertSame(
+            PHP_VERSION_ID >= 80400 ? ParseFailureCause::UnsupportedSyntax : ParseFailureCause::SyntaxError,
+            $failures[0]->cause,
+        );
     }
 
     public function testRecordsAFailureWithNoPathWhenParseCodeIsGivenNoOrigin(): void

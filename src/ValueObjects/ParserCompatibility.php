@@ -8,8 +8,8 @@ namespace ShieldCI\AnalyzersCore\ValueObjects;
  * Whether the parser this package reaches for by default understands the PHP it is running on.
  *
  * AstParser defaults to the newest version the installed nikic/php-parser supports, and
- * classify() asks the running PHP for a second opinion, so a parser older than the runtime
- * never throws and never returns an error. Every file using current syntax quietly becomes a
+ * classify() asks the running PHP first and php-parser targeting that PHP second, so a parser
+ * older than the runtime never throws and never returns an error. Every file using current syntax quietly becomes a
  * ParseFailure with cause UnsupportedSyntax instead of an AST, and a whole project can pass
  * through the suite and be reported clean because nothing in it was ever read. This is that
  * condition as a fact, before anyone decides what to say about it.
@@ -76,8 +76,8 @@ final class ParserCompatibility
      * Equal versions are supported: the parser having caught up exactly is the normal healthy
      * state, not a near miss. A parser *newer* than the runtime is supported too -- it
      * understands syntax this PHP would reject, which costs nothing, because a file using that
-     * syntax is rejected by the runtime's own second opinion in AstParser::classify() and
-     * reported as the genuine syntax error it is for this user.
+     * syntax is rejected by the runtime itself, the first check AstParser::classify() makes,
+     * and reported as the genuine syntax error it is for this user.
      *
      * Necessary but not sufficient, and the gap is worth naming. php-parser documents
      * getNewestSupported() as "the newest PHP version supported by this library. Support for
