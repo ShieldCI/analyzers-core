@@ -241,12 +241,22 @@ $staticCalls = $parser->findStaticCalls($ast, 'DB', 'raw');
 // Find nodes of specific type
 $classes = $parser->findNodes($ast, \PhpParser\Node\Stmt\Class_::class);
 
-// Resolve fully-qualified class names with NameResolver
-// After this, use $node->getAttribute('resolvedName') on Name nodes to get FQCNs
+// Resolve fully-qualified class names with NameResolver.
+// By default this returns a resolved copy: its class names are replaced with
+// Name\FullyQualified nodes, so read the FQCN with toString() on the returned tree.
+// $ast itself (and the tree parseFile() cached) is left exactly as written.
 $resolvedAst = $parser->resolveNames($ast);
 
-// With options — preserve original Name nodes, set only the 'resolvedName' attribute
-$resolvedAst = $parser->resolveNames($ast, ['replaceNodes' => false]);
+// With replaceNodes => false, the names are kept as written and the nodes of $ast
+// itself are annotated in place: a 'resolvedName' attribute on each resolved Name node
+// and a namespacedName property on each declaration. The return value is those same nodes.
+//
+// In both modes an unqualified function or constant name inside a namespace that no
+// `use function` / `use const` imports (strlen(), FOO) stays a plain Name with no 'resolvedName' -- PHP falls back to the global one at
+// run time -- and carries its namespaced reading in a 'namespacedName' attribute instead.
+// self, parent and static also stay plain Names; with replaceNodes => false their
+// 'resolvedName' is the special name itself.
+$parser->resolveNames($ast, ['replaceNodes' => false]);
 $fqcn = $someNameNode->getAttribute('resolvedName')?->toString(); // e.g. 'Illuminate\Database\Eloquent\Model'
 ```
 

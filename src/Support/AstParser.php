@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\AnalyzersCore\Support;
 
-use PhpParser\{Error, ErrorHandler, NameContext, Node, NodeFinder, NodeTraverser, Parser, ParserFactory, PhpVersion};
+use PhpParser\{Error, ErrorHandler, NameContext, Node, NodeFinder, NodeTraverser, NodeVisitorAbstract, Parser, ParserFactory, PhpVersion};
 use PhpParser\Node\{Expr, Stmt};
 use PhpParser\NodeVisitor\NameResolver;
 use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
@@ -67,6 +67,11 @@ class AstParser implements RecordingParserInterface
      * makes a recovering call of its own.
      */
     private int $recoveringDepth = 0;
+
+    /**
+     * A parser for the running PHP, built on the first failure classify() has to settle.
+     */
+    private ?Parser $hostParser = null;
 
     /**
      * @param  Parser|null  $parser  Defaults to the newest version the installed parser
@@ -290,6 +295,10 @@ class AstParser implements RecordingParserInterface
             // recording it would report a failure for every empty source file.
             return $ast ?? [];
         } catch (Error $e) {
+            // Classified first: when the code turns out not to compile, the error worth
+            // reporting may be a different one from $e (see classify()).
+            [$cause, $e] = $this->classify($code, $e);
+
             // getStartLine() is -1 when the parser has no line for the error, and a
             // translator is caller-supplied code whose return is a claim rather than a
             // fact, so the result is normalised once, after both have had their say.
@@ -308,7 +317,7 @@ class AstParser implements RecordingParserInterface
                 $origin,
                 $line > 0 ? $line : null,
                 $e->getRawMessage(),
-                $this->classify($code),
+                $cause,
             ));
 
             return [];
@@ -455,21 +464,53 @@ class AstParser implements RecordingParserInterface
     /**
      * Separate broken code from code the pinned parser has not caught up with.
      *
-     * The running PHP is the second opinion. token_get_all() with TOKEN_PARSE runs the
-     * real compiler front end and throws on invalid syntax, so code it accepts while the
-     * pinned parser rejects it is, by elimination, valid syntax the parser does not
-     * implement — which is what a PHP runtime newer than the pinned parser looks like.
+     * The running PHP is the first opinion. token_get_all() with TOKEN_PARSE runs the real
+     * parser front end and throws on invalid syntax, so code it rejects is broken whatever
+     * php-parser thinks of it.
      *
-     * It tokenises and parses only: nothing here executes or autoloads the code, and the
-     * token array is discarded immediately rather than retained.
+     * Code it accepts is not yet known to be valid: TOKEN_PARSE builds the AST but skips
+     * the compile pass, so it lets through what PHP rejects only when compiling -- an empty
+     * array element, a class named `self` (#169). php-parser checks many of those itself,
+     * so its error on such a file is the compile error PHP would raise, not a gap in its
+     * grammar.
+     *
+     * The second opinion is therefore php-parser itself, targeting the running PHP instead
+     * of whatever version the injected parser was pinned to. If it accepts the code, the
+     * pinned parser was simply too old for it: UnsupportedSyntax. If it also rejects it, the
+     * file does not compile on this runtime: SyntaxError. The message is never inspected.
+     * php-parser words grammar and semantic errors alike, and an old target reports some
+     * newer syntax in a semantic check's words -- a parser pinned to 8.0 rejects
+     * `public private(set)` with "Multiple access type modifiers are not allowed" -- so no
+     * allowlist of messages could separate the two.
+     *
+     * That second opinion is only sound when the installed php-parser understands the
+     * running PHP (compatibility()). Where it does not, a host-version parser rejects the
+     * runtime's newest syntax as readily as broken code, and the two cannot be told apart;
+     * such a failure stays UnsupportedSyntax, whose advice -- update nikic/php-parser -- is
+     * already the right first step on that install.
+     *
+     * Returned with the cause is the error to report. Whenever the file is broken, that is
+     * the host-version parser's error if it has one, whether the runtime or the host parser
+     * itself found the file broken: a pinned parser stops at the first construct it cannot
+     * read, which may be valid newer syntax on a line before the real fault, so its message
+     * and line would point the user at code that is fine. Otherwise -- the host parser
+     * accepted the file, or the file is only unsupported -- it is $error, the pinned
+     * parser's own. The host parser therefore runs on every failure, even when the runtime
+     * has already settled the cause; a failed parse is the rare path, and the parser is
+     * built once and kept.
+     *
+     * Nothing here executes or autoloads the code, and the token array and AST are
+     * discarded immediately rather than retained.
      *
      * The classification is relative to the runtime doing the parsing. A file using syntax
      * *newer* than the running PHP is rejected by both and reported as a genuine syntax
      * error. That is the right answer for the user — if their own PHP cannot parse it,
      * their application cannot run it — but it means the two causes are not absolute
      * properties of the file.
+     *
+     * @return array{ParseFailureCause, Error}
      */
-    private function classify(string $code): ParseFailureCause
+    private function classify(string $code, Error $error): array
     {
         try {
             // Only the throw matters here, not the tokens. The result is still compared
@@ -481,9 +522,33 @@ class AstParser implements RecordingParserInterface
             $acceptedByRuntime = false;
         }
 
-        return $acceptedByRuntime
-            ? ParseFailureCause::UnsupportedSyntax
-            : ParseFailureCause::SyntaxError;
+        $hostError = $this->hostParserError($code);
+
+        if (! $acceptedByRuntime) {
+            return [ParseFailureCause::SyntaxError, $hostError ?? $error];
+        }
+
+        if ($hostError !== null && self::compatibility()->isSupported()) {
+            return [ParseFailureCause::SyntaxError, $hostError];
+        }
+
+        return [ParseFailureCause::UnsupportedSyntax, $error];
+    }
+
+    /**
+     * What php-parser, targeting the running PHP, rejects $code with, or null if it accepts it.
+     */
+    private function hostParserError(string $code): ?Error
+    {
+        $this->hostParser ??= (new ParserFactory())->createForHostVersion();
+
+        try {
+            $this->hostParser->parse($code);
+        } catch (Error $e) {
+            return $e;
+        }
+
+        return null;
     }
 
     /**
@@ -519,8 +584,19 @@ class AstParser implements RecordingParserInterface
     /**
      * Traverse AST with NameResolver to resolve fully qualified class names.
      *
-     * After this, use `$node->getAttribute('resolvedName')` to get FQCNs
-     * on Name nodes (class references, function calls, etc.).
+     * By default the returned tree holds a Name\FullyQualified node in place of each class
+     * name as written; read the FQCN with `toString()` on the returned tree's nodes. Pass
+     * `['replaceNodes' => false]` to keep the names as written and read the FQCN from each
+     * Name node's `resolvedName` attribute instead.
+     *
+     * Not every Name is resolved. An unqualified function or constant name inside a namespace
+     * that no `use function` or `use const` imports (`strlen()`, `FOO`) is ambiguous until
+     * run time, when PHP falls back to the global one,
+     * so it stays a plain Name in both modes, with no `resolvedName`; its namespaced reading
+     * is in a `namespacedName` attribute. `self`, `parent` and `static` stay plain Names too:
+     * by default they are left as they are, and with `replaceNodes` false their
+     * `resolvedName` is the same special name. The name of a namespace statement and of a
+     * `use` item are declarations, left as written in both modes.
      *
      * Never throws. php-parser reports two things while resolving: an import whose alias is
      * already taken (`use A\Clock; use B\Clock;`, compared case-insensitively except for
@@ -533,16 +609,88 @@ class AstParser implements RecordingParserInterface
      * name after it would be left unresolved. Nothing is written to failures() either: that log
      * is for files that produced no AST, and this one did.
      *
+     * With `replaceNodes` true (NameResolver's default), Name nodes are replaced with resolved
+     * ones, so the traversal runs on a deep clone and the clone is returned: $ast itself is
+     * left as it was written. It may be a tree parseFile() cached and will hand to the next
+     * caller, which must still see how each name was spelled -- whether it was imported, and
+     * under which alias (#150).
+     *
+     * With `replaceNodes` false nothing is replaced, only added: `resolvedName` attributes and
+     * `namespacedName` properties are written onto the nodes of $ast itself, and the same
+     * nodes are returned. Callers rely on that and read the results off their own tree
+     * without using the return value, so this case is deliberately not cloned. The cached
+     * tree gains those annotations, but every node keeps its shape.
+     *
      * @param  array<Node>  $ast
      * @param  array<string, bool>  $options  Options passed to NameResolver (e.g., ['replaceNodes' => false])
      * @return array<Node>
      */
     public function resolveNames(array $ast, array $options = []): array
     {
+        // NameResolver's own reading of the option, so the two agree on an absent key.
+        if ($options['replaceNodes'] ?? true) {
+            $ast = $this->deepCopy($ast);
+        }
+
         $traverser = new NodeTraverser();
         $traverser->addVisitor(new NameResolver(new ErrorHandler\Collecting(), $options));
 
         return $traverser->traverse($ast);
+    }
+
+    /**
+     * A copy of $ast that shares none of its nodes with it.
+     *
+     * php-parser's CloningVisitor is not used: it links every copy to its original through an
+     * `origNode` attribute, so the copy would keep the whole original tree alive and carry it
+     * into every serialisation of the copy.
+     *
+     * Attributes are copied as they are, except that one holding a node of $ast is re-pointed
+     * at that node's copy. That keeps links a caller added before resolving -- `parent` from
+     * ParentConnectingVisitor, `previous`/`next` from NodeConnectingVisitor -- inside the
+     * copy, so walking up from a resolved node never leads back into the unresolved original.
+     * A node held in an attribute that is not itself a node of $ast, such as the
+     * `resolvedName` an earlier `replaceNodes` false call left behind, is shared as it is.
+     * A node held inside an array-valued attribute is not followed; php-parser sets none.
+     *
+     * @param  array<Node>  $ast
+     * @return array<Node>
+     */
+    private function deepCopy(array $ast): array
+    {
+        /** @var \SplObjectStorage<Node, Node> $copies */
+        $copies = new \SplObjectStorage();
+
+        $copier = new NodeTraverser();
+        $copier->addVisitor(new class ($copies) extends NodeVisitorAbstract {
+            /**
+             * @param  \SplObjectStorage<Node, Node>  $copies
+             */
+            public function __construct(private readonly \SplObjectStorage $copies)
+            {
+            }
+
+            public function enterNode(Node $node): Node
+            {
+                $copy = clone $node;
+                $this->copies[$node] = $copy;
+
+                return $copy;
+            }
+        });
+        $copy = $copier->traverse($ast);
+
+        foreach ($copies as $original) {
+            $nodeCopy = $copies[$original];
+
+            foreach ($nodeCopy->getAttributes() as $key => $value) {
+                if ($value instanceof Node && $copies->offsetExists($value)) {
+                    $nodeCopy->setAttribute($key, $copies[$value]);
+                }
+            }
+        }
+
+        return $copy;
     }
 
     /**
