@@ -135,19 +135,26 @@ class MessageHelper
      */
     private const RULE_VALUE = '/\G(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\1/Ai';
 
+    /** A ${NAME} placeholder naming an environment variable (docker compose, shell). */
+    private const ENV_PLACEHOLDER = '\$\{(?-i:[A-Z][A-Z0-9_]*+)\}';
+
     /**
      * The value after a secret key's separator, anchored at it. Named branches:
-     * keep (null/true/false/none/undefined/~, a ? or :name binding, var_dump's bool(...)
-     * and int(0)/int(1), a Symfony %env(NAME)% placeholder naming an environment
-     * variable, each as the whole value; a config lookup by key name; a call on a
-     * variable or no arguments), call (string literals inside a call), dump (var_dump's
-     * string(N) "..."), quoted (one quoted string, or a run of concatenated ones),
-     * escaped (a JSON-escaped string), list, object, plain.
+     * keep (null/true/false/none/undefined/~, a ? or :name binding, var_dump's bool(...),
+     * int(0)/int(1), array(N) and a short float(...), a Symfony %env(NAME)% or a ${NAME}
+     * placeholder naming an environment variable, each as the whole value; a config
+     * lookup by key name; a call on a variable or no arguments; a static call of a
+     * capitalised class with one short number, as in Str::random(60)), call
+     * (string literals inside a call), dump (var_dump's string(N) "..."), quoted (one
+     * quoted string, or a run of concatenated ones), escaped (a JSON-escaped string),
+     * list, object, plain.
      */
     private const KEYED_VALUE = '/\G(?:(?<keep>(?:null|true|false|none|undefined|~|\?|:\w++'
-        .'|bool\((?:true|false)\)|int\([01]\)|%env\((?:[a-z]++:)*+(?-i:[A-Z][A-Z0-9_]*+)\)%)(?=[\s"\',)\]}]|\z)'
+        .'|bool\((?:true|false)\)|int\([01]\)|array\(\d++\)|float\(-?\d{1,3}+(?:\.\d{1,3}+)?\)'
+        .'|%env\((?:[a-z]++:)*+(?-i:[A-Z][A-Z0-9_]*+)\)%|'.self::ENV_PLACEHOLDER.')(?=[\s"\',)\]}]|\z)'
         .'|(?:env|getenv|config|config::get)[ \t]*+\(|\$_(?:env|server)\['
-        .'|[a-z_\\\\][\w\\\\]*+(?:::\w++)?[ \t]*+\([ \t]*+[$)])'
+        .'|[a-z_\\\\][\w\\\\]*+(?:::\w++)?[ \t]*+\([ \t]*+[$)]'
+        .'|(?-i:[A-Z][A-Za-z]*+::[a-z][A-Za-z]*+)[ \t]*+\([ \t]*+\d{1,3}+[ \t]*+\))'
         .'|(?<call>[a-z_\\\\][\w\\\\]*+(?:::\w++)?[ \t]*+\([ \t]*+(?=["\'])[^)\r\n]*+\)?)'
         .'|(?<dump>string\(\d++\)[ \t]*+)(?<dumped>"(?:[^"\\\\\r\n]++|\\\\.)*+"?)'
         .'|(?<quoted>(?:"(?:[^"\\\\\r\n]++|\\\\.)*+"?|\'(?:[^\'\\\\\r\n]++|\\\\.)*+\'?)'
@@ -159,11 +166,15 @@ class MessageHelper
 
     /**
      * A PHP variable expression that ends the value: $name or Class::$name, then any
-     * ->name, ?->name, ['name'] or [N]. It is kept only when it reads as code (see
-     * isCodeVariable()), since a password may start with '$'. Names have no digits.
+     * ->name, ?->name, ['name'] or [N], or a call of a request or config lookup method
+     * with one quoted name (->input('password')), optionally followed by "?? null"
+     * (or true/false). It is kept only when it reads as code (see isCodeVariable()),
+     * since a password may start with '$'. Names have no digits.
      */
     private const VARIABLE_VALUE = '/\G(?:[a-z_\\\\][\w\\\\]*+::)?\$[a-z_]++'
-        .'(?:\??->[a-z_]++|\[(?:\'[a-z_]++\'|"[a-z_]++"|\d++)\])*+(?=[ \t]*+(?:[,;)\]}"\'\r\n]|\z))/Ai';
+        .'(?:\??->(?:(?:input|get|post|query|string|header|cookie|old|json|session|server)\((?:\'[a-z_.]++\'|"[a-z_.]++")\)|[a-z_]++)'
+        .'|\[(?:\'[a-z_]++\'|"[a-z_]++"|\d++)\])*+'
+        .'(?=[ \t]*+(?:\?\?[ \t]*+(?:null|true|false)(?!\w)[ \t]*+)?(?:[,;)\]}"\'\r\n]|\z))/Ai';
 
     /**
      * A secret word as a whole name or a whole word part of one ($token, $api_key,
@@ -203,18 +214,50 @@ class MessageHelper
     private const COLON_SYMBOL_NAME = '/\G(?-i:[A-Z]++(?:_[A-Z]++)++)(?<=_ACCESS_KEY|_API_KEY|_KEY_ID)(?=[\s,;)\]}"\']|\z)/A';
 
     /**
-     * A quoted value that reads as a message ({"token":"The token has expired."}): a
-     * capitalised word, three or more lower-case words, and a full stop before the
-     * closing quote, with no digits. It must also hold a verb (SENTENCE_VERB) and the
-     * secret word of its key ("The token has expired." under token), so a passphrase
-     * such as "Correct horse battery staple." or "My dog has fleas." is still
-     * redacted. Checked only for a quoted key with ':' or '=>', and not when another
-     * literal is concatenated to it ('The token has expired.' . 'abc123').
+     * A value that reads as a message ({"token":"The token has expired."}): a
+     * capitalised word or an acronym of up to five capitals, two or more lower-case
+     * words or short numbers, and an optional full stop, either quoted or (print_r's
+     * "[token] => The token has expired.") running to the end of the line. It must end
+     * the way a message does (SENTENCE_ENDING), hold a verb or a status word
+     * (SENTENCE_VERB) and name the secret word of its key ("CSRF token mismatch." under
+     * token), so a passphrase such as "Correct horse battery staple.", "My dog has
+     * fleas." or "Password is sunshine" is still redacted. A word with a digit in it is
+     * not a word here ("The password is hunter2."), and a number has at most three
+     * digits. Checked only for a
+     * quoted or bracketed key with ':' or '=>', and not when another literal is
+     * concatenated to it ('The token has expired.' . 'abc123').
      */
-    private const QUOTED_SENTENCE = '/\G(\\\\?["\'])[A-Z][a-z]*+(?:[ \t]++[a-z][a-z-]*+(?:\'[a-z]++)?,?){3,}+\.\1(?![ \t]*+\.)/A';
+    private const QUOTED_SENTENCE = '/\G(?:(\\\\?["\'])'.self::SENTENCE.'\1(?![ \t]*+\.)|'.self::SENTENCE.'(?=[ \t]*+(?:[\r\n]|\z)))/A';
 
-    /** A verb or negation that a message sentence holds. */
-    private const SENTENCE_VERB = '/\b(?:is|are|was|were|has|have|had|must|may|can|cannot|could|does|doesn|did|do|not|should|will|be)\b/';
+    /** The words of a message value; see QUOTED_SENTENCE. */
+    private const SENTENCE = '(?:[A-Z][a-z]*+|[A-Z]{2,5}+)(?:[ \t]++(?:[a-z][a-z-]*+(?:\'[a-z]++)?|\d{1,3}+),?){2,}+\.?';
+
+    /**
+     * How a message sentence ends: on a status word ("CSRF token mismatch.", "Your
+     * token has expired"), or with a full stop after four or more words ("The password
+     * field is required."). Matched against the sentence without its closing quote.
+     */
+    private const SENTENCE_ENDING = '/(?:\b'.self::STATUS_WORD.'\.?|\A\S++(?:[ \t]++\S++){3,}+(?<=\.))\z/';
+
+    /** A verb, negation or status word that a message sentence holds. */
+    private const SENTENCE_VERB = '/\b(?:'.self::VERB_WORD.'|'.self::STATUS_WORD.')\b/';
+
+    /** A verb or negation; see SENTENCE_VERB. */
+    private const VERB_WORD = '(?:is|are|was|were|has|have|had|must|may|can|cannot|could|does|doesn|did|do|not|should|will|be)';
+
+    /** A word that states an authentication or validation outcome. */
+    private const STATUS_WORD = '(?:unauthenticated|unauthori[sz]ed|forbidden|denied|expired|invalid|mismatch|revoked|rejected'
+        .'|required|incorrect|missing|failed)';
+
+    /**
+     * A quoted value that is exactly one of Laravel's own translation keys for a
+     * password or token ("validation.required", "auth.failed", "passwords.token"),
+     * closed by the same quote and followed by the end of the value.
+     */
+    private const TRANSLATION_KEY_VALUE = '/\G(\\\\?["\'])(?:validation\.(?:required|confirmed|current_password|password|string|min|max'
+        .'|size|between|regex|same|different|alpha|alpha_num|alpha_dash|ascii|email|filled|present|accepted|lowercase|uppercase)'
+        .'(?:\.(?:string|numeric|array|file|letters|mixed|numbers|symbols|uncompromised))?+'
+        .'|auth\.(?:failed|password|throttle)|passwords\.(?:reset|sent|throttled|token|user))\1(?=[ \t]*+(?:[,;)\]}]|\z))/A';
 
     /**
      * A list made only of Laravel translation keys (["validation.min.string"]), which
@@ -225,18 +268,52 @@ class MessageHelper
     private const TRANSLATION_KEY = '\\\\?["\'](?:validation|auth|passwords|pagination)(?:\.[a-z_]++)++\\\\?["\']';
 
     /**
-     * An Authorization value that is prose as a whole: a sentence that starts with a
-     * word that starts English sentences, not a scheme, followed by three or more plain
-     * words or short numbers ("This action is unauthorized.", "User 5 cannot update
-     * Post 3"), or an HTTP status code with an optional reason ("403 Forbidden"). Any
-     * other first word is a scheme, so "Custom abcdefghijkl was not accepted" is a
-     * credential followed by prose.
+     * An Authorization value that is prose as a whole:
+     * - a sentence that starts with a word that starts English sentences, not a scheme,
+     *   followed by three or more plain words, short numbers or e-mail addresses ("This
+     *   action is unauthorized.", "User 5 cannot update Post 3");
+     * - an HTTP status code, optionally after "HTTP", with an optional reason in
+     *   capitalised or status words ("403 Forbidden", "HTTP 403 forbidden");
+     * - a status word alone or before a bracketed code ("Unauthenticated.",
+     *   "Forbidden (403)");
+     * - a plain word (lower-case, or capitalised once, up to 16 letters) followed
+     *   directly by a verb or status word, then plain words ("Token has expired",
+     *   "Access denied for user admin@example.com"); a mixed-case token
+     *   ("qWeRtYuIoP is invalid") is a credential.
+     * Any other first word is a scheme, so "Custom abcdefghijkl was not accepted" is a
+     * credential followed by prose, and so is "Correct horse battery staple".
      */
     private const AUTHORIZATION_PROSE = '/\A(?:(?:the|this|that|these|those|an?|it|you|your|we|failed|error|user|invalid'
         .'|missing|no|not|unable|cannot|could|access|permission|request)[.,;:!?)]*+(?:[ \t]++'.self::AUTHORIZATION_WORD.'){3,}+'
-        .'|[1-5]\d\d(?:[ \t]++(?-i:[A-Z][a-z]++))*+)[ \t]*+\z/i';
+        .'|(?:http(?:\/\d(?:\.\d)?+)?+[ \t]++)?+[1-5]\d\d(?:[ \t]++(?:(?-i:[A-Z][a-z]++)|'.self::STATUS_WORD.'))*+'
+        .'|'.self::STATUS_WORD.'[.!]*+(?:[ \t]++\([1-5]\d\d\))?+'
+        .'|(?-i:[A-Z]?[a-z]{1,15}+)[ \t]++(?:'.self::VERB_WORD.'|'.self::STATUS_WORD.')[.,;:!?)]*+(?:[ \t]++'.self::AUTHORIZATION_WORD.')*+'
+        .')[ \t]*+\z/i';
 
-    private const AUTHORIZATION_WORD = '(?:(?-i:[A-Z]?[a-z]++)|\d{1,3}+)[.,;:!?)]*+';
+    private const AUTHORIZATION_WORD = '(?:[\w.+-]++@[\w-]++(?:\.[\w-]++)++|(?-i:[A-Z]?[a-z]++)|\d{1,3}+)[.,;:!?)]*+';
+
+    /**
+     * A PHP constant as the value in a PHP array ('password' => PASSWORD_DEFAULT):
+     * upper-case parts joined by '_', before the end of the entry. print_r prints a
+     * string value bare, so only a quoted key (not [password]) takes this.
+     */
+    private const PHP_CONSTANT = '/\G(?-i:[A-Z][A-Z0-9]*+(?:_[A-Z0-9]++)++)(?=[ \t]*+(?:[,;)\]\r\n]|\z))/A';
+
+    /**
+     * What follows print_r's "[token] => " when the value is empty: the separator has
+     * run on to the next line, which holds the next entry ("[user] => bob") or the ")"
+     * that closes the array.
+     */
+    private const PRINT_R_NEXT_ENTRY = '/\G(?:\[[^\[\]\r\n]++\][ \t]*+=>|\)[ \t]*+(?:[\r\n]|\z))/A';
+
+    /** A variable or $this property, for the floor: $apiKey, $this->apiKey (see isKeptFloorValue()). */
+    private const FLOOR_CODE_VARIABLE = '/\G\$(?:this->)?+(?<name>[a-z][A-Za-z_]*+)(?=[ \t]*+(?:[,;)\]}"\'\r\n]|\z))/A';
+
+    /** A whole value that is a ${NAME} placeholder. */
+    private const ENV_PLACEHOLDER_VALUE = '/\A'.self::ENV_PLACEHOLDER.'\z/';
+
+    /** A list item that holds no secret: a literal or a short number. */
+    private const LIST_LITERAL = '/\G(?:null|true|false|-?\d{1,5}+)(?![\w.])/Ai';
 
     /** A bare single-word key followed by a number of up to five digits is prose ("Token: 3 of 4"). */
     private const BARE_WORD_NUMBER = '/\G\d{1,5}+(?![\w.-])/A';
@@ -476,7 +553,8 @@ class MessageHelper
      * any of it still present, so every value of 4 bytes or more that the previous
      * release hid stays hidden, whatever the newer rules did to the text around it.
      * Values under 4 bytes ("bypass=1") and literals such as null are the documented
-     * exception: scrubbing them everywhere in the message would destroy prose.
+     * exception: scrubbing them everywhere in the message would destroy prose. So are
+     * the values isKeptFloorValue() reads, where they were captured, as prose or code.
      *
      * Returns null, so the message fails closed, when a pattern fails to run or when
      * the message holds more than FLOOR_VALUE_CAP distinct values.
@@ -488,18 +566,47 @@ class MessageHelper
         $values = [];
 
         foreach (self::PREVIOUS_RELEASE_PATTERNS as [$pattern, $group]) {
-            if (preg_match_all($pattern, $message, $matches) === false) {
+            if (preg_match_all($pattern, $message, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) === false) {
                 return null;
             }
 
-            foreach ($matches[$group] ?? [] as $value) {
-                if (strlen($value) >= 4 && ! in_array(strtolower($value), self::FLOOR_KEEP_WORDS, true)) {
+            foreach ($matches as $match) {
+                [$value, $at] = $match[$group];
+                $before = substr($message, $match[0][1], $at - $match[0][1]);
+
+                if (strlen($value) >= 4 && ! in_array(strtolower($value), self::FLOOR_KEEP_WORDS, true) && ! self::isKeptFloorValue($message, $before, $value, $at)) {
                     $values[$value] = $value;
                 }
             }
         }
 
         return count($values) > self::FLOOR_VALUE_CAP ? null : array_values($values);
+    }
+
+    /**
+     * Whether a value the previous release hid is, read where it was captured, one of
+     * the shapes the keyed rules keep and no secret takes:
+     * - the first word of a sentence after a spaced '=' ("password = This is wrong",
+     *   SPACED_EQUALS_PROSE), an article or demonstrative;
+     * - a ${NAME} placeholder ("password = ${DB_PASSWORD}"), upper-case and nothing else;
+     * - in the colon form only, a variable or $this property whose name starts lower-case
+     *   and is the key itself, in camelCase or snake_case ("api_key: $this->apiKey",
+     *   "Foo::make(api_key: $apiKey)"), so "password = $uperSecret", "token=$Token" and
+     *   "api_key: $uperApiKey" are still scrubbed.
+     * $before is the matched text in front of the value: the key and its separator.
+     */
+    private static function isKeptFloorValue(string $message, string $before, string $value, int $at): bool
+    {
+        if (preg_match('/[ \t]=[ \t]++\z/', $before) === 1 && preg_match(self::SPACED_EQUALS_PROSE, $message, $unused, 0, $at) === 1) {
+            return true;
+        }
+
+        if (preg_match(self::ENV_PLACEHOLDER_VALUE, $value) === 1) {
+            return true;
+        }
+
+        return preg_match('/:[ \t]*+\z/', $before) === 1 && preg_match(self::FLOOR_CODE_VARIABLE, $message, $variable, 0, $at) === 1
+            && $variable[0] === $value && strcasecmp(str_replace(['_', '-', '.'], '', $variable['name']), str_replace(['_', '-', '.'], '', rtrim($before, " \t:"))) === 0;
     }
 
     /**
@@ -661,7 +768,13 @@ class MessageHelper
     {
         // Each check below fails closed: a pattern that fails to run reads as "not
         // prose" or "not a rule", so the value goes on to be redacted.
-        if (self::isEmptyInEnclosingString($message, $offset, $open, $close)) {
+        if (self::isEmptyInEnclosingString($message, $start, $offset, $open, $close)) {
+            return null;
+        }
+
+        // print_r's "[token] => " with nothing after it, where the separator ran on to
+        // the next entry ("[user] => bob") or to the array's closing ")".
+        if (str_contains($sep, '=>') && strpbrk($sep, "\r\n") !== false && preg_match(self::PRINT_R_NEXT_ENTRY, $message, $unused, 0, $offset) === 1) {
             return null;
         }
 
@@ -682,8 +795,9 @@ class MessageHelper
             return null;
         }
 
-        // A message sentence under a quoted key ({"token":"The token has expired."}).
+        // A message sentence under a quoted or bracketed key ({"token":"CSRF token mismatch."}).
         if ($close !== '' && ! str_contains(str_replace('=>', '', $sep), '=') && preg_match(self::QUOTED_SENTENCE, $message, $sentence, 0, $offset) === 1
+            && preg_match(self::SENTENCE_ENDING, rtrim($sentence[0], '"\'\\')) === 1
             && preg_match(self::SENTENCE_VERB, $sentence[0]) === 1 && self::sentenceNamesKey($sentence[0], $key)) {
             return null;
         }
@@ -698,8 +812,15 @@ class MessageHelper
             return null;
         }
 
-        // A rule or cast is a non-secret only as a quoted value in the => or quoted-key form.
-        if ((str_contains($sep, '=>') || ($close !== '' && str_contains($sep, ':'))) && preg_match(self::RULE_VALUE, $message, $unused, 0, $offset) === 1) {
+        // A rule, cast or translation key is a non-secret only as a quoted value in the
+        // => or quoted-key form ('hashed', {"password":"validation.required"}).
+        if ((str_contains($sep, '=>') || ($close !== '' && str_contains($sep, ':')))
+            && (preg_match(self::RULE_VALUE, $message, $unused, 0, $offset) === 1 || preg_match(self::TRANSLATION_KEY_VALUE, $message, $unused, 0, $offset) === 1)) {
+            return null;
+        }
+
+        // A constant in a PHP array ('password' => PASSWORD_DEFAULT), not print_r's [password] => VALUE.
+        if (($open === '"' || $open === "'") && $close === $open && str_contains($sep, '=>') && preg_match(self::PHP_CONSTANT, $message, $unused, 0, $offset) === 1) {
             return null;
         }
 
@@ -734,11 +855,13 @@ class MessageHelper
             return self::redactBracketedValue($value['list'] ?? $value['object'], $close !== '');
         }
 
-        // Plain value. Inside a quoted string ("Cookie":"laravel_session=abc") or a
-        // brace ({password: x}) it stops at the character that closes that structure.
-        $stop = $open !== '' && $close === '' ? substr($open, -1) : (substr($message, max(0, $start - 1), min(1, $start)) === '{' ? '}' : '');
+        // Plain value. Inside a quoted string ("Cookie":"laravel_session=abc"), also a
+        // JSON-escaped one (\"token: abc\"), or a brace ({password: x}) it stops at what
+        // closes that structure.
+        $stop = $open !== '' && $close === '' ? (str_starts_with($open, '\\') ? $open : substr($open, -1)) : (substr($message, max(0, $start - 1), min(1, $start)) === '{' ? '}' : '');
         $plain = $value['plain'] ?? '';
-        $plain = $stop === '' ? $plain : substr($plain, 0, strcspn($plain, $stop));
+        $cut = $stop === '' ? false : strpos($plain, $stop);
+        $plain = $cut === false ? $plain : substr($plain, 0, $cut);
 
         return $plain === '' ? null : [strlen($plain), '***'];
     }
@@ -746,14 +869,21 @@ class MessageHelper
     /**
      * Whether a key that sits inside an enclosing quoted string ("token: " in
      * {"message":"token: "}) has no value: what follows its separator is that string's
-     * closing quote, then (after any whitespace, as in pretty-printed JSON) the end, a
-     * closing ) ] or }, or a , ; or : that is followed by another quoted string, an
-     * opening bracket or the end. A quote followed by anything else
-     * (PGPASSWORD="hunter2", "PGPASSWORD=" hunter2, 'password=';hunter2) may open a value.
+     * closing quote (after any escaped line break or tab written out, as in
+     * "Password:\n"), then (after any whitespace, as in pretty-printed JSON) the end, a
+     * closing ) ] or }, or a , ; or : that is followed by another quoted string (also a
+     * JSON-escaped one), an opening bracket or the end. In a list (the string follows
+     * '[' or ','), the next item may also be a literal or a short number
+     * (["token: ", 42]). A quote followed by anything else (PGPASSWORD="hunter2",
+     * "PGPASSWORD=" hunter2, 'password=';hunter2) may open a value.
      */
-    private static function isEmptyInEnclosingString(string $message, int $offset, string $open, string $close): bool
+    private static function isEmptyInEnclosingString(string $message, int $start, int $offset, string $open, string $close): bool
     {
         $quote = ltrim($open, '[');
+
+        while (in_array(substr($message, $offset, 2), ['\\n', '\\r', '\\t'], true)) {
+            $offset += 2;
+        }
 
         if ($close !== '' || $quote === '' || substr($message, $offset, strlen($quote)) !== $quote) {
             return false;
@@ -771,19 +901,31 @@ class MessageHelper
             return false;
         }
 
-        $after = substr($message, $at + 1 + strspn($message, " \t\r\n", $at + 1), 1);
+        $item = $at + 1 + strspn($message, " \t\r\n", $at + 1);
+        $after = substr($message, $item, 1);
+        // What precedes the opening quote, within a short window so a long run stays linear.
+        $inList = $next === ',' && in_array(substr(rtrim(substr($message, max(0, $start - 16), min(16, $start))).$open, -2, 1), ['[', ','], true);
 
-        return $after === '' || strpbrk($after, '"\'[{') !== false;
+        return $after === '' || strpbrk($after, '"\'[{') !== false || in_array(substr($message, $item, 2), ['\\"', "\\'"], true)
+            || ($inList && preg_match(self::LIST_LITERAL, $message, $unused, 0, $item) === 1);
     }
 
     /**
      * Whether a variable expression reads as code rather than a password that starts
      * with '$': it accesses a property ($this->apiKey, $user?->token), or one of its
-     * names refers to a secret ($token, self::$secret, $config['password']).
+     * names refers to a secret ($token, self::$secret, $config['password']). A lookup
+     * call's quoted name must refer to a secret too ($request->input('password')), so
+     * that a literal in the call ($request->input('hunterxyz')) is not kept.
      */
     private static function isCodeVariable(string $expression): bool
     {
         $names = substr($expression, (int) strpos($expression, '$'));
+
+        foreach (preg_match_all('/\([\'"]([^\'"]++)/', $names, $arguments) > 0 ? $arguments[1] : [] as $argument) {
+            if (preg_match(self::SECRET_NAME_WORD, $argument) !== 1) {
+                return false;
+            }
+        }
 
         return str_contains($names, '->') || preg_match(self::SECRET_NAME_WORD, $names) === 1;
     }
