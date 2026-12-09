@@ -69,13 +69,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     private const HFS_KEPT_BLOCKS = [[0x2000, 0x2FFF], [0xF900, 0xFAFF]];
 
     /**
-     * The most of .env getEnvironment() reads looking for APP_ENV: 64 KiB,
+     * The most of .env envFileAppEnv() reads looking for APP_ENV: 64 KiB,
      * far beyond any real .env, so a .env linked to an endless stream
      * (/dev/zero) or grown huge cannot exhaust memory_limit - a fatal no
      * handler can turn into a result (#119). An APP_ENV past it, or on a
-     * line it cuts in two, goes unread and the parent's answer stands; a
-     * line that ends exactly at it is whole and is read. getEnvironment()
-     * reads one byte more to tell the two apart.
+     * line it cuts in two, goes unread and the file is no answer; a line
+     * that ends exactly at it is whole and is read. envFileAppEnv() reads
+     * one byte more to tell the two apart.
      */
     private const ENV_FILE_READ_LIMIT = 65536;
 
@@ -2860,66 +2860,124 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     }
 
     /**
-     * Override getEnvironment to prioritize .env file reading.
+     * The environment, from the first source that names one (#174):
      *
-     * File analyzers often need to read from .env files in test scenarios
-     * where basePath is explicitly set. This method prioritizes .env file
-     * reading over the config() helper for more accurate test scenarios.
+     * 1. The host's app.env - an injected ConfigRepository, or else
+     *    config('app.env') - as configuredEnvironment() reads it.
+     * 2. APP_ENV in the process environment: $_SERVER, $_ENV, then getenv(),
+     *    as the adapters Laravel builds read it. The first source that
+     *    defines it decides, as phpdotenv's MultiReader stops there, and a
+     *    defined value keeps the .env's from being applied at all, as its
+     *    immutable writer does - even one that is no environment name, which
+     *    is then production.
+     * 3. APP_ENV in the base path's .env, read as phpdotenv reads it, only
+     *    when a base path was explicitly set and no process source defines
+     *    APP_ENV.
+     * 4. Otherwise production.
+     *
+     * That is the order Laravel itself settles on: config('app.env') is
+     * built from env('APP_ENV'), and phpdotenv's immutable repository lets
+     * a variable already in the process environment beat the file's
+     * definition of it. The .env used to come first whenever a base path was
+     * set, which the laravel host always does, so a leftover APP_ENV=local
+     * beat a config or process environment of production and env-gated
+     * analyzers ran or skipped on the wrong side.
+     *
+     * Config that holds no non-empty string is no answer, and the process
+     * environment decides. A process or .env value is read as env() hands
+     * it on (see hostEnvValue()): one that is true, false, null or empty
+     * there is no environment name. Whichever answers, the name is mapped
+     * through shieldci.environment_mapping, as parent::getEnvironment()
+     * maps it.
+     *
+     * With no base path, the order is the same minus the .env: the process
+     * environment is no less the host's than it is with one.
      *
      * @return string The environment name (e.g., 'local', 'production', 'staging')
      */
     protected function getEnvironment(): string
     {
-        // Priority 1: Read from .env file if basePath is set (test scenarios).
-        // Deliberately the raw property rather than getBasePath(): this branch
+        $rawEnv = $this->configuredEnvironment();
+
+        if ($rawEnv === null) {
+            $processEnv = self::processEnvValue('APP_ENV');
+
+            // A process APP_ENV that is defined keeps the file's from being
+            // applied, whatever it holds, as phpdotenv's immutable writer
+            // does (#174). One that is no environment name is production.
+            $rawEnv = $processEnv !== null ? self::usableEnvValue($processEnv) : $this->envFileAppEnv();
+        }
+
+        return $this->applyEnvironmentMapping($rawEnv ?? 'production');
+    }
+
+    /**
+     * The APP_ENV the base path's .env defines, as env() would hand it on,
+     * or null where there is no usable one (#174).
+     */
+    private function envFileAppEnv(): ?string
+    {
+        // Deliberately the raw property rather than getBasePath(): this source
         // exists for an explicitly set base path, and resolving through the
-        // fallback would make every production analyzer prefer .env over
-        // config('app.env'). The guard compares against '' because empty() reads
-        // a base path of '0' as no base path at all.
-        if ($this->basePath !== '') {
-            $envFile = PathHelper::join($this->basePath, '.env');
-            // Fenced: shouldRun() reaches here before analyze()'s try, and a
-            // host handler may throw on any warning whatever error_reporting()
-            // says - a base outside open_basedir warns on file_exists(), an
-            // unreadable .env on file_get_contents() (#119). Either way the
-            // .env goes unread and the parent's answer stands. Only a regular
-            // file (is_file() follows symlinks) is read: opening a FIFO blocks
-            // until a writer comes, and a directory or device is no .env. The
-            // read stops at ENV_FILE_READ_LIMIT.
-            if (self::quietly(static fn (): bool => is_file($envFile))) {
-                // One byte past the limit, to tell a line the limit cuts in two
-                // from one that ends exactly there.
-                $content = self::quietly(static fn (): string|false => file_get_contents($envFile, false, null, 0, self::ENV_FILE_READ_LIMIT + 1));
+        // fallback would read whatever .env sits in the working directory.
+        // The guard compares against '' because empty() reads a base path of
+        // '0' as no base path at all.
+        if ($this->basePath === '') {
+            return null;
+        }
 
-                // Past the limit, the content is cut back to it. A last line the
-                // next byte continues is dropped, so an APP_ENV cut in two goes
-                // unread rather than read as its first bytes. A next byte of
-                // "\n" or "\r" ends that line (an LF or CRLF just past the
-                // limit, or a CRLF it splits), so it is kept. The cut is at the
-                // last line end of either kind, so a CR-only file keeps its
-                // whole lines too (#174). With none at all, nothing is left.
-                if ($content !== false && strlen($content) > self::ENV_FILE_READ_LIMIT) {
-                    $next = $content[self::ENV_FILE_READ_LIMIT];
-                    $content = substr($content, 0, self::ENV_FILE_READ_LIMIT);
+        $envFile = PathHelper::join($this->basePath, '.env');
 
-                    if ($next !== "\n" && $next !== "\r") {
-                        $content = substr($content, 0, max((int) strrpos($content, "\n"), (int) strrpos($content, "\r")));
-                    }
-                }
+        // Fenced: shouldRun() reaches here before analyze()'s try, and a
+        // host handler may throw on any warning whatever error_reporting()
+        // says - a base outside open_basedir warns on file_exists(), an
+        // unreadable .env on file_get_contents() (#119). Either way the .env
+        // goes unread and is no answer. Only a regular file (is_file()
+        // follows symlinks) is read: opening a FIFO blocks until a writer
+        // comes, and a directory or device is no .env. The read stops at
+        // ENV_FILE_READ_LIMIT.
+        if (! self::quietly(static fn (): bool => is_file($envFile))) {
+            return null;
+        }
 
-                // Read as phpdotenv, the loader Laravel boots with, reads it
-                // (#174). An empty APP_ENV is no answer, as config() treats it.
-                $appEnv = $content === false ? null : self::hostEnvValue(self::dotenvAppEnv($content));
+        // One byte past the limit, to tell a line the limit cuts in two from
+        // one that ends exactly there.
+        $content = self::quietly(static fn (): string|false => file_get_contents($envFile, false, null, 0, self::ENV_FILE_READ_LIMIT + 1));
 
-                if ($appEnv !== null && $appEnv !== '') {
-                    // Apply environment mapping, consistent with parent::getEnvironment()
-                    return $this->applyEnvironmentMapping($appEnv);
-                }
+        if ($content === false) {
+            return null;
+        }
+
+        // Past the limit, the content is cut back to it. A last line the next
+        // byte continues is dropped, so an APP_ENV cut in two goes unread
+        // rather than read as its first bytes. A next byte of "\n" or "\r"
+        // ends that line (an LF or CRLF just past the limit, or a CRLF it
+        // splits), so it is kept. The cut is at the last line end of either
+        // kind, so a CR-only file keeps its whole lines too (#174). With none
+        // at all, nothing is left.
+        if (strlen($content) > self::ENV_FILE_READ_LIMIT) {
+            $next = $content[self::ENV_FILE_READ_LIMIT];
+            $content = substr($content, 0, self::ENV_FILE_READ_LIMIT);
+
+            if ($next !== "\n" && $next !== "\r") {
+                $content = substr($content, 0, max((int) strrpos($content, "\n"), (int) strrpos($content, "\r")));
             }
         }
 
-        // Priority 2: Fall back to parent's implementation (config helper)
-        return parent::getEnvironment();
+        // Read as phpdotenv, the loader Laravel boots with, reads it (#174).
+        return self::usableEnvValue(self::dotenvAppEnv($content));
+    }
+
+    /**
+     * $value as env() hands it on, or null where that is no environment
+     * name: unset, or a value env() turns into true, false, null or ''
+     * (#174). See hostEnvValue().
+     */
+    private static function usableEnvValue(?string $value): ?string
+    {
+        $value = self::hostEnvValue($value);
+
+        return $value === '' ? null : $value;
     }
 
     /**
@@ -2940,11 +2998,12 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * Two departures. An entry phpdotenv rejects (`APP_ENV=local test`, an
      * unclosed quote, an invalid name) makes it throw for the whole file, and
      * Laravel fails to boot; here only that entry is skipped, so it defines
-     * nothing and an earlier APP_ENV stands. And which of the file and the
-     * process environment decides APP_ENV itself is left as it was: the
-     * file's. The process environment only expands ${NAME} for other names,
-     * ahead of the file's own definition as phpdotenv's immutable repository
-     * puts it.
+     * nothing and an earlier APP_ENV stands. And whether the file's APP_ENV
+     * applies at all is getEnvironment()'s to decide: it reads the file only
+     * when no process source defines APP_ENV, so ${APP_ENV} here expands the
+     * file's own earlier definition. For other names the process
+     * environment expands ${NAME} ahead of the file's own definition, as
+     * phpdotenv's immutable repository puts it.
      *
      * Linear in the content: no regex, every line and character is visited a
      * bounded number of times, and ${NAME} expansion is capped (see
@@ -3026,9 +3085,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * usable string (#174). config('app.env') is env('APP_ENV', ...), and
      * env() post-processes what the loader read: 'true', 'false', 'null',
      * 'empty' and each in parentheses, in any case, become true, false,
-     * null and '' - none of them a name the parent would take either, so its
-     * answer stands - and one more pair of matching outer quotes is
-     * stripped, unless a line end is inside it.
+     * null and '' - none of them an environment name (see
+     * usableEnvValue() and getEnvironment()) - and one more pair of
+     * matching outer quotes is stripped, unless a line end is inside it.
      */
     private static function hostEnvValue(?string $value): ?string
     {
@@ -3207,9 +3266,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      *
      * NAME reads the process environment first - $_SERVER, $_ENV, then
      * getenv(), as the adapters Laravel builds read it - and then the file's
-     * own earlier definitions in $defined. APP_ENV reads only the file, which
-     * keeps deciding it. An undefined NAME, or ${NAME:-default}, which
-     * phpdotenv does not support, stays as written.
+     * own earlier definitions in $defined. For APP_ENV that is the file's
+     * alone: the file is read for it only when no process source defines
+     * APP_ENV (see getEnvironment()). An undefined NAME, or ${NAME:-default},
+     * which phpdotenv does not support, stays as written.
      *
      * $budget is what is left of the most text expansion may add across the
      * whole file: a chain of definitions that each double the one before
@@ -3278,22 +3338,30 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      */
     private static function dotenvVariable(string $name, array $defined): ?string
     {
-        if ($name !== 'APP_ENV') {
-            foreach ([$_SERVER, $_ENV] as $source) {
-                $value = $source[$name] ?? null;
+        return self::processEnvValue($name) ?? $defined[$name] ?? null;
+    }
 
-                if (is_scalar($value)) {
-                    return is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
-                }
-            }
+    /**
+     * $name in the process environment, or null where it is undefined
+     * (#174). $_SERVER, then $_ENV, then getenv(), the first that defines it
+     * deciding, as the adapters Laravel builds read it: a null or
+     * non-scalar array value defines nothing and the next source is read
+     * (ServerConstAdapter and EnvConstAdapter check isset() and
+     * is_scalar()), a bool reads as 'true' or 'false', and any other scalar
+     * - '' included - is defined.
+     */
+    private static function processEnvValue(string $name): ?string
+    {
+        foreach ([$_SERVER, $_ENV] as $source) {
+            $value = $source[$name] ?? null;
 
-            $value = getenv($name);
-
-            if ($value !== false) {
-                return $value;
+            if (is_scalar($value)) {
+                return is_bool($value) ? ($value ? 'true' : 'false') : (string) $value;
             }
         }
 
-        return $defined[$name] ?? null;
+        $value = getenv($name);
+
+        return $value === false ? null : $value;
     }
 }
