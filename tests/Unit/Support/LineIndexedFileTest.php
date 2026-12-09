@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\LineIndexedFile;
 use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
 use ShieldCI\AnalyzersCore\Tests\Support\RefusesReadsUnderStrictHandler;
 use ShieldCI\AnalyzersCore\Tests\Support\RefusingStreamWrapper;
+use ShieldCI\AnalyzersCore\Tests\Support\StrictStreamWrapper;
 use ShieldCI\AnalyzersCore\ValueObjects\CodeSnippet;
 
 class LineIndexedFileTest extends TestCase
@@ -16,11 +18,22 @@ class LineIndexedFileTest extends TestCase
     use EvaluatesUnderOpenBasedir;
     use RefusesReadsUnderStrictHandler;
 
+    /** How long a child may take past READY, where it could block on a FIFO, before it is killed. */
+    private const CHILD_DEADLINE_SECONDS = 5;
+
+    /** How long the flipping-link race runs: thousands of attempts even on a loaded machine. */
+    private const RACE_SECONDS = 2.5;
+
+    /** Fewest clone-and-open attempts that count as exercising the race (thousands is usual). */
+    private const RACE_MIN_ATTEMPTS = 100;
+
     /** @var list<string> */
     private array $files = [];
 
     protected function tearDown(): void
     {
+        StrictStreamWrapper::unregister();
+
         foreach ($this->files as $file) {
             if (file_exists($file)) {
                 unlink($file);
@@ -319,6 +332,296 @@ class LineIndexedFileTest extends TestCase
         $this->expectException(\LogicException::class);
         $this->expectExceptionMessage('has been closed');
         $clone->head(150);
+    }
+
+    /**
+     * A clone of a file whose path has since become a FIFO reads as closed, like a clone of a
+     * deleted file, instead of blocking forever in the reopen waiting for a writer (#178).
+     */
+    public function test_a_clone_after_the_path_is_replaced_by_a_fifo_reads_as_closed(): void
+    {
+        $this->assertSame(
+            ["RESULT> closed 'a'"],
+            $this->runInChildUntilBlocked("a\nb\n", <<<'PHP'
+                $file = ShieldCI\AnalyzersCore\Support\LineIndexedFile::open($path);
+                unlink($path);
+                posix_mkfifo($path, 0600);
+                echo "READY\n";
+                $clone = clone $file;
+
+                try {
+                    $answer = var_export($clone->head(1), true);
+                } catch (LogicException $e) {
+                    $answer = str_contains($e->getMessage(), 'has been closed') ? 'closed' : $e->getMessage();
+                }
+
+                echo 'RESULT> ', $answer, ' ', var_export($file->head(1), true), "\n";
+                PHP),
+        );
+    }
+
+    /**
+     * The same when the path was stat()ed after open() and another process then swapped the
+     * FIFO in: PHP's stat cache still holds the regular file, so the clone's is_file() guard
+     * must not answer from it. The child confirms the cache is stale before cloning.
+     */
+    public function test_a_clone_reads_as_closed_when_another_process_swaps_in_a_fifo_after_a_cached_stat(): void
+    {
+        $this->assertSame(
+            ["RESULT> stale closed 'a'"],
+            $this->runInChildUntilBlocked("a\nb\n", <<<'PHP'
+                $file = ShieldCI\AnalyzersCore\Support\LineIndexedFile::open($path);
+                is_file($path);
+                $swap($path);
+                $stale = is_file($path) ? 'stale' : 'fresh';
+                echo "READY\n";
+                $clone = clone $file;
+
+                try {
+                    $answer = var_export($clone->head(1), true);
+                } catch (LogicException $e) {
+                    $answer = str_contains($e->getMessage(), 'has been closed') ? 'closed' : $e->getMessage();
+                }
+
+                echo 'RESULT> ', $stale, ' ', $answer, ' ', var_export($file->head(1), true), "\n";
+                PHP),
+        );
+    }
+
+    /**
+     * open() of a path that another process swapped for a FIFO after this one stat()ed it
+     * answers null rather than blocking in fopen(), its guard not answering from PHP's stale
+     * stat cache. CodeSnippet::fromFile() opens through it.
+     */
+    public function test_open_returns_null_when_another_process_swaps_in_a_fifo_after_a_cached_stat(): void
+    {
+        $this->assertSame(
+            ['RESULT> stale NULL'],
+            $this->runInChildUntilBlocked("a\nb\n", <<<'PHP'
+                // Another file opened first, as in a running analyzer, so that every class open()
+                // uses is loaded: autoloading one stats its file, which would evict the path
+                // from PHP's stat cache.
+                ShieldCI\AnalyzersCore\Support\LineIndexedFile::open($autoload);
+                clearstatcache();
+                is_file($path);
+                $swap($path);
+                $stale = is_file($path) ? 'stale' : 'fresh';
+                echo "READY\n";
+                echo 'RESULT> ', $stale, ' ', var_export(ShieldCI\AnalyzersCore\Support\LineIndexedFile::open($path), true), "\n";
+                PHP),
+        );
+    }
+
+    /**
+     * The open itself never blocks on a FIFO: a path that is a FIFO when openHandle() opens
+     * it gives null at once, whatever any check before it saw.
+     */
+    public function test_opening_a_path_that_is_a_fifo_at_open_time_returns_null_without_blocking(): void
+    {
+        $this->assertSame(
+            ['RESULT> NULL'],
+            $this->runInChildUntilBlocked('', <<<'PHP'
+                $fifo = $path . '.fifo';
+                posix_mkfifo($fifo, 0600);
+                $openHandle = new ReflectionMethod(ShieldCI\AnalyzersCore\Support\LineIndexedFile::class, 'openHandle');
+                echo "READY\n";
+                echo 'RESULT> ', var_export($openHandle->invoke(null, $fifo), true), "\n";
+                PHP),
+        );
+    }
+
+    /**
+     * What the open of a plain path finds is kept only if it is a regular file: a character
+     * device, which opens without blocking, gives null and its handle is closed - also
+     * spelled with file://, which is the same plain-files wrapper.
+     */
+    public function test_opening_a_path_that_is_no_regular_file_at_open_time_returns_null(): void
+    {
+        if (! is_readable('/dev/null')) {
+            $this->markTestSkipped('/dev/null is not available.');
+        }
+
+        $openHandle = new \ReflectionMethod(LineIndexedFile::class, 'openHandle');
+
+        $this->assertSame([null, null], [$openHandle->invoke(null, '/dev/null'), $openHandle->invoke(null, 'file:///dev/null')]);
+    }
+
+    /**
+     * A user-space stream wrapper is opened as on master, with mode 'rb' and no file-type
+     * check: one that accepts only the modes vfsStream does (no 'n'), and one whose
+     * stream_stat() has no file-type bits, both index, read and clone.
+     */
+    #[DataProvider('strictWrappers')]
+    public function test_a_strict_user_space_wrapper_opens_reads_and_clones(bool $strictModes, bool $statWithoutType): void
+    {
+        StrictStreamWrapper::register($strictModes, $statWithoutType);
+        $url = StrictStreamWrapper::url($this->write("a\nb\n"));
+
+        $file = LineIndexedFile::open($url);
+        $this->assertNotNull($file);
+        $clone = clone $file;
+
+        $this->assertSame(['b', 'b'], [$file->head(2), $clone->head(2)]);
+        $this->assertSame('b', CodeSnippet::fromFile($url, 2, 0)?->getLines()[2] ?? null);
+    }
+
+    /**
+     * @return array<string, array{bool, bool}>
+     */
+    public static function strictWrappers(): array
+    {
+        return [
+            "vfsStream's mode check" => [true, false],
+            'stream_stat() without file-type bits' => [false, true],
+        ];
+    }
+
+    /**
+     * Neither clone nor open() blocks while another process keeps re-pointing a symlink
+     * between the indexed file and a FIFO, so that it can be a regular file at the is_file()
+     * check and a FIFO at the open. The child races only once the link has flipped, and the
+     * flipping lasts RACE_SECONDS: at least RACE_MIN_ATTEMPTS attempts, usually thousands,
+     * enough to land in that window many times over.
+     */
+    public function test_clone_and_open_never_block_while_a_link_flips_between_a_file_and_a_fifo(): void
+    {
+        $results = $this->runInChildUntilBlocked("a\nb\n", str_replace('RACE_SECONDS', (string) self::RACE_SECONDS, <<<'PHP'
+            $fifo = $path . '.fifo';
+            $link = $path . '.link';
+            $started = $path . '.started';
+            posix_mkfifo($fifo, 0600);
+            symlink($path, $link);
+            $file = ShieldCI\AnalyzersCore\Support\LineIndexedFile::open($link);
+
+            // Ends by itself, so it never outlives the flipping time even if this child is killed.
+            $flipper = proc_open([PHP_BINARY, '-r', <<<'FLIP'
+                [, $file, $fifo, $link, $started, $seconds] = $argv;
+                $end = microtime(true) + (float) $seconds;
+                $tmp = $link . '.tmp';
+
+                while (microtime(true) < $end) {
+                    foreach ([$fifo, $file] as $target) {
+                        symlink($target, $tmp);
+                        rename($tmp, $link);
+                    }
+
+                    if (! file_exists($started)) {
+                        touch($started);
+                    }
+                }
+                FLIP, $path, $fifo, $link, $started, (string) RACE_SECONDS], [], $pipes);
+
+            // Race only once the link is flipping, which a flag beside it (never the link)
+            // says.
+            while (! file_exists($started) && proc_get_status($flipper)['running']) {
+                usleep(1000);
+                clearstatcache(true, $started);
+            }
+
+            echo file_exists($started) ? "READY\n" : "SETUP> the flipper never started\n";
+            $attempts = 0;
+
+            while (proc_get_status($flipper)['running']) {
+                $clone = clone $file;
+                unset($clone);
+                ShieldCI\AnalyzersCore\Support\LineIndexedFile::open($link);
+                $attempts++;
+            }
+
+            proc_close($flipper);
+            echo "RESULT> finished after {$attempts} attempts\n";
+            PHP), (int) ceil(self::RACE_SECONDS) + 15);
+
+        $this->assertCount(1, $results);
+        $this->assertMatchesRegularExpression('/^RESULT> finished after [0-9]+ attempts$/', $results[0]);
+        $attempts = (int) substr($results[0], strlen('RESULT> finished after '));
+        $this->assertGreaterThanOrEqual(self::RACE_MIN_ATTEMPTS, $attempts, 'Too few attempts to exercise the race: ' . $results[0]);
+    }
+
+    /**
+     * Run $body in a php subprocess with $path (a file holding $content) and $swap (a closure
+     * that replaces a path by a FIFO from another process, returning once it has), and answer
+     * its RESULT lines. So that a call blocking on a FIFO fails the test instead of hanging the
+     * suite, the body prints READY just before that call, and the child is killed if it has
+     * not finished $deadlineSeconds later. The body may create files named $path plus a
+     * suffix; they are removed afterwards. Skipped without posix_mkfifo().
+     *
+     * @return list<string>
+     */
+    private function runInChildUntilBlocked(string $content, string $body, int $deadlineSeconds = self::CHILD_DEADLINE_SECONDS): array
+    {
+        if (! function_exists('posix_mkfifo')) {
+            $this->markTestSkipped('posix_mkfifo() is not available.');
+        }
+
+        $path = $this->write($content);
+
+        $script = <<<'PHP'
+            [, $autoload, $path] = $argv;
+            require $autoload;
+
+            // The swap runs in another php process, which needs nothing on PATH. proc_close()
+            // waits for it, so the swap is done when this returns, and nothing in this process
+            // has stat()ed the path meanwhile. A swap that failed is a setup failure, not an
+            // answer from the code under test.
+            $swap = static function (string $path): void {
+                $process = proc_open([PHP_BINARY, '-r', 'unlink($argv[1]); exit(posix_mkfifo($argv[1], 0600) ? 0 : 1);', $path], [], $pipes);
+
+                if (! is_resource($process) || proc_close($process) !== 0) {
+                    echo "SETUP> the swap to a FIFO failed\n";
+                    exit(1);
+                }
+            };
+
+            PHP . $body;
+
+        $process = proc_open(
+            [PHP_BINARY, '-d', 'display_errors=stderr', '-d', 'xdebug.mode=off', '-r', $script, dirname(__DIR__, 3) . '/vendor/autoload.php', $path],
+            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes
+        );
+        $this->assertIsResource($process);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $output = '';
+        // Generous until READY, as a loaded machine can be slow to start php; the call that
+        // could block gets only CHILD_DEADLINE_SECONDS.
+        $deadline = microtime(true) + 120;
+        $ready = false;
+
+        try {
+            while (proc_get_status($process)['running']) {
+                $output .= stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+
+                if (! $ready && str_contains($output, "READY\n")) {
+                    $ready = true;
+                    $deadline = microtime(true) + $deadlineSeconds;
+                }
+
+                if (microtime(true) > $deadline) {
+                    proc_terminate($process, 9);
+                    $this->fail(($ready ? "The child blocked for more than {$deadlineSeconds}s" : 'The child never got READY') . ":\n" . $output);
+                }
+
+                usleep(20_000);
+            }
+
+            $output .= stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+        } finally {
+            proc_close($process);
+
+            // The child's FIFOs, links and temporary names are $path plus a suffix.
+            foreach ([$path, ...(glob($path . '.*') ?: [])] as $leftover) {
+                @unlink($leftover);
+            }
+        }
+
+        $this->assertStringNotContainsString('SETUP> ', $output, 'The test setup failed');
+        $results = array_values(preg_grep('/^RESULT> /', explode("\n", $output)) ?: []);
+        $this->assertNotSame([], $results, $output);
+
+        return $results;
     }
 
     private function checkpoints(LineIndexedFile $file): string

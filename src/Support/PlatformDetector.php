@@ -48,11 +48,13 @@ class PlatformDetector
      * A host's own mount table has none: a runtime makes these mounts in the
      * container's mount namespace, and the host's mounts under the same
      * directories (container shm, kubelet volumes and subPaths) have other
-     * roots.
+     * roots. The files are matched to the end of the root (D: a decoded
+     * \012 left at the end is no file name's end); the kubelet containers/
+     * and userdata/ alternatives are directory prefixes and need no anchor.
      */
     private const MOUNT_ROOT_CONTAINER_SOURCE = '#/containers/(?:[^/]+/)?[0-9a-f]{64}/(?:hostname|hosts|resolv\.conf)$'
         .'|/pods/(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})/(?:etc-hosts$|containers/)'
-        .'|/overlay-containers/[0-9a-f]{64}/userdata/#';
+        .'|/overlay-containers/[0-9a-f]{64}/userdata/#D';
 
     /**
      * An overlay layer directory of the "/" mount that sits in a container
@@ -63,6 +65,34 @@ class PlatformDetector
      * are ":"-separated, so a segment may follow ":" as well as "/".
      */
     private const OVERLAY_ROOT_CONTAINER_LAYER = '#(?:^|[/:])(?:docker/overlay2|io\.containerd\.snapshotter\.v1\.overlayfs|containers/storage/overlay)/#';
+
+    /**
+     * The root (mountinfo field 4) of a "/" mount that is a whole snapshot
+     * or layer directory of an image store that mounts it as a container's
+     * root rather than building an overlay from it:
+     * - containerd's native snapshotter, bind-mounted:
+     *   .../io.containerd.snapshotter.v1.native/snapshots/<n>;
+     * - containerd's btrfs snapshotter, the snapshot's subvolume mounted by
+     *   subvolid: .../io.containerd.snapshotter.v1.btrfs/active/<n>, or
+     *   view/<n> for a read-only one (committed snapshots/<n> are image
+     *   layers, never a root);
+     * - Docker's vfs storage driver, bind-mounted: <data-root>/vfs/dir/<64 hex>,
+     *   anchored on "docker", the last segment of the default data root
+     *   (/var/lib/docker, or ~/.local/share/docker rootless);
+     * - containers/storage's vfs driver (Podman, CRI-O), bind-mounted:
+     *   .../containers/storage/vfs/dir/<64 hex>.
+     * containerd's ids are decimal sequence numbers, under any containerd
+     * root (k3s, Docker's containerd image store). The root is relative to
+     * the filesystem that holds it - for btrfs, to its top level - so it may
+     * start at "/io.containerd..." when the containerd root is a filesystem
+     * of its own, and is exactly "/vfs/dir/<64 hex>" when a Docker data root
+     * or a storage graph root is a filesystem of its own. The root ends at
+     * the id (D: not before a newline a decoded \012 left at the end): a
+     * runtime mounts the directory itself, never a subdirectory of it. Only
+     * a "/" mount counts, as a host may mount the same directory elsewhere
+     * (containerd's task rootfs, an admin inspecting a layer).
+     */
+    private const ROOT_MOUNT_CONTAINER_SNAPSHOT = '#(?:/io\.containerd\.snapshotter\.v1\.(?:native/snapshots|btrfs/(?:active|view))/[0-9]+|(?:^|/docker|/containers/storage)/vfs/dir/[0-9a-f]{64})$#D';
 
     /**
      * Check if Laravel Vapor is installed/being used.
@@ -163,8 +193,12 @@ class PlatformDetector
      * 4. /proc/self/mountinfo - for cgroup v2 with a private cgroup
      *    namespace, where the cgroup file reads only "0::/" (#123). A
      *    container's mount table names its runtime's state directories: the
-     *    files bind-mounted into it (MOUNT_ROOT_CONTAINER_SOURCE) and the
-     *    image layers of its overlay root (OVERLAY_ROOT_CONTAINER_LAYER).
+     *    files bind-mounted into it (MOUNT_ROOT_CONTAINER_SOURCE), the
+     *    image layers of its overlay root (OVERLAY_ROOT_CONTAINER_LAYER),
+     *    or, on a store that mounts a snapshot as the root instead of an
+     *    overlay (containerd's native and btrfs snapshotters, the vfs
+     *    drivers), the snapshot or layer directory that is its root
+     *    (ROOT_MOUNT_CONTAINER_SNAPSHOT, #180).
      *
      * Deliberately not signals: an overlay root by itself (immutable hosts -
      * Fedora Atomic, ostree with composefs, live images - boot from one), and
@@ -243,9 +277,10 @@ class PlatformDetector
     /**
      * Whether a line of /proc/self/mountinfo shows a mount only a container
      * has: a mount whose root (field 4) is a file a runtime bind-mounts into
-     * its containers, or a "/" mount whose overlay layers (lowerdir,
-     * lowerdir+ or upperdir in the super options) sit in a runtime's image
-     * store.
+     * its containers, a "/" mount whose root is a snapshot or layer
+     * directory of an image store that builds no overlay, or a "/" mount
+     * whose overlay layers (lowerdir, lowerdir+ or upperdir in the super
+     * options) sit in a runtime's image store.
      *
      * Per proc(5) the fields are separated by single spaces, a variable
      * number of optional fields ends at a lone "-", and three fields follow
@@ -272,6 +307,10 @@ class PlatformDetector
 
             if (self::decodeMountField($fields[4]) !== '/') {
                 continue;
+            }
+
+            if (preg_match(self::ROOT_MOUNT_CONTAINER_SNAPSHOT, self::decodeMountField($fields[3])) === 1) {
+                return true;
             }
 
             foreach (explode(',', $fields[$separator + 9]) as $option) {
