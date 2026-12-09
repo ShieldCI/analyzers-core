@@ -6653,6 +6653,281 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertNull($relative->invoke(null, $base, 'app/Http/*'));
     }
 
+    // #183: a configured path folds a doubled '/' (normaliseEntry(), #97),
+    // but an exclude holding one matched as written, so it excluded nothing.
+
+    public function testARelativeExcludeWithADoubledSlashApplies(): void
+    {
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach (['app//Http/*', 'app///Http/*', 'app//Http//*'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testAnAbsoluteExcludeWithADoubledSlashApplies(): void
+    {
+        $base = $this->spellingProject();
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach ([$base . '//app/Http/*', $base . '/app//Http/*'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testAnAbsoluteExcludeWithADoubledSlashThroughALinkToTheBaseApplies(): void
+    {
+        $link = $this->spellingLink();
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns([$link . '//app/Http/*']);
+
+        $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer));
+    }
+
+    public function testAnExcludeWithADoubledSlashAppliesWithNoWalk(): void
+    {
+        $base = $this->spellingProject();
+
+        foreach (['app//Http/*', $base . '//app/Http/*'] as $pattern) {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($base);
+            $analyzer->setPaths(['app']);
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/Http/H.php')), $pattern);
+            $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/P.php')), $pattern);
+            // What the caller configured is kept as written.
+            $this->assertSame([$pattern], (new \ReflectionProperty($analyzer, 'excludePatterns'))->getValue($analyzer));
+        }
+    }
+
+    public function testADoubledSlashAndADotSegmentInAnExcludeAreBothDropped(): void
+    {
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach (['app/.//Http/*', 'app//./Http/*', './/app/Http/*', './/app//./Http/*'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testASingleSlashExcludeStillAppliesBesideADoubledOne(): void
+    {
+        // Controls: the spelling that always worked still excludes H.php
+        // alone, and no exclude yields both.
+        $base = $this->spellingProject();
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach (['app/Http/*', $base . '/app/Http/*'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+
+        $analyzer->setExcludePatterns([]);
+        $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer));
+    }
+
+    public function testAnExcludeWithADoubledSlashStillMatchesABaseHoldingOne(): void
+    {
+        // The base is stored as given, so every pathname keeps its '//':
+        // the pattern as written is what matches them, and must still apply.
+        $this->spellingProject();
+        $base = $this->testDir . '//proj';
+
+        foreach ([$base . '/app/Http/*', 'app/Http/*', 'app//Http/*'] as $pattern) {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($base);
+            $analyzer->setPaths(['app']);
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame([$base . '/app/P.php'], $analyzer->getPhpFilesPublic(), $pattern);
+        }
+    }
+
+    public function testMatchesPatternAgreesWithTheExcludesOnADoubledSlash(): void
+    {
+        $analyzer = new ConcreteFileAnalyzer();
+
+        foreach (['app//Http/*', 'app/.//Http/*', 'app//./Http/*', './/app/Http/*'] as $pattern) {
+            $this->assertTrue($analyzer->matchesPatternPublic('app/Http/H.php', $pattern), $pattern);
+            $this->assertFalse($analyzer->matchesPatternPublic('app/P.php', $pattern), $pattern);
+        }
+
+        // The pattern as written still matches what it always did.
+        $this->assertTrue($analyzer->matchesPatternPublic('app//Http/H.php', 'app//Http/*'));
+        $this->assertTrue($analyzer->matchesPatternPublic('/srv/p/app/H.php', '//srv/p/app/*'));
+        $this->assertTrue($analyzer->matchesPatternPublic('//srv/p/app/H.php', '//srv/p/app/*'));
+        // '\' is a filename byte on POSIX, not a separator, so 'app\/' never
+        // folds into 'app/'.
+        $this->assertFalse($analyzer->matchesPatternPublic('app/Http/H.php', 'app' . chr(92) . '/Http/*'));
+    }
+
+    public function testExcludeSpellingsAreDistinct(): void
+    {
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'excludeSpellings');
+
+        $this->assertSame(['app/Http/*'], $method->invoke(null, 'app/Http/*'));
+        $this->assertSame(['app//Http/*', 'app/Http/*'], $method->invoke(null, 'app//Http/*'));
+        $this->assertSame(['./app/Http/*', 'app/Http/*'], $method->invoke(null, './app/Http/*'));
+        $this->assertSame(['./app//Http/*', 'app//Http/*', './app/Http/*', 'app/Http/*'], $method->invoke(null, './app//Http/*'));
+        $this->assertSame(['app/.//Http/*', 'app//Http/*', 'app/./Http/*', 'app/Http/*'], $method->invoke(null, 'app/.//Http/*'));
+    }
+
+    public function testAPathWithADoubledSlashIsExcludedByASingleSlashPattern(): void
+    {
+        // The walk never yields one, but a consumer may judge a pathname of
+        // its own: the path side folds too (#183).
+        $base = $this->spellingProject();
+
+        foreach (['app/Http/*', $base . '/app/Http/*', 'app//Http/*'] as $pattern) {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($base);
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app//Http/H.php')), $pattern);
+            $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '//app/Http/H.php')), $pattern);
+            $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '//app///Http//H.php')), $pattern);
+            $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app//P.php')), $pattern);
+            $this->assertSame([], $analyzer->getUnreadablePathsPublic(), $pattern);
+            $this->assertSame([], $analyzer->getMissingPathsPublic(), $pattern);
+        }
+    }
+
+    public function testMatchesPatternFoldsTheDoubledSlashesOfThePatternOnly(): void
+    {
+        // Its path may come from relativeTo(), where a '//' can stand for a
+        // '\' byte, so the path is never folded: a consumer's own '//' gets
+        // the answer master gave. The pattern's '//' still folds (#183).
+        $analyzer = new ConcreteFileAnalyzer();
+
+        $this->assertTrue($analyzer->matchesPatternPublic('app/Http/H.php', 'app//Http/*'));
+        $this->assertTrue($analyzer->matchesPatternPublic('app/Http/H.php', './/app//./Http//*'));
+        $this->assertTrue($analyzer->matchesPatternPublic('/srv/p/H.php', '//srv/p/*'));
+        $this->assertTrue($analyzer->matchesPatternPublic('app//Http/H.php', 'app//Http/*'));
+        $this->assertFalse($analyzer->matchesPatternPublic('app//Http/H.php', 'app/Http/*'));
+        $this->assertFalse($analyzer->matchesPatternPublic('app///Http//H.php', 'app/Http/H.php'));
+        $this->assertFalse($analyzer->matchesPatternPublic('.//app//Http/H.php', 'app/Http/*'));
+        $this->assertFalse($analyzer->matchesPatternPublic('app/P.php', 'app//Http/*'));
+    }
+
+    public function testMatchesPatternAgreesWithTheExcludesOnABackslashThatRelativisesToADoubledSlash(): void
+    {
+        // Consumers hand matchesPattern() ltrim(getRelativePath($file), '/'),
+        // and relativeTo() answers '/' for '\', so 'app/\Http/X.php' arrives
+        // as 'app//Http/X.php': folded, it read as 'app/Http/X.php', which
+        // isExcludedPath() rightly does not exclude.
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A backslash is a separator on Windows, not a filename byte.');
+        }
+
+        $base = $this->spellingProject();
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns(['app/Http/*']);
+
+        foreach ([$base . '/app/' . chr(92) . 'Http/X.php', $base . '/app' . chr(92) . '/Http/Y.php'] as $file) {
+            @mkdir(dirname($file), 0777, true);
+            file_put_contents($file, "<?php\n");
+
+            $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($file)), $file);
+            $this->assertFalse($analyzer->matchesPatternPublic(ltrim($analyzer->getRelativePathPublic($file), '/'), 'app/Http/*'), $file);
+        }
+    }
+
+    public function testAPathUnderABaseStoredWithADoubledSlashStillMatchesItsWrittenPattern(): void
+    {
+        $this->spellingProject();
+        $base = $this->testDir . '//proj';
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base);
+        $analyzer->setExcludePatterns([$base . '/app/Http/*']);
+
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/Http/H.php')));
+        $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/P.php')));
+    }
+
+    public function testARelativeExcludeNamingTheBasesFirstSegmentCoversNothingUnderABaseStoredWithADoubledSlash(): void
+    {
+        // The folded pathname '<T>/proj/...' does not relativise against the
+        // base as stored, '<T>//proj', and must not be matched as if it were
+        // relative: 'var/*' (the first segment of <T>) named every file.
+        foreach (['app/P.php', 'routes/web.php'] as $file) {
+            @mkdir(dirname($this->testDir . '/proj/' . $file), 0777, true);
+            file_put_contents($this->testDir . '/proj/' . $file, "<?php\n");
+        }
+
+        $base = $this->testDir . '//proj';
+        $first = explode('/', ltrim($this->testDir, '/'))[0];
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base);
+        $analyzer->setExcludePatterns([$first . '/*']);
+
+        $this->assertSame([$base . '/app/P.php', $base . '/routes/web.php'], $this->sortedPhpFiles($analyzer));
+        $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/routes/web.php')));
+
+        mkdir($this->testDir . '/proj/locked');
+        $this->lock($this->testDir . '/proj/locked');
+        $analyzer->getPhpFilesPublic();
+        $this->assertSame([$base . '/locked'], $analyzer->getUnreadablePathsPublic());
+    }
+
+    public function testAPathWithADoubledSlashIsExcludedUnderABaseOfDot(): void
+    {
+        // Under the base '.' relativeTo() answers the pathname itself, so the
+        // folded pathname is its own relative path.
+        $base = $this->spellingProject();
+        $cwd = (string) getcwd();
+        chdir($base);
+
+        try {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath('.');
+            $analyzer->setExcludePatterns(['app/Http/*']);
+
+            $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo('./app//Http/H.php')));
+            $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo('./app//P.php')));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testABackslashAfterASlashInAPathIsNotFoldedThroughTheRelativePath(): void
+    {
+        // relativeTo() answers '/' for '\', so 'app/\Http/X.php' relativises
+        // to 'app//Http/X.php'; only '/' bytes of the pathname fold, so that
+        // is not 'app/Http/X.php'.
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A backslash is a separator on Windows, not a filename byte.');
+        }
+
+        $base = $this->spellingProject();
+        mkdir($base . '/app/' . chr(92) . 'Http');
+        file_put_contents($base . '/app/' . chr(92) . 'Http/X.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns(['app/Http/*']);
+
+        $this->assertSame(['app/P.php', 'app/' . chr(92) . 'Http/X.php'], $this->spellingFiles($analyzer));
+    }
+
+    public function testAPathWithADoubledSlashLeavesNoDoubledKeyInTheFoldCaches(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->spellingProject();
+        $names = new \ReflectionProperty(AbstractFileAnalyzer::class, 'foldedNames');
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base);
+        $analyzer->setExcludePatterns(['*/HTTP/*']);
+
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app//Http/H.php')));
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/Http/H.php')));
+        $this->assertSame([$base . '/app/' => ['HTTP/Http' => true]], $names->getValue($analyzer));
+    }
+
     /**
      * <T>/proj with app/Http/H.php, app/P.php, routes/web.php and
      * vendor/V.php; built once per test.
