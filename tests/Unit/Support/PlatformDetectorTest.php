@@ -608,6 +608,149 @@ YAML;
     }
 
     /**
+     * A plain `ctr run` container on containerd's native snapshotter: no marker files, a
+     * cgroup naming no runtime, and a "/" that is a bind mount of the snapshot directory
+     * rather than an overlay, with no bind-mounted hostname/hosts/resolv.conf (#180).
+     */
+    public function test_is_docker_detects_a_ctr_container_on_the_native_snapshotter(): void
+    {
+        $this->assertTrue($this->detectDocker(
+            cgroup: '0::/default/' . str_repeat('a', 64) . "\n",
+            mountInfo: "1 0 8:1 /var/lib/containerd/io.containerd.snapshotter.v1.native/snapshots/5 / rw,relatime - ext4 /dev/sda1 rw\n2 1 0:5 / /proc rw - proc proc rw\n",
+        ));
+    }
+
+    /**
+     * The same `ctr run` container on containerd's btrfs snapshotter: "/" is a btrfs mount of
+     * the snapshot's subvolume (subvolid=), and its root is that subvolume's path from the
+     * top of the btrfs filesystem.
+     */
+    public function test_is_docker_detects_a_ctr_container_on_the_btrfs_snapshotter(): void
+    {
+        $this->assertTrue($this->detectDocker(
+            cgroup: '0::/default/' . str_repeat('b', 64) . "\n",
+            mountInfo: "1 0 0:30 /var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/7 / rw,relatime - btrfs /dev/sda2 rw,ssd,space_cache=v2,subvolid=300,subvol=/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/7\n2 1 0:5 / /proc rw - proc proc rw\n",
+        ));
+    }
+
+    /**
+     * A container whose "/" is a btrfs snapshotter subvolume: a writable one (active/<n>,
+     * from Prepare) or a read-only one (view/<n>, from View), wherever the containerd root
+     * sits on the btrfs filesystem.
+     */
+    #[DataProvider('btrfsSnapshotRoots')]
+    public function test_is_docker_detects_a_container_whose_root_is_a_btrfs_snapshot(string $root): void
+    {
+        $this->assertTrue($this->detectDocker(
+            cgroup: "0::/\n",
+            mountInfo: "1 0 0:30 {$root} / rw,relatime - btrfs /dev/sda2 rw,ssd,space_cache=v2,subvolid=300,subvol={$root}\n",
+        ));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function btrfsSnapshotRoots(): array
+    {
+        return [
+            'active snapshot' => ['/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/7'],
+            'read-only view' => ['/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/view/12'],
+            'root filesystem in the @ subvolume' => ['/@/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/7'],
+            'k3s' => ['/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.btrfs/active/41'],
+            'containerd root in a top-level subvolume of its own' => ['/@containerd/io.containerd.snapshotter.v1.btrfs/active/7'],
+            'containerd root on a btrfs filesystem of its own' => ['/io.containerd.snapshotter.v1.btrfs/active/7'],
+        ];
+    }
+
+    /**
+     * A container whose "/" is a bind mount of a snapshot or layer directory in an image
+     * store that does not build an overlay, found by that root alone (#180).
+     */
+    #[DataProvider('snapshotStoreContainerRoots')]
+    public function test_is_docker_detects_a_container_whose_root_is_a_image_store_snapshot_directory(string $root): void
+    {
+        $this->assertTrue($this->detectDocker(
+            cgroup: "0::/\n",
+            mountInfo: "1 0 8:1 {$root} / rw,relatime - ext4 /dev/sda1 rw\n2 1 0:5 / /proc rw - proc proc rw\n",
+        ));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function snapshotStoreContainerRoots(): array
+    {
+        $id = self::CONTAINER_ID;
+        $bs = chr(92);
+
+        return [
+            'containerd native snapshot' => ['/var/lib/containerd/io.containerd.snapshotter.v1.native/snapshots/5'],
+            'k3s native snapshot' => ['/var/lib/rancher/k3s/agent/containerd/io.containerd.snapshotter.v1.native/snapshots/1234'],
+            'containerd on its own filesystem' => ['/io.containerd.snapshotter.v1.native/snapshots/17'],
+            'docker vfs' => ["/var/lib/docker/vfs/dir/{$id}"],
+            'docker vfs on a btrfs subvolume' => ["/@/var/lib/docker/vfs/dir/{$id}"],
+            'docker data root on a filesystem mounted at /var/lib' => ["/docker/vfs/dir/{$id}"],
+            'docker data root on its own filesystem' => ["/vfs/dir/{$id}"],
+            'rootless docker vfs' => ["/home/dev/.local/share/docker/vfs/dir/{$id}"],
+            'podman or cri-o vfs' => ["/var/lib/containers/storage/vfs/dir/{$id}"],
+            'rootless podman vfs' => ["/home/dev/.local/share/containers/storage/vfs/dir/{$id}"],
+            'docker data root with an escaped space' => ["/srv/docker{$bs}040data/docker/vfs/dir/{$id}"],
+            'containerd root with an escaped space' => ["/srv/containerd{$bs}040root/io.containerd.snapshotter.v1.native/snapshots/5"],
+        ];
+    }
+
+    /**
+     * Roots that are not an image store's container snapshot, or that are but not at "/".
+     * A subdirectory of a native, btrfs or vfs snapshot is not a container root: the native
+     * snapshotter mounts the snapshot directory itself (a /fs below the id is the overlayfs
+     * snapshotter's layout, not the native one's), btrfs mounts the subvolume itself, and
+     * both vfs drivers hand the runtime dir/<id> itself.
+     */
+    #[DataProvider('snapshotStoreNonContainerMountInfos')]
+    public function test_is_docker_answers_false_for_a_image_store_snapshot_directory_that_is_no_container_root(string $mountInfo): void
+    {
+        $this->assertFalse($this->detectDocker(cgroup: "0::/user.slice/user-1000.slice/session-2.scope\n", mountInfo: $mountInfo));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function snapshotStoreNonContainerMountInfos(): array
+    {
+        $id = self::CONTAINER_ID;
+        $host = "24 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n";
+        $root = static fn (string $root): string => "1 0 8:1 {$root} / rw,relatime - ext4 /dev/sda1 rw\n";
+        $btrfs = static fn (string $root): string => "1 0 0:30 {$root} / rw,relatime - btrfs /dev/sda2 rw,subvol={$root}\n";
+        $nl = chr(92) . '012';
+
+        return [
+            'plain host root' => ["1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"],
+            'native snapshot mounted elsewhere' => [$host . "800 24 8:1 /var/lib/containerd/io.containerd.snapshotter.v1.native/snapshots/5 /mnt/snap rw,relatime shared:1 - ext4 /dev/sda1 rw\n"],
+            'docker vfs layer mounted elsewhere' => [$host . "801 24 8:1 /var/lib/docker/vfs/dir/{$id} /mnt/layer rw,relatime shared:1 - ext4 /dev/sda1 rw\n"],
+            'containers/storage vfs layer mounted elsewhere' => [$host . "802 24 8:1 /var/lib/containers/storage/vfs/dir/{$id} /mnt/layer rw,relatime shared:1 - ext4 /dev/sda1 rw\n"],
+            'snapshotter name inside a longer segment' => [$root('/srv/my-io.containerd.snapshotter.v1.native-backup/snapshots/5')],
+            'docker inside a longer segment' => [$root("/data/notdocker/vfs/dir/{$id}")],
+            'containers/storage inside a longer segment' => [$root("/data/mycontainers/storage/vfs/dir/{$id}")],
+            'vfs below another directory' => [$root("/data/vfs/dir/{$id}")],
+            'subdirectory of a native snapshot' => [$root('/var/lib/containerd/io.containerd.snapshotter.v1.native/snapshots/5/fs')],
+            'subdirectory of a docker vfs layer' => [$root("/var/lib/docker/vfs/dir/{$id}/sub")],
+            'native snapshot id that is not a number' => [$root('/var/lib/containerd/io.containerd.snapshotter.v1.native/snapshots/abc')],
+            'docker vfs init layer' => [$root("/var/lib/docker/vfs/dir/{$id}-init")],
+            'vfs id that is not 64 hex' => [$root('/var/lib/docker/vfs/dir/' . substr($id, 0, 63))],
+            'btrfs snapshot mounted elsewhere' => [$host . "804 24 0:30 /var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/7 /mnt/snap rw,relatime shared:1 - btrfs /dev/sda2 rw,subvolid=300,subvol=/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/7\n"],
+            'subdirectory of a btrfs snapshot' => [$btrfs('/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/7/sub')],
+            'btrfs snapshot id that is not a number' => [$btrfs('/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/abc')],
+            'btrfs snapshot being removed' => [$btrfs('/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/rm-7')],
+            'committed btrfs image layer' => [$btrfs('/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/snapshots/7')],
+            'btrfs snapshotter name inside a longer segment' => [$btrfs('/srv/old-io.containerd.snapshotter.v1.btrfs/active/7')],
+            // A root ending in an escaped newline does not end at the id once decoded.
+            'native snapshot followed by an escaped newline' => [$root("/srv/x/io.containerd.snapshotter.v1.native/snapshots/5{$nl}")],
+            'docker vfs layer followed by an escaped newline' => [$root("/var/lib/docker/vfs/dir/{$id}{$nl}")],
+            'btrfs snapshot followed by an escaped newline' => [$btrfs("/var/lib/containerd/io.containerd.snapshotter.v1.btrfs/active/7{$nl}")],
+        ];
+    }
+
+    /**
      * Podman and Buildah create /run/.containerenv in every container.
      */
     public function test_is_docker_detects_podman_from_run_containerenv(): void
@@ -740,6 +883,11 @@ YAML;
      */
     public static function hostMountInfos(): array
     {
+        $id = self::CONTAINER_ID;
+        $pod = self::POD_UID;
+        $nl = chr(92) . '012';
+        $host = "24 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n";
+
         return [
             'ext4 docker and kubernetes node' => [self::ext4HostMountInfo()],
             'btrfs' => [self::btrfsHostMountInfo()],
@@ -749,6 +897,11 @@ YAML;
             'kubernetes node with kubelet on its own filesystem' => [self::ownKubeletFilesystemHostMountInfo()],
             'live image' => ["25 1 0:32 / / rw,relatime shared:1 - overlay LiveOS_rootfs rw,lowerdir=/run/rootfsbase,upperdir=/run/overlayfs,workdir=/run/ovlwork\n"],
             'garbage' => ["not a mount table\n- - - -\n1 2 3\n\n"],
+            // Bind mounts of files whose names only start with a state file's name: once
+            // decoded, the root ends in a newline, not at the file.
+            'docker hostname followed by an escaped newline' => [$host . "900 24 259:2 /var/lib/docker/containers/{$id}/hostname{$nl} /srv/inventory/web-hostname rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n"],
+            'docker resolv.conf followed by an escaped newline' => [$host . "901 24 259:2 /var/lib/docker/containers/{$id}/resolv.conf{$nl} /srv/inventory/resolv rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n"],
+            'kubelet etc-hosts followed by an escaped newline' => [$host . "902 24 259:2 /var/lib/kubelet/pods/{$pod}/etc-hosts{$nl} /srv/inventory/etc-hosts rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n"],
         ];
     }
 
