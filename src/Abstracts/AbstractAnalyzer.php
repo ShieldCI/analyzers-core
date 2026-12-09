@@ -86,6 +86,20 @@ abstract class AbstractAnalyzer implements AnalyzerInterface
     private float $startTime = 0.0;
 
     /**
+     * The default configuredEnvironment() hands the get() of an injected
+     * repository without has(), to tell an unset app.env from one set to
+     * production (#174). The NUL keeps it from being any environment name a
+     * configuration holds.
+     */
+    private const CONFIG_UNSET = "\0" . self::CONFIG_UNSET_MARKER;
+
+    /**
+     * What an answer still carries, in any case, when a repository handed
+     * back CONFIG_UNSET transformed - trimmed, upper-cased or suffixed.
+     */
+    private const CONFIG_UNSET_MARKER = 'shieldci-app-env-unset';
+
+    /**
      * How many indexed files a run keeps for createIssueWithSnippet().
      *
      * An index costs one int per 32 lines plus a few small line blocks, so a handful covers an
@@ -582,47 +596,125 @@ abstract class AbstractAnalyzer implements AnalyzerInterface
      * - 'production-us' maps to 'production'
      * - 'staging-preview' maps to 'staging'
      *
-     * Subclasses can override this method to provide environment detection
-     * through other means (e.g., reading .env files directly).
+     * Where the configuration holds no app.env (see configuredEnvironment()),
+     * the environment is production. Subclasses can override this method to
+     * consult further sources first: AbstractFileAnalyzer reads the process
+     * environment and then the base path's .env (#174).
      *
      * @return string The mapped environment name (e.g., 'local', 'production', 'staging')
      */
     protected function getEnvironment(): string
     {
-        // Priority 1: use injected ConfigRepository when available (test-friendly)
-        if ($this->configRepository !== null && is_object($this->configRepository)) {
-            if (! method_exists($this->configRepository, 'get')) {
-                $rawEnv = 'production';
-            } else {
-                $configRepo = $this->configRepository;
-                /** @phpstan-var object $configRepo */
-                $callback = [$configRepo, 'get'];
-                if (! is_callable($callback)) {
-                    $rawEnv = 'production';
-                } else {
-                    /** @var callable(string, mixed): mixed $callback */
-                    $rawEnv = call_user_func($callback, 'app.env', 'production');
-                }
-            }
+        // Priority 1: use injected ConfigRepository when available (test-friendly).
+        // Asked with a default of 'production', as it always was, so a
+        // repository that hands its default back transformed reads as before.
+        if (is_object($this->configRepository)) {
+            $rawEnv = $this->askConfigRepository('get', 'app.env', 'production');
 
-            if (! is_string($rawEnv) || $rawEnv === '') {
-                $rawEnv = 'production';
-            }
-
-            return $this->applyEnvironmentMapping($rawEnv);
+            return $this->applyEnvironmentMapping(is_string($rawEnv) && $rawEnv !== '' ? $rawEnv : 'production');
         }
 
         // Priority 2: Fall back to global config() helper
-        $rawEnv = 'production'; // Default fallback
+        return $this->applyEnvironmentMapping(self::globalConfigEnvironment() ?? 'production');
+    }
 
-        if (function_exists('config')) {
-            $env = config('app.env');
-            if (is_string($env) && $env !== '') {
-                $rawEnv = $env;
+    /**
+     * The app.env the host's configuration holds, unmapped, or null where it
+     * holds no non-empty string or leaves it unset (#174). Unlike
+     * getEnvironment(), which reads both as production, this tells them
+     * apart, for a subclass with other sources to consult when there is no
+     * answer.
+     *
+     * An injected ConfigRepository is asked when there is one, in place of the
+     * global config() helper. One with has(), as Laravel's has, is asked
+     * whether app.env is set, and get() only when it is. One without is asked
+     * get() with a marker string no configuration holds as the default, and
+     * any answer that still carries the marker - however the repository
+     * transformed its default on the way back - is unset. A string, so a
+     * get() that types its default as one is still asked.
+     *
+     * A repository that cannot be asked, or throws when it is, is no answer
+     * (see askConfigRepository()).
+     */
+    protected function configuredEnvironment(): ?string
+    {
+        if (! is_object($this->configRepository)) {
+            return self::globalConfigEnvironment();
+        }
+
+        if ($this->configRepositoryMethod('has') !== null) {
+            // Only a has() that answers true says app.env is set: false is
+            // unset, and one that throws is no answer, as a get() that does.
+            if ($this->askConfigRepository('has', 'app.env') !== true) {
+                return null;
+            }
+
+            $rawEnv = $this->askConfigRepository('get', 'app.env', 'production');
+        } else {
+            $rawEnv = $this->askConfigRepository('get', 'app.env', self::CONFIG_UNSET);
+
+            if (is_string($rawEnv) && stripos($rawEnv, self::CONFIG_UNSET_MARKER) !== false) {
+                return null;
             }
         }
 
-        return $this->applyEnvironmentMapping($rawEnv);
+        return is_string($rawEnv) && $rawEnv !== '' ? $rawEnv : null;
+    }
+
+    /**
+     * What the injected ConfigRepository's $method answers for $arguments, or
+     * null where it has no such method to call (#174).
+     *
+     * Fenced: shouldRun() reaches here before analyze()'s try, so a call that
+     * throws - a store that is down, a default of a type it refuses - would
+     * escape analyze(). Whatever it throws, it is no answer: null.
+     */
+    private function askConfigRepository(string $method, mixed ...$arguments): mixed
+    {
+        $callback = $this->configRepositoryMethod($method);
+
+        if ($callback === null) {
+            return null;
+        }
+
+        try {
+            return $callback(...$arguments);
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * The injected ConfigRepository's $method as a callable, or null where
+     * there is no repository or no such method that can be called.
+     */
+    private function configRepositoryMethod(string $method): ?callable
+    {
+        $configRepo = $this->configRepository;
+
+        if (! is_object($configRepo) || ! method_exists($configRepo, $method)) {
+            return null;
+        }
+
+        $callback = [$configRepo, $method];
+
+        return is_callable($callback) ? $callback : null;
+    }
+
+    /**
+     * config('app.env') where the host provides config() and it holds a
+     * non-empty string, or null.
+     */
+    private static function globalConfigEnvironment(): ?string
+    {
+        if (function_exists('config')) {
+            $env = config('app.env');
+            if (is_string($env) && $env !== '') {
+                return $env;
+            }
+        }
+
+        return null;
     }
 
     /**

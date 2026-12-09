@@ -804,6 +804,80 @@ class AbstractAnalyzerTest extends TestCase
         }
     }
 
+    /**
+     * A repository whose get() throws is no answer, not an exception out of
+     * analyze(): shouldRun() reads the environment before analyze()'s try
+     * (#174).
+     */
+    public function testGetEnvironmentReadsAThrowingConfigRepositoryAsProduction(): void
+    {
+        $analyzer = new ConfigRepositoryProductionOnlyAnalyzer(new ThrowingConfigRepository());
+
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+        $this->assertSame(Status::Passed, $analyzer->analyze()->getStatus());
+    }
+
+    /**
+     * A repository whose get() takes only a string default is asked as it
+     * was before #174 split unset from production.
+     */
+    public function testGetEnvironmentAsksARepositoryWithAStringTypedDefault(): void
+    {
+        $unset = new ConfigRepositoryProductionOnlyAnalyzer(new StringDefaultConfigRepository([]));
+        $this->assertSame('production', $unset->exposedGetEnvironment());
+        $this->assertSame(Status::Passed, $unset->analyze()->getStatus());
+
+        $set = new ConfigRepositoryProductionOnlyAnalyzer(new StringDefaultConfigRepository(['app.env' => 'local']));
+        $this->assertSame('local', $set->exposedGetEnvironment());
+        $this->assertSame(Status::Skipped, $set->analyze()->getStatus());
+    }
+
+    /**
+     * A repository that hands back its default transformed is read as it
+     * was before #174: the default asked is still 'production'.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function defaultTransformingRepositories(): array
+    {
+        return [
+            'strtoupper' => ['upper', 'PRODUCTION'],
+            'trim' => ['trim', 'production'],
+            'suffixed' => ['suffix', 'production-x'],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('defaultTransformingRepositories')]
+    public function testGetEnvironmentReadsARepositoryThatTransformsItsDefaultAsBefore(string $mode, string $expected): void
+    {
+        $analyzer = new ConfigRepositoryAnalyzer(new BaseDefaultTransformingConfigRepository($mode));
+
+        $this->assertSame($expected, $analyzer->exposedGetEnvironment());
+    }
+
+    public function testGetEnvironmentMapsATrimmedDefault(): void
+    {
+        $GLOBALS['__shieldci_test_config'] = [];
+        config(['shieldci.environment_mapping' => ['production' => 'staging']]);
+
+        try {
+            $analyzer = new ConfigRepositoryAnalyzer(new BaseDefaultTransformingConfigRepository('trim'));
+            $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+        } finally {
+            $GLOBALS['__shieldci_test_config'] = [];
+        }
+    }
+
+    public function testGetEnvironmentReadsARepositoryWithHasAsBefore(): void
+    {
+        $unset = new ConfigRepositoryProductionOnlyAnalyzer(new BaseHasCapableConfigRepository([]));
+        $this->assertSame('production', $unset->exposedGetEnvironment());
+        $this->assertSame(Status::Passed, $unset->analyze()->getStatus());
+
+        $set = new ConfigRepositoryProductionOnlyAnalyzer(new BaseHasCapableConfigRepository(['app.env' => 'local']));
+        $this->assertSame('local', $set->exposedGetEnvironment());
+    }
+
     public function testGetEnvironmentHandlesEmptyStringFromConfigRepository(): void
     {
         $mockConfig = new MockConfigRepository(['app.env' => '']);
@@ -1767,6 +1841,78 @@ class MockConfigRepository
      * @return mixed
      */
     public function get(string $key, $default = null)
+    {
+        return $this->config[$key] ?? $default;
+    }
+}
+
+class ConfigRepositoryProductionOnlyAnalyzer extends ConfigRepositoryAnalyzer
+{
+    protected ?array $relevantEnvironments = ['production'];
+
+    public function shouldRun(): bool
+    {
+        return $this->isRelevantForCurrentEnvironment();
+    }
+}
+
+class ThrowingConfigRepository
+{
+    public function get(string $key, mixed $default = null): mixed
+    {
+        throw new \RuntimeException('config store down');
+    }
+}
+
+// A default typed string, as some hand-written repositories declare it.
+class StringDefaultConfigRepository
+{
+    /**
+     * @param array<string, string> $config
+     */
+    public function __construct(private array $config)
+    {
+    }
+
+    public function get(string $key, string $default = ''): string
+    {
+        return $this->config[$key] ?? $default;
+    }
+}
+
+class BaseDefaultTransformingConfigRepository
+{
+    public function __construct(private string $mode)
+    {
+    }
+
+    public function get(string $key, mixed $default = null): mixed
+    {
+        $default = is_string($default) ? $default : '';
+
+        return match ($this->mode) {
+            'upper' => strtoupper($default),
+            'trim' => trim($default),
+            default => $default . '-x',
+        };
+    }
+}
+
+class BaseHasCapableConfigRepository
+{
+    /**
+     * @param array<string, string> $config
+     */
+    public function __construct(private array $config)
+    {
+    }
+
+    public function has(string $key): bool
+    {
+        return array_key_exists($key, $this->config);
+    }
+
+    public function get(string $key, string $default = ''): string
     {
         return $this->config[$key] ?? $default;
     }

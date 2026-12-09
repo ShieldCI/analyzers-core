@@ -33,9 +33,27 @@ class AbstractFileAnalyzerTest extends TestCase
      */
     private array $lockedDirs = [];
 
+    /**
+     * APP_ENV as the process held it before the test - [$_SERVER, $_ENV,
+     * getenv()], null where a source had none - restored in tearDown().
+     * Cleared for each test, so a shell or CI that exports APP_ENV cannot
+     * decide the environment ahead of a fixture .env (#174).
+     *
+     * @var array{0: mixed, 1: mixed, 2: string|false}|null
+     */
+    private ?array $savedAppEnv = null;
+
     protected function setUp(): void
     {
         parent::setUp();
+
+        $this->savedAppEnv = [
+            array_key_exists('APP_ENV', $_SERVER) ? $_SERVER['APP_ENV'] : null,
+            array_key_exists('APP_ENV', $_ENV) ? $_ENV['APP_ENV'] : null,
+            getenv('APP_ENV'),
+        ];
+        $this->clearProcessAppEnv();
+        $GLOBALS['__shieldci_test_config'] = [];
 
         // Create temporary test directory structure
         $this->testDir = sys_get_temp_dir() . '/shield-ci-test-' . uniqid();
@@ -56,6 +74,25 @@ class AbstractFileAnalyzerTest extends TestCase
     {
         parent::tearDown();
 
+        $this->clearProcessAppEnv();
+
+        if ($this->savedAppEnv !== null) {
+            [$server, $env, $getenv] = $this->savedAppEnv;
+
+            if ($server !== null) {
+                $_SERVER['APP_ENV'] = $server;
+            }
+
+            if ($env !== null) {
+                $_ENV['APP_ENV'] = $env;
+            }
+
+            if ($getenv !== false) {
+                putenv('APP_ENV=' . $getenv);
+            }
+        }
+        $GLOBALS['__shieldci_test_config'] = [];
+
         foreach ($this->lockedDirs as $dir) {
             chmod($dir, 0755);
         }
@@ -65,6 +102,12 @@ class AbstractFileAnalyzerTest extends TestCase
         if (is_dir($this->testDir)) {
             $this->recursiveDelete($this->testDir);
         }
+    }
+
+    private function clearProcessAppEnv(): void
+    {
+        unset($_SERVER['APP_ENV'], $_ENV['APP_ENV']);
+        putenv('APP_ENV');
     }
 
     private function recursiveDelete(string $dir): void
@@ -1028,34 +1071,539 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame('env-local', $analyzer->exposedGetEnvironment());
     }
 
+    // =========================================================================
+    // Which source decides APP_ENV - #174
+    //
+    // The host's config('app.env') first, then the process environment
+    // ($_SERVER, $_ENV, getenv(), as Laravel's adapters read it), then the
+    // base path's .env, then 'production'. A leftover .env used to beat a
+    // config or process environment of production whenever a base path was
+    // set, which the laravel host always does.
+    // =========================================================================
+
+    public function testConfigAppEnvBeatsTheEnvFile(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        config(['app.env' => 'production']);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+    }
+
+    public function testAnInjectedConfigRepositoryAppEnvBeatsTheEnvFile(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $analyzer = new ConfigRepositoryFileAnalyzer(new FileAnalyzerConfigRepository(['app.env' => 'production']));
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+    }
+
     /**
-     * Which of .env and the process environment decides APP_ENV is out of
-     * scope for #174: the file keeps winning, and its ${APP_ENV} reads the
-     * file's earlier value rather than the process one.
+     * An injected repository stands in for config(), as it does for
+     * AbstractAnalyzer::getEnvironment().
      */
-    public function testAProcessAppEnvDoesNotOverrideTheFile(): void
+    public function testAnInjectedConfigRepositoryIsReadInsteadOfConfig(): void
+    {
+        config(['app.env' => 'local']);
+
+        $analyzer = new ConfigRepositoryFileAnalyzer(new FileAnalyzerConfigRepository(['app.env' => 'staging']));
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function processEnvironmentSources(): array
+    {
+        return [
+            '$_SERVER' => ['server'],
+            '$_ENV' => ['env'],
+            'getenv()' => ['getenv'],
+        ];
+    }
+
+    #[DataProvider('processEnvironmentSources')]
+    public function testAProcessAppEnvBeatsTheEnvFile(string $source): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        $this->setProcessAppEnv($source, 'staging');
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+    }
+
+    #[DataProvider('processEnvironmentSources')]
+    public function testAProcessAppEnvDecidesWithNoEnvFile(string $source): void
+    {
+        $this->setProcessAppEnv($source, 'staging');
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+    }
+
+    public function testTheProcessEnvironmentIsReadServerThenEnvThenGetenv(): void
+    {
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->setProcessAppEnv('server', 'from-server');
+        $this->setProcessAppEnv('env', 'from-env');
+        $this->setProcessAppEnv('getenv', 'from-getenv');
+        $this->assertSame('from-server', $analyzer->exposedGetEnvironment());
+
+        unset($_SERVER['APP_ENV']);
+        $this->assertSame('from-env', $analyzer->exposedGetEnvironment());
+
+        unset($_ENV['APP_ENV']);
+        $this->assertSame('from-getenv', $analyzer->exposedGetEnvironment());
+
+        // A non-scalar is skipped for the next source.
+        $_SERVER['APP_ENV'] = ['not', 'scalar'];
+        $this->assertSame('from-getenv', $analyzer->exposedGetEnvironment());
+    }
+
+    #[DataProvider('processEnvironmentSources')]
+    public function testConfigAppEnvBeatsTheProcessEnvironment(string $source): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        $this->setProcessAppEnv($source, 'staging');
+        config(['app.env' => 'production']);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+
+        $injected = new ConfigRepositoryFileAnalyzer(new FileAnalyzerConfigRepository(['app.env' => 'testing']));
+        $injected->setBasePath($this->testDir);
+        $this->assertSame('testing', $injected->exposedGetEnvironment());
+    }
+
+    public function testTheEnvFileDecidesWhenNeitherConfigNorTheProcessEnvironmentDoes(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+
+        $injected = new ConfigRepositoryFileAnalyzer(new FileAnalyzerConfigRepository([]));
+        $injected->setBasePath($this->testDir);
+        $this->assertSame('local', $injected->exposedGetEnvironment());
+    }
+
+    /**
+     * A config value that is no non-empty string is no answer: unset is told
+     * apart from production, so the next source decides.
+     *
+     * @return array<string, array{mixed}>
+     */
+    public static function configValuesThatAreNoAnswer(): array
+    {
+        return [
+            'null' => [null],
+            'empty' => [''],
+            'false' => [false],
+            'true' => [true],
+            'an int' => [1],
+            'an array' => [['production']],
+        ];
+    }
+
+    #[DataProvider('configValuesThatAreNoAnswer')]
+    public function testAConfigValueThatIsNoAnswerFallsThroughToTheProcessEnvironment(mixed $value): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        $this->setProcessAppEnv('server', 'staging');
+        config(['app.env' => $value]);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+
+        $injected = new ConfigRepositoryFileAnalyzer(new FileAnalyzerConfigRepository(['app.env' => $value]));
+        $injected->setBasePath($this->testDir);
+        $this->assertSame('staging', $injected->exposedGetEnvironment());
+    }
+
+    #[DataProvider('configValuesThatAreNoAnswer')]
+    public function testAConfigValueThatIsNoAnswerFallsThroughToTheEnvFile(mixed $value): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        config(['app.env' => $value]);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * A repository that cannot be asked is no answer either.
+     */
+    public function testARepositoryThatCannotBeAskedFallsThroughToTheEnvFile(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $noGet = new ConfigRepositoryFileAnalyzer(new \stdClass());
+        $noGet->setBasePath($this->testDir);
+        $this->assertSame('local', $noGet->exposedGetEnvironment());
+
+        $privateGet = new ConfigRepositoryFileAnalyzer(new FileAnalyzerPrivateGetConfigRepository());
+        $privateGet->setBasePath($this->testDir);
+        $this->assertSame('local', $privateGet->exposedGetEnvironment());
+    }
+
+    /**
+     * A process APP_ENV that phpdotenv's readers call defined keeps the
+     * file's from being applied, as its immutable writer does, even when
+     * env() then turns it into true, false, null or ''. That is no
+     * environment name, so the environment is production, not the file's.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function processValuesThatAreNoAnswer(): array
+    {
+        $cases = [];
+
+        foreach (['server', 'env', 'getenv'] as $source) {
+            foreach (['', 'null', '(null)', 'empty', 'true', 'FALSE', '""', "''"] as $value) {
+                $cases["{$source} '{$value}'"] = [$source, $value];
+            }
+        }
+
+        return $cases;
+    }
+
+    #[DataProvider('processValuesThatAreNoAnswer')]
+    public function testADefinedProcessValueThatIsNoAnswerKeepsTheEnvFileOut(string $source, string $value): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        $this->setProcessAppEnv($source, $value);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * ServerConstAdapter and EnvConstAdapter read a bool as 'true' or
+     * 'false': defined, and no environment name.
+     */
+    public function testABooleanServerAppEnvKeepsTheEnvFileOut(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $_SERVER['APP_ENV'] = true;
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+
+        $_SERVER['APP_ENV'] = false;
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * phpdotenv's MultiReader stops at the first source that defines
+     * APP_ENV, even an empty one: a later source's value is never read.
+     */
+    public function testTheFirstProcessSourceThatDefinesAppEnvDecides(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $_SERVER['APP_ENV'] = '';
+        $_ENV['APP_ENV'] = 'staging';
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+
+        unset($_SERVER['APP_ENV']);
+        $_ENV['APP_ENV'] = 'null';
+        putenv('APP_ENV=staging');
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * What phpdotenv's readers skip defines nothing: a null or non-scalar
+     * $_SERVER or $_ENV value (isset() and is_scalar() fail), and a
+     * getenv() with no such variable. The next source, then the file,
+     * decides.
+     */
+    public function testAProcessValueThePhpdotenvReadersSkipDefinesNothing(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $_SERVER['APP_ENV'] = null;
+        $_ENV['APP_ENV'] = ['not', 'scalar'];
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+
+        putenv('APP_ENV=staging');
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+    }
+
+    public function testAQuotedProcessAppEnvLosesItsQuotes(): void
+    {
+        $this->setProcessAppEnv('server', '"staging"');
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+    }
+
+    public function testMappingAppliesToTheConfigAnswer(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        config(['app.env' => 'production-us', 'shieldci.environment_mapping' => ['production-us' => 'production']]);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+
+        $injected = new ConfigRepositoryFileAnalyzer(new FileAnalyzerConfigRepository(['app.env' => 'production-us']));
+        $injected->setBasePath($this->testDir);
+        $this->assertSame('production', $injected->exposedGetEnvironment());
+    }
+
+    #[DataProvider('processEnvironmentSources')]
+    public function testMappingAppliesToTheProcessAnswer(string $source): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        $this->setProcessAppEnv($source, 'staging-preview');
+        config(['shieldci.environment_mapping' => ['staging-preview' => 'staging']]);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+    }
+
+    public function testMappingAppliesToTheEnvFileAnswer(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local-test\n");
+        config(['shieldci.environment_mapping' => ['local-test' => 'local']]);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+    }
+
+    public function testMappingAppliesToTheProductionDefault(): void
+    {
+        config(['shieldci.environment_mapping' => ['production' => 'staging']]);
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * With no base path there is no .env to read, but the order is
+     * otherwise the same: config, then the process environment, then
+     * production.
+     */
+    #[DataProvider('processEnvironmentSources')]
+    public function testWithNoBasePathTheProcessEnvironmentStillDecides(string $source): void
+    {
+        $this->setProcessAppEnv($source, 'staging');
+
+        $this->assertSame('staging', (new ConcreteFileAnalyzer())->exposedGetEnvironment());
+    }
+
+    public function testWithNoBasePathConfigBeatsTheProcessEnvironment(): void
+    {
+        $this->setProcessAppEnv('server', 'staging');
+        config(['app.env' => 'local']);
+
+        $this->assertSame('local', (new ConcreteFileAnalyzer())->exposedGetEnvironment());
+    }
+
+    public function testWithNoBasePathAndNoAnswerTheEnvironmentIsProduction(): void
+    {
+        $this->assertSame('production', (new ConcreteFileAnalyzer())->exposedGetEnvironment());
+    }
+
+    /**
+     * The analyzer the bug reached: production-only, under a host whose
+     * config says production, with a leftover local .env. It used to skip.
+     */
+    public function testAProductionOnlyAnalyzerRunsUnderProductionConfigDespiteALocalEnvFile(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        config(['app.env' => 'production']);
+
+        $analyzer = new ProductionOnlyFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame(Status::Passed, $analyzer->analyze()->getStatus());
+    }
+
+    /**
+     * A process APP_ENV keeps the file's from being applied at all, so the
+     * file's ${APP_ENV} is never expanded from it either. With none, the
+     * file is read and its ${APP_ENV} reads its own earlier value.
+     */
+    public function testAProcessAppEnvOverridesTheFile(): void
     {
         file_put_contents($this->testDir . '/.env', "APP_ENV=local\nAPP_ENV=\${APP_ENV}-2\n");
 
         $analyzer = new ConcreteFileAnalyzer();
         $analyzer->setBasePath($this->testDir);
 
-        $hadServer = array_key_exists('APP_ENV', $_SERVER);
-        $server = $_SERVER['APP_ENV'] ?? null;
-        $getenv = getenv('APP_ENV');
+        $_SERVER['APP_ENV'] = 'staging';
+        putenv('APP_ENV=staging');
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
 
-        try {
-            $_SERVER['APP_ENV'] = 'staging';
-            putenv('APP_ENV=staging');
+        $_SERVER['APP_ENV'] = 'null';
+        putenv('APP_ENV=null');
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
 
-            $this->assertSame('local-2', $analyzer->exposedGetEnvironment());
-        } finally {
-            if ($hadServer) {
-                $_SERVER['APP_ENV'] = $server;
-            } else {
-                unset($_SERVER['APP_ENV']);
-            }
-            putenv(is_string($getenv) ? 'APP_ENV=' . $getenv : 'APP_ENV');
+        $this->clearProcessAppEnv();
+        $this->assertSame('local-2', $analyzer->exposedGetEnvironment());
+    }
+
+    public function testAProcessNullAppEnvIsNotExpandedIntoTheFilesAppEnv(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=\${APP_ENV}\n");
+        $this->setProcessAppEnv('server', 'null');
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($this->testDir);
+
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * A repository whose get() throws is no answer, not an exception out of
+     * analyze(): shouldRun() reads the environment before analyze()'s try.
+     */
+    public function testAThrowingConfigRepositoryIsNoAnswer(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=production\n");
+
+        $analyzer = new ConfigRepositoryProductionOnlyFileAnalyzer(new ThrowingFileAnalyzerConfigRepository());
+        $analyzer->setBasePath($this->testDir);
+        $this->assertSame(Status::Passed, $analyzer->analyze()->getStatus());
+
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * A repository whose get() takes only a string default is asked as
+     * before, and an unset app.env is still told apart from production.
+     */
+    public function testARepositoryWithAStringTypedDefaultIsAsked(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $unset = new ConfigRepositoryProductionOnlyFileAnalyzer(new StringDefaultFileAnalyzerConfigRepository([]));
+        $unset->setBasePath($this->testDir);
+        $this->assertSame('local', $unset->exposedGetEnvironment());
+
+        $set = new ConfigRepositoryProductionOnlyFileAnalyzer(new StringDefaultFileAnalyzerConfigRepository(['app.env' => 'production']));
+        $set->setBasePath($this->testDir);
+        $this->assertSame('production', $set->exposedGetEnvironment());
+        $this->assertSame(Status::Passed, $set->analyze()->getStatus());
+    }
+
+    /**
+     * A repository that hands back its default transformed. The marker
+     * asked as the default is still read as unset (#174).
+     *
+     * @return array<string, array{string}>
+     */
+    public static function defaultTransformingRepositories(): array
+    {
+        return [
+            'strtoupper' => ['upper'],
+            'trim' => ['trim'],
+            'suffixed' => ['suffix'],
+        ];
+    }
+
+    #[DataProvider('defaultTransformingRepositories')]
+    public function testARepositoryThatTransformsItsDefaultIsReadAsUnset(string $mode): void
+    {
+        $analyzer = new ConfigRepositoryFileAnalyzer(new DefaultTransformingConfigRepository($mode));
+        $analyzer->setBasePath($this->testDir);
+        $this->assertSame('production', $analyzer->exposedGetEnvironment());
+
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        $this->assertSame('local', $analyzer->exposedGetEnvironment());
+
+        $this->setProcessAppEnv('server', 'staging');
+        $this->assertSame('staging', $analyzer->exposedGetEnvironment());
+    }
+
+    /**
+     * A repository with has(), as Laravel's has, is asked whether app.env is
+     * set: has() false is unset, has() true reads get() (#174).
+     */
+    public function testARepositoryWithHasIsAskedWhetherAppEnvIsSet(): void
+    {
+        $unset = new ConfigRepositoryFileAnalyzer(new HasCapableConfigRepository([]));
+        $unset->setBasePath($this->testDir);
+        $this->assertSame('production', $unset->exposedGetEnvironment());
+
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+        $this->assertSame('local', $unset->exposedGetEnvironment());
+
+        $this->setProcessAppEnv('server', 'staging');
+        $this->assertSame('staging', $unset->exposedGetEnvironment());
+
+        $set = new ConfigRepositoryFileAnalyzer(new HasCapableConfigRepository(['app.env' => 'testing']));
+        $set->setBasePath($this->testDir);
+        $this->assertSame('testing', $set->exposedGetEnvironment());
+    }
+
+    /**
+     * has() true but get() answering no non-empty string, or has() that
+     * throws, is no answer.
+     */
+    public function testARepositoryWithHasThatGivesNoNameIsNoAnswer(): void
+    {
+        file_put_contents($this->testDir . '/.env', "APP_ENV=local\n");
+
+        $empty = new ConfigRepositoryFileAnalyzer(new HasCapableConfigRepository(['app.env' => '']));
+        $empty->setBasePath($this->testDir);
+        $this->assertSame('local', $empty->exposedGetEnvironment());
+
+        $throwing = new ConfigRepositoryProductionOnlyFileAnalyzer(new ThrowingHasConfigRepository());
+        $throwing->setBasePath($this->testDir);
+        $this->assertSame('local', $throwing->exposedGetEnvironment());
+    }
+
+    /**
+     * Set APP_ENV in one source of the process environment: 'server'
+     * ($_SERVER), 'env' ($_ENV) or 'getenv' (putenv()).
+     */
+    private function setProcessAppEnv(string $source, string $value): void
+    {
+        if ($source === 'server') {
+            $_SERVER['APP_ENV'] = $value;
+        } elseif ($source === 'env') {
+            $_ENV['APP_ENV'] = $value;
+        } else {
+            $this->assertSame('getenv', $source);
+            putenv('APP_ENV=' . $value);
         }
     }
 
@@ -9128,6 +9676,129 @@ class ProductionOnlyFileAnalyzer extends ConcreteFileAnalyzer
     public function shouldRun(): bool
     {
         return $this->isRelevantForCurrentEnvironment();
+    }
+}
+
+// Takes a config repository, as a laravel analyzer injects one (#174).
+class ConfigRepositoryFileAnalyzer extends ConcreteFileAnalyzer
+{
+    public function __construct(mixed $configRepository)
+    {
+        $this->configRepository = $configRepository;
+    }
+}
+
+class FileAnalyzerConfigRepository
+{
+    /**
+     * @param array<string, mixed> $config
+     */
+    public function __construct(private array $config)
+    {
+    }
+
+    public function get(string $key, mixed $default = null): mixed
+    {
+        return array_key_exists($key, $this->config) ? $this->config[$key] : $default;
+    }
+}
+
+class ConfigRepositoryProductionOnlyFileAnalyzer extends ProductionOnlyFileAnalyzer
+{
+    public function __construct(mixed $configRepository)
+    {
+        $this->configRepository = $configRepository;
+    }
+}
+
+class ThrowingFileAnalyzerConfigRepository
+{
+    public function get(string $key, mixed $default = null): mixed
+    {
+        throw new \RuntimeException('config store down');
+    }
+}
+
+// A default typed string, as some hand-written repositories declare it.
+class StringDefaultFileAnalyzerConfigRepository
+{
+    /**
+     * @param array<string, string> $config
+     */
+    public function __construct(private array $config)
+    {
+    }
+
+    public function get(string $key, string $default = ''): string
+    {
+        return $this->config[$key] ?? $default;
+    }
+}
+
+// Hands back its default transformed, as a repository that normalises
+// values might.
+class DefaultTransformingConfigRepository
+{
+    public function __construct(private string $mode)
+    {
+    }
+
+    public function get(string $key, mixed $default = null): mixed
+    {
+        $default = is_string($default) ? $default : '';
+
+        return match ($this->mode) {
+            'upper' => strtoupper($default),
+            'trim' => trim($default),
+            default => $default . '-x',
+        };
+    }
+}
+
+// has() and get() as Laravel's Repository offers them, the default typed
+// string.
+class HasCapableConfigRepository
+{
+    /**
+     * @param array<string, string> $config
+     */
+    public function __construct(private array $config)
+    {
+    }
+
+    public function has(string $key): bool
+    {
+        return array_key_exists($key, $this->config);
+    }
+
+    public function get(string $key, string $default = ''): string
+    {
+        return $this->config[$key] ?? $default;
+    }
+}
+
+class ThrowingHasConfigRepository
+{
+    public function has(string $key): bool
+    {
+        throw new \RuntimeException('config store down');
+    }
+
+    public function get(string $key, mixed $default = null): mixed
+    {
+        return 'production';
+    }
+}
+
+// get() exists but call_user_func() cannot reach it.
+class FileAnalyzerPrivateGetConfigRepository
+{
+    /**
+     * @phpstan-ignore method.unused
+     */
+    private function get(string $key, mixed $default = null): mixed
+    {
+        return $default;
     }
 }
 
