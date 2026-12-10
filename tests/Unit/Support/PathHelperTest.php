@@ -211,9 +211,93 @@ class PathHelperTest extends TestCase
         $this->assertSame('/var/www/project/src', PathHelper::join('/var/www/project', '/src'));
     }
 
-    public function test_join_strips_a_leading_backslash_off_the_segment(): void
+    public function test_join_strips_a_leading_backslash_off_the_segment_on_windows(): void
     {
-        $this->assertSame('/var/www/project/src', PathHelper::join('/var/www/project', '\\src'));
+        $this->assertSame('/var/www/project/src', PathHelper::join('/var/www/project', '\\src', windows: true));
+        $this->assertSame('/var/www/project/src', PathHelper::join('/var/www/project', '\\\\src', windows: true));
+        $this->assertSame('/var/www/project/src', PathHelper::join('/var/www/project', '\\/src', windows: true));
+        $this->assertSame('C:\\proj/app', PathHelper::join('C:\\proj', '\\app', windows: true));
+    }
+
+    // =========================================================================
+    // join() and a leading backslash on POSIX - ShieldCI/analyzers-core#242
+    //
+    // On POSIX '\' is an ordinary filename byte, so '\w' names a directory
+    // called '\w'. Trimming it as a separator joined '\w' on as 'w', and the
+    // analyzer walked a different directory or recorded the entry missing.
+    // =========================================================================
+
+    public function test_join_keeps_a_leading_backslash_on_posix(): void
+    {
+        $this->assertSame('/var/www/project/\\w', PathHelper::join('/var/www/project', '\\w', windows: false));
+        $this->assertSame('/var/www/project/\\\\w', PathHelper::join('/var/www/project', '\\\\w', windows: false));
+        $this->assertSame('/var/www/project/\\w/Http', PathHelper::join('/var/www/project', '\\w/Http', windows: false));
+        $this->assertSame('/\\w', PathHelper::join('/', '\\w', windows: false));
+    }
+
+    public function test_join_trims_only_forward_slashes_before_a_backslash_on_posix(): void
+    {
+        // Only '/' leads on POSIX, so the '\' after it starts the name.
+        $this->assertSame('/b/\\w', PathHelper::join('/b', '/\\w', windows: false));
+        $this->assertSame('/b/\\w', PathHelper::join('/b', '//\\w', windows: false));
+        $this->assertSame('/\\w', PathHelper::join('', '/\\w', windows: false));
+        // On Windows the whole run is separators, as before.
+        $this->assertSame('/b/w', PathHelper::join('/b', '/\\w', windows: true));
+        $this->assertSame('/\\w', PathHelper::join('', '/\\w', windows: true));
+    }
+
+    public function test_join_answers_a_leading_backslash_path_as_itself_for_an_empty_base(): void
+    {
+        // The answer the empty-base branch gave before #242, and still gives
+        // on Windows: with no base, '\w' is '\w' on either platform.
+        $this->assertSame('\\w', PathHelper::join('', '\\w', windows: false));
+        $this->assertSame('\\w', PathHelper::join('', '\\w', windows: true));
+        $this->assertSame('\\', PathHelper::join('', '\\', windows: false));
+        $this->assertSame('\\', PathHelper::join('', '\\', windows: true));
+    }
+
+    public function test_join_does_not_leave_a_leading_slash_where_a_backslash_dot_segment_collapsed_on_posix(): void
+    {
+        // withoutDotSegments() still folds '\.' as a '.' segment, which
+        // exposed the '/' after it once the '\' was no longer trimmed: the
+        // join came back with '//', a second spelling of the same file.
+        $this->assertSame('/b/w', PathHelper::join('/b', '\\./w', windows: false));
+        $this->assertSame('/b/w', PathHelper::join('/b', '\\.\\./w', windows: false));
+        $this->assertSame('/b/w', PathHelper::join('/b', '/\\./w', windows: false));
+        // With no base it must not come back rooted at '/'.
+        $this->assertSame('w', PathHelper::join('', '\\./w', windows: false));
+        $this->assertSame('/w', PathHelper::join('', '/\\./w', windows: false));
+        // Windows, as before.
+        $this->assertSame('/b/w', PathHelper::join('/b', '\\./w', windows: true));
+        $this->assertSame('\\w', PathHelper::join('', '\\./w', windows: true));
+    }
+
+    public function test_join_keeps_a_backslash_after_a_leading_dot_slash_segment_on_posix(): void
+    {
+        // A '.' segment ended by '/' takes only the '/' run on POSIX: the '\'
+        // after it starts the name. It used to take the whole '/\' run.
+        $bs = chr(92);
+        $this->assertSame('/b/' . $bs . 'w', PathHelper::join('/b', './' . $bs . 'w', windows: false));
+        $this->assertSame('/b/' . $bs . 'w', PathHelper::join('/b', './/' . $bs . 'w', windows: false));
+        $this->assertSame('/b/' . $bs . 'w', PathHelper::join('/b', '/./' . $bs . 'w', windows: false));
+        $this->assertSame($bs . 'w', PathHelper::join('', './' . $bs . 'w', windows: false));
+        // Controls: '.' then '\' is still a '.' segment (#84), and './app' is 'app'.
+        $this->assertSame('/b/app', PathHelper::join('/b', '.' . $bs . 'app', windows: false));
+        $this->assertSame('/b/app', PathHelper::join('/b', './app', windows: false));
+        // Windows, as before: every separator after the '.' goes.
+        $this->assertSame('/b/w', PathHelper::join('/b', './' . $bs . 'w', windows: true));
+        $this->assertSame('/b/w', PathHelper::join('/b', '/./' . $bs . 'w', windows: true));
+        $this->assertSame('/b/app', PathHelper::join('/b', '.' . $bs . 'app', windows: true));
+    }
+
+    public function test_join_still_trims_leading_forward_slashes_on_posix(): void
+    {
+        // Controls: only a '\'-led segment changed on POSIX.
+        $this->assertSame('/var/www/project/app', PathHelper::join('/var/www/project', '/app', windows: false));
+        $this->assertSame('/var/www/project/app', PathHelper::join('/var/www/project', 'app', windows: false));
+        $this->assertSame('/var/www/project/app', PathHelper::join('/var/www/project', '//app', windows: false));
+        $this->assertSame('/app', PathHelper::join('', '/app', windows: false));
+        $this->assertSame('app', PathHelper::join('', 'app', windows: false));
     }
 
     public function test_join_keeps_a_base_of_only_separators_anchored_at_the_root(): void
