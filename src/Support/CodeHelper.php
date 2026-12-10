@@ -10,37 +10,261 @@ namespace ShieldCI\AnalyzersCore\Support;
 class CodeHelper
 {
     /**
-     * Calculate cyclomatic complexity of code.
+     * Calculate cyclomatic complexity of code: 1, plus one per decision point.
      *
-     * The decision-point patterns run over the code with its comments and string contents
-     * blanked (FileParser::stripCommentsAndStrings()), so `// if (x)` or `"a ? b : c"`
-     * adds nothing. Accepts a fragment without an opening tag; see stripAsPhp().
+     * Counts on the code's PHP tokens, so a comment, a string or inline HTML adds nothing.
+     * A decision point is:
+     *  - `if`, `elseif` (the `if` of `else if`), `while` (of `do`-`while` too), `for`,
+     *    `foreach`, `catch`;
+     *  - a switch `case` (an enum's `case` declares a member and is not one; `default` is not);
+     *  - a match arm other than `default`, once however many conditions it lists, as `case`;
+     *  - `&&`, `||`, `and`, `or` (`xor` evaluates both sides and is not), `??` and `??=`;
+     *  - a ternary `?`, the short `?:` included. The `?` of a nullable type (`?int $a`,
+     *    `): ?int`) and of `?->` is not.
+     * A keyword used as a name (`->for(`, `Foo::match()`, `function if()`, `const CASE`, the
+     * named argument `for:`) is not a decision point.
+     *
+     * Accepts a fragment without an opening tag; see tokenizeAsPhp(). A leading UTF-8 byte
+     * order mark is dropped first, and so is a `#!` line followed by an open tag or markup (as
+     * isFileOrTemplate() reads a start), as in an executable script; a `#!` line before code
+     * without a tag stays a comment. Reads the
+     * tokens once.
      */
     public static function calculateComplexity(string $code): int
     {
+        $code = (string) preg_replace('/^(?:\xEF\xBB\xBF)?(?:#![^\n]*\n(?=\s*<(?:\?|[a-zA-Z!\/])))?/', '', $code);
+
+        // Literal text in an interpolated string, heredoc, nowdoc or backtick command is dropped
+        // with inline HTML: a piece of it can read `?` or `)`, and is() compares text.
+        $tokens = array_values(array_filter(
+            self::tokenizeAsPhp($code),
+            static fn (\PhpToken $token): bool => ! $token->isIgnorable() && ! $token->is([T_INLINE_HTML, T_ENCAPSED_AND_WHITESPACE])
+        ));
+
         $complexity = 1; // Base complexity
-        $code = self::stripAsPhp($code, FileParser::stripCommentsAndStrings(...));
 
-        // Count decision points
-        $patterns = [
-            '/\bif\s*\(/i', // also the `if` of `else if`
-            '/\belseif\s*\(/i',
-            '/\bwhile\s*\(/i',
-            '/\bfor\s*\(/i',
-            '/\bforeach\s*\(/i',
-            '/\bcase\s+/i',
-            '/\bcatch\s*\(/i',
-            '/\?\?/',  // Null coalescing
-            '/\?.*:/', // Ternary
-            '/&&/',
-            '/\|\|/',
-        ];
+        // One entry per open bracket (`(`, `[`, `#[`, `{`, `{$`, `${`): 'enum' or 'match' for the
+        // body of either, 'attribute' for `#[`, 'other' for the rest. $armDefault is, per open match body,
+        // whether its current arm is `default`, or null between an arm's `=>` and its `,`.
+        // $owner maps a bracket depth to the construct whose body the next `{` there opens.
+        $stack = [];
+        $armDefault = [];
+        $owner = [];
+        $afterAttribute = false; // whether the token just read closed an attribute group
 
-        foreach ($patterns as $pattern) {
-            $complexity += preg_match_all($pattern, $code);
+        foreach ($tokens as $i => $token) {
+            $depth = count($stack);
+            $prevClosedAttribute = $afterAttribute;
+            $afterAttribute = false;
+            $inMatch = $depth > 0 && $stack[$depth - 1] === 'match';
+
+            if ($inMatch && ! array_key_exists($depth, $armDefault)) {
+                // The first token of an arm: its conditions run up to its `=>`.
+                $armDefault[$depth] = $token->is(T_DEFAULT);
+            }
+
+            if ($token->is(['(', '[', '{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES, T_ATTRIBUTE])) {
+                // A `{` opens the body of an enum or match declared at this depth; `{$` in a
+                // string (T_CURLY_OPEN) has the same text but a different id.
+                $opensBody = $token->id === ord('{');
+                $stack[] = $opensBody ? ($owner[$depth] ?? 'other') : ($token->is(T_ATTRIBUTE) ? 'attribute' : 'other');
+
+                if ($opensBody) {
+                    unset($owner[$depth]);
+                }
+
+                continue;
+            }
+
+            if ($token->is([')', ']', '}'])) {
+                $afterAttribute = array_pop($stack) === 'attribute';
+                unset($armDefault[$depth], $owner[$depth]);
+
+                continue;
+            }
+
+            if ($inMatch && $token->is([T_DOUBLE_ARROW, ','])) {
+                $default = $armDefault[$depth];
+
+                if ($token->text === ',' && $default === null) {
+                    unset($armDefault[$depth]);
+                } elseif ($token->text === '=>' && $default !== null) {
+                    $complexity += $default ? 0 : 1;
+                    $armDefault[$depth] = null;
+                }
+
+                continue;
+            }
+
+            if ($token->text === '?') {
+                $complexity += $prevClosedAttribute || self::isMisreadOpenTag($tokens, $i) || self::isNullableTypeMark($tokens, $i) ? 0 : 1;
+
+                continue;
+            }
+
+            if (self::isKeywordUsedAsName($tokens, $i)) {
+                continue;
+            }
+
+            if ($token->is([T_ENUM, T_MATCH])) {
+                $owner[$depth] = $token->is(T_ENUM) ? 'enum' : 'match';
+
+                continue;
+            }
+
+            if ($token->is(T_CASE)) {
+                $complexity += $depth > 0 && $stack[$depth - 1] === 'enum' ? 0 : 1;
+
+                continue;
+            }
+
+            $complexity += $token->is([
+                T_IF, T_ELSEIF, T_WHILE, T_FOR, T_FOREACH, T_CATCH,
+                T_BOOLEAN_AND, T_BOOLEAN_OR, T_LOGICAL_AND, T_LOGICAL_OR,
+                T_COALESCE, T_COALESCE_EQUAL,
+            ]) ? 1 : 0;
         }
 
         return $complexity;
+    }
+
+    /**
+     * Whether the `?` at $i is part of an open tag read as code: a fragment is lexed after a
+     * `<?php ` put in front, so a tag after leading text (`Title <?php`, `Title <?=`) comes out
+     * as `<`, `?` and then `php` or `=`. No ternary has a `<` right before its `?`.
+     *
+     * @param  array<int, \PhpToken>  $tokens  Significant tokens only
+     */
+    private static function isMisreadOpenTag(array $tokens, int $i): bool
+    {
+        $next = $tokens[$i + 1] ?? null;
+
+        return ($tokens[$i - 1] ?? null)?->text === '<'
+            && $next !== null
+            && ($next->text === '=' || ($next->is(T_STRING) && strtolower($next->text) === 'php'));
+    }
+
+    /**
+     * Whether the `?` at $i marks a nullable type rather than a ternary: it follows `(`, `,`,
+     * the `:` of a return type, `const` or a visibility, `readonly` or `var` modifier, none of
+     * which can come before a ternary unless it names a constant or property
+     * (`Modifiers::PUBLIC ? 1 : 2`), or it is followed by a type name and then a variable or
+     * `...`, two operands no ternary can have side by side (`static ?int $a`), or by `&`, an
+     * optional `...` and the variable of a parameter (`private(set) ?int &$x)`; PHP before 8.4
+     * lexes that visibility as `private ( set )`), see endsAsParameter(). The caller
+     * handles a `?` after an attribute group, whose `]` could otherwise close an array index.
+     *
+     * @param  array<int, \PhpToken>  $tokens  Significant tokens only
+     */
+    private static function isNullableTypeMark(array $tokens, int $i): bool
+    {
+        $prev = $tokens[$i - 1] ?? null;
+        $member = ($tokens[$i - 2] ?? null)?->is([T_DOUBLE_COLON, T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR]) === true;
+
+        if ($prev !== null && ! $member && $prev->is(['(', ',', ':', T_CONST, T_PUBLIC, T_PROTECTED, T_PRIVATE, T_READONLY, T_VAR])) {
+            return true;
+        }
+
+        $type = $tokens[$i + 1] ?? null;
+        $after = $tokens[$i + 2] ?? null;
+
+        if ($type === null || $after === null
+            || ! $type->is([T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_ARRAY, T_CALLABLE, T_STATIC])) {
+            return false;
+        }
+
+        if ($after->text !== '&') {
+            return $after->is([T_VARIABLE, T_ELLIPSIS]);
+        }
+
+        // By reference (`private(set) ?int &$x`): up to the variable this reads like the
+        // ternary `$c ? FOO &$b : 2`; what follows the variable decides.
+        $k = $i + 3 + (($tokens[$i + 3] ?? null)?->is(T_ELLIPSIS) === true ? 1 : 0);
+
+        return ($tokens[$k] ?? null)?->is(T_VARIABLE) === true && self::endsAsParameter($tokens, $k + 1);
+    }
+
+    /**
+     * Whether the tokens from $k on, after `? Type &$var`, continue a parameter rather than
+     * a ternary's middle operand: a property hook's `{` straight after the variable, or a `,`
+     * or closing bracket at this depth, or the end of the input, before any `:` that a `?` of
+     * its own (a ternary in a default value) does not claim. That `:` means a ternary
+     * (`$c ? FOO &$b = 1 : 2`).
+     *
+     * @param  array<int, \PhpToken>  $tokens  Significant tokens only
+     */
+    private static function endsAsParameter(array $tokens, int $k): bool
+    {
+        if (($tokens[$k] ?? null)?->text === '{') {
+            return true;
+        }
+
+        $count = count($tokens);
+        $depth = 0;
+        $unclaimed = 0;
+
+        for (; $k < $count; $k++) {
+            $token = $tokens[$k];
+
+            if ($token->is(['(', '[', '{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES, T_ATTRIBUTE])) {
+                $depth++;
+            } elseif ($token->is([')', ']', '}'])) {
+                if ($depth === 0) {
+                    return true;
+                }
+
+                $depth--;
+            } elseif ($depth === 0 && $token->text === ',') {
+                return true;
+            } elseif ($depth === 0 && $token->text === '?') {
+                $unclaimed++;
+            } elseif ($depth === 0 && $token->text === ':') {
+                if ($unclaimed === 0) {
+                    return false;
+                }
+
+                $unclaimed--;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether the keyword at $i is used as a name: after `->`, `?->` or `::`, declared by
+     * `function` (`&` allowed between) or `const`, a named argument's label (`f(for: 1)`), a
+     * constant or backed enum case given a value (`OR = 'or'`, typed or in a list), a pure enum
+     * case (`case MATCH;`, while `case match (...)` in a switch stays a match), or either side
+     * of a trait alias's `as`, a modifier allowed between (`T::x as final for`, `if as y`).
+     *
+     * @param  array<int, \PhpToken>  $tokens  Significant tokens only
+     */
+    private static function isKeywordUsedAsName(array $tokens, int $i): bool
+    {
+        $prev = $tokens[$i - 1] ?? null;
+        $next = $tokens[$i + 1] ?? null;
+
+        if ($next !== null && ($next->is(['=', T_AS]) || ($next->text === ';' && $prev?->is(T_CASE) === true))) {
+            return true;
+        }
+
+        if ($prev === null) {
+            return false;
+        }
+
+        if ($prev->is([T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, T_FUNCTION, T_CONST, T_AS])) {
+            return true;
+        }
+
+        if ($prev->text === '&') {
+            return ($tokens[$i - 2] ?? null)?->is(T_FUNCTION) === true;
+        }
+
+        if ($prev->is([T_PUBLIC, T_PROTECTED, T_PRIVATE, T_FINAL])) {
+            return ($tokens[$i - 2] ?? null)?->is(T_AS) === true;
+        }
+
+        return $prev->is(['(', ',']) && $next?->text === ':';
     }
 
     /**
