@@ -6973,8 +6973,8 @@ class AbstractFileAnalyzerTest extends TestCase
 
     public function testRelativeExcludesApplyUnderABaseOfDot(): void
     {
-        // relativeTo() takes '.' for no base, so the relative path keeps
-        // its './'; reported paths keep it too.
+        // Under the base '.' every pathname keeps its './', which the
+        // excludes are matched without (belowTheDotBase()).
         $base = $this->spellingProject();
         $cwd = (string) getcwd();
         chdir($base);
@@ -7083,6 +7083,320 @@ class AbstractFileAnalyzerTest extends TestCase
             $this->assertSame(['./app/P.php'], $analyzer->getPhpFilesPublic());
             $this->assertTrue($analyzer->matchesPatternPublic($analyzer->getRelativePathPublic('./app/Http/H.php'), 'app/Http/*'));
             $this->assertFalse($analyzer->matchesPatternPublic($analyzer->getRelativePathPublic('./app/P.php'), 'app/Http/*'));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    // Under the base '.' every pathname starts './', and that spelling was
+    // matched as written, so its leading '.' segment satisfied '.*', '.*/*'
+    // and '?/*' and they excluded every file. It is matched as '/' plus the
+    // path below the base instead, as an absolute base's pathname is.
+
+    public function testADotStarExcludeUnderABaseOfDotCoversOnlyDotDirectories(): void
+    {
+        $this->assertDotBaseExcludes(['.*'], ['./R.php', './app/Http/H.php', './app/P.php', './vendor/V.php']);
+    }
+
+    public function testADotStarDirectoryExcludeUnderABaseOfDotCoversOnlyDotDirectories(): void
+    {
+        $this->assertDotBaseExcludes(['.*/*'], ['./R.php', './app/Http/H.php', './app/P.php', './vendor/V.php']);
+    }
+
+    public function testAOneCharacterDirectoryExcludeUnderABaseOfDotCoversNothing(): void
+    {
+        $this->assertDotBaseExcludes(['?/*'], ['./.hidden/D.php', './R.php', './app/Http/H.php', './app/P.php', './vendor/V.php']);
+    }
+
+    public function testExcludesUnderABaseOfDotStillCoverWhatTheyDid(): void
+    {
+        $all = ['./.hidden/D.php', './R.php', './app/Http/H.php', './app/P.php', './vendor/V.php'];
+        $cases = [
+            '*/vendor/*' => ['./vendor/V.php'],
+            'vendor/*' => ['./vendor/V.php'],
+            './app/*' => ['./app/Http/H.php', './app/P.php'],
+            'app/Http/*' => ['./app/Http/H.php'],
+            '*/app/*' => ['./app/Http/H.php', './app/P.php'],
+            '*/*' => $all,
+            '*' => $all,
+            '*.php' => $all,
+            '?.php' => ['./R.php'],
+            // A leading '/' names a place on disk, so the rooted spelling,
+            // which is not where the file is, never meets it; only its
+            // reading under the base applies.
+            '/*' => [],
+            '/*.php' => [],
+            '/*/Http/*' => [],
+            '/app/Http/*' => ['./app/Http/H.php'],
+        ];
+
+        foreach ($cases as $pattern => $excluded) {
+            $this->assertDotBaseExcludes([$pattern], array_values(array_diff($all, $excluded)));
+        }
+    }
+
+    public function testExcludesUnderAnAbsoluteBaseGiveTheAnswersABaseOfDotNowGives(): void
+    {
+        $base = $this->dotBaseProject();
+        $cases = [
+            '.*' => ['/R.php', '/app/Http/H.php', '/app/P.php', '/vendor/V.php'],
+            '.*/*' => ['/R.php', '/app/Http/H.php', '/app/P.php', '/vendor/V.php'],
+            '?/*' => ['/.hidden/D.php', '/R.php', '/app/Http/H.php', '/app/P.php', '/vendor/V.php'],
+            '*/vendor/*' => ['/.hidden/D.php', '/R.php', '/app/Http/H.php', '/app/P.php'],
+            '*/*' => [],
+        ];
+
+        foreach ($cases as $pattern => $kept) {
+            foreach ([['.'], ['']] as $paths) {
+                $analyzer = (new ConcreteFileAnalyzer())->setBasePath($base)->setPaths($paths)->setExcludePatterns([$pattern]);
+
+                $this->assertSame(array_map(static fn (string $file): string => $base . $file, $kept), $this->sortedPhpFiles($analyzer), $pattern);
+            }
+        }
+    }
+
+    public function testALeadingQuestionMarkExcludeUnderABaseOfDotDoesNotMeetTheRootedSpelling(): void
+    {
+        // The rooted spelling stands in for the pathname only for a pattern
+        // led by '*', which needs a '/' to consume ('*' + '/vendor/*'). A
+        // leading '?' would have stood for its '/': '?app/*' covered 'app'
+        // and '?R.php' covered 'R.php', which an absolute base keeps.
+        $all = ['./.hidden/D.php', './R.php', './app/Http/H.php', './app/P.php', './vendor/V.php'];
+
+        $this->assertDotBaseExcludes(['?app/*'], $all);
+        $this->assertDotBaseExcludes(['?R.php'], $all);
+
+        $base = $this->dotBaseProject();
+
+        foreach (['?app/*', '?R.php'] as $pattern) {
+            $analyzer = (new ConcreteFileAnalyzer())->setBasePath($base)->setPaths(['.'])->setExcludePatterns([$pattern]);
+            $this->assertCount(5, $analyzer->getPhpFilesPublic(), $pattern);
+        }
+    }
+
+    public function testALeadingQuestionMarkExcludeUnderABaseOfDotKeepsFilesReachedThroughADotDot(): void
+    {
+        // The entry 'app/..' walks './app/../R.php' and the rest: '?app/*'
+        // met the rooted '/app/../R.php' and excluded every one of them,
+        // where the absolute base, with the same entry, excludes none.
+        $base = $this->dotBaseProject();
+        $cwd = (string) getcwd();
+        chdir($base);
+
+        try {
+            $dot = (new ConcreteFileAnalyzer())->setBasePath('.')->setPaths(['app/..'])->setExcludePatterns(['?app/*']);
+            $files = $dot->getPhpFilesPublic();
+
+            $this->assertContains('./app/../R.php', $files);
+            $this->assertCount(5, $files);
+        } finally {
+            chdir($cwd);
+        }
+
+        $absolute = (new ConcreteFileAnalyzer())->setBasePath($base)->setPaths(['app/..'])->setExcludePatterns(['?app/*']);
+        $this->assertCount(5, $absolute->getPhpFilesPublic());
+    }
+
+    public function testAFoldedExcludeUnderABaseOfDotStillMeetsAPathWithAnInnerDotSegment(): void
+    {
+        // The rooted spelling must stay a tail of the pathname for
+        // foldsOnDisk(): dropping the inner '.' of './app/./P.php' as well
+        // left '/app/P.php', which is not one, and 'APP' was never folded.
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->dotBaseProject();
+        $cwd = (string) getcwd();
+        chdir($base);
+
+        try {
+            $dot = (new JavaScriptFileAnalyzer())->setBasePath('.')->setExcludePatterns(['*/APP/*']);
+            $this->assertSame([], $dot->keptJavaScript(['./app/./P.php']));
+            $this->assertSame(['./R.php'], $dot->keptJavaScript(['./R.php']));
+            // Literal patterns still meet the path without its '.' segments.
+            $literal = (new JavaScriptFileAnalyzer())->setBasePath('.')->setExcludePatterns(['app/P.php']);
+            $this->assertSame([], $literal->keptJavaScript(['./app/./P.php']));
+            $this->assertFalse($literal->matchesPatternPublic('./app/./R.php', 'app/P.php'));
+            $this->assertTrue($literal->matchesPatternPublic('./app/./P.php', 'app/P.php'));
+            $this->assertTrue($literal->matchesPatternPublic('./app/./P.php', '*/app/*'));
+        } finally {
+            chdir($cwd);
+        }
+
+        $absolute = (new JavaScriptFileAnalyzer())->setBasePath($base)->setExcludePatterns(['*/APP/*']);
+        $this->assertSame([], $absolute->keptJavaScript([$base . '/app/./P.php']));
+    }
+
+    public function testAnAllWildcardFirstSegmentUnderABaseOfDotStillStandsForTheBase(): void
+    {
+        // A first segment of nothing but wildcards with a '*' needs a
+        // character before its '/': the './' pathname gave it one, as an
+        // absolute base's pathname does, and the rooted spelling has none.
+        $base = $this->dotBaseProject();
+        $all = ['./.hidden/D.php', './R.php', './app/Http/H.php', './app/P.php', './vendor/V.php'];
+        $patterns = ['?*/vendor/*', '*?/vendor/*', '*?*/vendor/*', '?*/app/Http/*', '*?/app/Http/*', '*?/*', '?*/*', '?*',
+            // Unchanged by this: the round-1 answers.
+            // ('/*' differs by decision, testExcludesUnderABaseOfDotStillCoverWhatTheyDid.)
+            '.*', '.*/*', '?/*', '?app/*', '?R.php', '*/vendor/*'];
+
+        foreach ($patterns as $pattern) {
+            $absolute = (new ConcreteFileAnalyzer())->setBasePath($base)->setPaths(['.'])->setExcludePatterns([$pattern]);
+            $kept = array_values(array_map(static fn (string $file): string => '.' . substr($file, strlen($base)), $this->sortedPhpFiles($absolute)));
+
+            $this->assertDotBaseExcludes([$pattern], $kept);
+
+            $cwd = (string) getcwd();
+            chdir($base);
+
+            try {
+                $dot = (new ConcreteFileAnalyzer())->setBasePath('.');
+
+                foreach ($all as $file) {
+                    $this->assertSame(! in_array($file, $kept, true), $dot->matchesPatternPublic($file, $pattern), "{$pattern} {$file}");
+                }
+            } finally {
+                chdir($cwd);
+            }
+        }
+    }
+
+    public function testAFoldedExcludeUnderABaseOfDotMeetsTheRootedSpelling(): void
+    {
+        // 'APP' follows a wildcard, so it is folded per file (#133). The
+        // path below the base has no '/' before 'app', so it is the rooted
+        // spelling '/app/P.php' that it still meets, as it met './app/P.php',
+        // and the volume says 'APP' is 'app'.
+        $this->requireCaseInsensitiveFilesystem();
+
+        $this->assertDotBaseExcludes(['*/APP/*'], ['./.hidden/D.php', './R.php', './vendor/V.php']);
+    }
+
+    public function testAPathClimbingOutOfABaseOfDotIsMatchedBelowTheDot(): void
+    {
+        // './../out/O.php' is outside the base, so only the excludes as
+        // written apply, against '../out/O.php' and '/../out/O.php', as
+        // under an absolute base they meet '../out/O.php' and the pathname.
+        $base = $this->dotBaseProject();
+        $cwd = (string) getcwd();
+        chdir($base);
+
+        try {
+            foreach (['.*/*' => true, '?/*' => false, '*/out/*' => true, '../*' => true] as $pattern => $excluded) {
+                $dot = (new JavaScriptFileAnalyzer())->setBasePath('.')->setExcludePatterns([$pattern]);
+                $absolute = (new JavaScriptFileAnalyzer())->setBasePath($base)->setExcludePatterns([$pattern]);
+
+                $this->assertSame($excluded, $dot->keptJavaScript(['./../out/O.php']) === [], $pattern);
+                $this->assertSame($excluded, $absolute->keptJavaScript([$base . '/../out/O.php']) === [], $pattern);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testMatchesPatternAgreesWithTheWalkOnADotPrefixedPathUnderABaseOfDot(): void
+    {
+        $base = $this->dotBaseProject();
+        $cwd = (string) getcwd();
+        chdir($base);
+
+        try {
+            $analyzer = (new ConcreteFileAnalyzer())->setBasePath('.');
+
+            foreach (['.*', '.*/*', '?/*'] as $pattern) {
+                $this->assertFalse($analyzer->matchesPatternPublic('./R.php', $pattern), $pattern);
+                $this->assertFalse($analyzer->matchesPatternPublic('./app/P.php', $pattern), $pattern);
+            }
+
+            $this->assertTrue($analyzer->matchesPatternPublic('./.hidden/D.php', '.*'));
+            $this->assertTrue($analyzer->matchesPatternPublic('./.hidden/D.php', '.*/*'));
+            $this->assertTrue($analyzer->matchesPatternPublic('./vendor/V.php', '*/vendor/*'));
+            $this->assertTrue($analyzer->matchesPatternPublic('./vendor/V.php', 'vendor/*'));
+            $this->assertTrue($analyzer->matchesPatternPublic('./app/P.php', './app/*'));
+            $this->assertTrue($analyzer->matchesPatternPublic('./R.php', '*/*'));
+            $this->assertFalse($analyzer->matchesPatternPublic('./R.php', '/*'));
+            $this->assertFalse($analyzer->matchesPatternPublic('./app/Http/H.php', '/*/Http/*'));
+            // A path with no leading './' is matched as given, as before.
+            $this->assertFalse($analyzer->matchesPatternPublic('vendor/V.php', '*/vendor/*'));
+            $this->assertTrue($analyzer->matchesPatternPublic('.hidden/D.php', '.*'));
+
+            // Under another base the './' spelling is still tried as given.
+            $other = (new ConcreteFileAnalyzer())->setBasePath($base);
+            $this->assertTrue($other->matchesPatternPublic('./R.php', '.*'));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testRelativePathsUnderABaseOfDotAreReportedWithoutTheLeadingDot(): void
+    {
+        $base = $this->dotBaseProject();
+        $cwd = (string) getcwd();
+        chdir($base);
+
+        try {
+            foreach (['.', './'] as $basePath) {
+                $analyzer = (new ConcreteFileAnalyzer())->setBasePath($basePath)->setPaths(['.']);
+                $files = $analyzer->getPhpFilesPublic();
+
+                // The walk still yields openable './' pathnames.
+                $this->assertContains('./app/P.php', $files, $basePath);
+                $this->assertSame(['.hidden/D.php', 'R.php', 'app/Http/H.php', 'app/P.php', 'vendor/V.php'], $this->relativePhpFiles($analyzer), $basePath);
+
+                foreach (['./app/P.php', '././app/P.php', './/app/P.php', './/.//app/P.php'] as $path) {
+                    $this->assertSame('app/P.php', $analyzer->getRelativePathPublic($path), $path);
+                }
+
+                // Only a leading '.' segment goes: anything else is as before.
+                $this->assertSame('../out/O.php', $analyzer->getRelativePathPublic('./../out/O.php'));
+                $this->assertSame('app/P.php', $analyzer->getRelativePathPublic('app/P.php'));
+                $this->assertSame('.hidden/D.php', $analyzer->getRelativePathPublic('.hidden/D.php'));
+                $this->assertSame($base . '/app/P.php', $analyzer->getRelativePathPublic($base . '/app/P.php'));
+
+                $issue = (new \ReflectionMethod($analyzer, 'createIssueWithSnippet'))->invoke($analyzer, 'm', './app/P.php', 1, Severity::High, 'r');
+                $this->assertInstanceOf(\ShieldCI\AnalyzersCore\ValueObjects\Issue::class, $issue);
+                $this->assertSame('app/P.php', $issue->location?->file);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * The project from the base '.' wildcard report: a file at the base,
+     * two under 'app', one in a dot-directory and one in 'vendor'.
+     */
+    private function dotBaseProject(): string
+    {
+        $base = $this->testDir . '/dotbase';
+
+        if (! is_dir($base)) {
+            foreach (['R.php', 'app/Http/H.php', 'app/P.php', '.hidden/D.php', 'vendor/V.php'] as $file) {
+                @mkdir(dirname($base . '/' . $file), 0777, true);
+                file_put_contents($base . '/' . $file, "<?php\n");
+            }
+        }
+
+        return $base;
+    }
+
+    /**
+     * Under the base '.', from inside dotBaseProject(), with the entry '.'
+     * and '': the walk keeps $kept, and isExcludedPath() agrees on each
+     * walked file, with no walk and after it.
+     *
+     * @param  list<string>  $patterns
+     * @param  list<string>  $kept
+     */
+    private function assertDotBaseExcludes(array $patterns, array $kept): void
+    {
+        $base = $this->dotBaseProject();
+        $all = ['./.hidden/D.php', './R.php', './app/Http/H.php', './app/P.php', './vendor/V.php'];
+        $judged = array_combine($all, array_map(static fn (string $file): bool => ! in_array($file, $kept, true), $all));
+        $cwd = (string) getcwd();
+        chdir($base);
+
+        try {
+            foreach ([['.'], ['']] as $paths) {
+                $this->assertExcludesAgree('.', $paths, $patterns, $kept, $judged, implode(' ', $patterns) . " entry '{$paths[0]}'");
+            }
         } finally {
             chdir($cwd);
         }
@@ -7467,8 +7781,8 @@ class AbstractFileAnalyzerTest extends TestCase
 
     public function testAPathWithADoubledSlashIsExcludedUnderABaseOfDot(): void
     {
-        // Under the base '.' relativeTo() answers the pathname itself, so the
-        // folded pathname is its own relative path.
+        // Under the base '.' the folded pathname is its own relative path,
+        // matched without its leading './'.
         $base = $this->spellingProject();
         $cwd = (string) getcwd();
         chdir($base);

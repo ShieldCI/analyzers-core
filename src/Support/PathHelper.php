@@ -23,17 +23,30 @@ class PathHelper
      * original spelling - callers tell a hit from a miss by identity, so a miss must
      * not come back normalised.
      *
-     * '.' is treated as "no base path" because it is getBasePath()'s last-resort
-     * fallback, where relativising against the current directory says nothing.
+     * '.' strips only a leading './' run ('./', '././', './/'), which is how the
+     * walk spells every path under it (join() drops the '.' segment from the
+     * entry, never the base): setBasePath('.') used to report './app/P.php'
+     * where any other base reports 'app/P.php'. A path without one, absolute or
+     * relative, is answered unchanged, as '.' is also getBasePath()'s
+     * last-resort fallback, where relativising an absolute path against the
+     * current directory says nothing. A stripped path is normalised as any
+     * other hit is. Only '/' ends the run, so a path starting '.\' is answered
+     * unchanged: on POSIX that '\' is a filename byte.
      *
      * @param  string  $file  The path to relativise
-     * @param  string  $basePath  The root to strip; '' and '.' mean no root
+     * @param  string  $basePath  The root to strip; '' means no root, and '.' strips a leading './' run only
      * @return string The path relative to $basePath, or $file unchanged
      */
     public static function relativeTo(string $file, string $basePath): string
     {
-        if ($basePath === '' || $basePath === '.') {
+        if ($basePath === '') {
             return $file;
+        }
+
+        if ($basePath === '.') {
+            $relative = (string) preg_replace('#^(?:\./+)+#', '', $file);
+
+            return $relative === $file ? $file : str_replace('\\', '/', $relative);
         }
 
         $normalizedFile = str_replace('\\', '/', $file);

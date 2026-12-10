@@ -2931,8 +2931,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * matched against the relative path only - and an absolute one written
      * through another spelling of the base under the base as stored (#132);
      * both readings are matched beside the respellings, through the same
-     * records. Under the base '.' the relative path is also tried without
-     * its leading './'.
+     * records. Under the base '.' a path starting './' is tried without it
+     * and, by a pattern led by '*', rooted instead (belowTheDotBase()),
+     * never as given.
      *
      * A pattern ending in '/' or '/.' after a literal directory also reads
      * as what lies below it, 'app/Http/' as 'app/Http/*' (#184; one with a
@@ -2967,7 +2968,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         foreach ([$path, ...$this->typedSpellings($path)] as $spelling) {
             $underBase = self::baseRelativePath($spelling, $basePath, $this->absoluteBase);
 
-            if ($this->matchesExcludePattern(ltrim(self::excludeRelativePath($spelling, $basePath), '/'), $spelling, $underBase)) {
+            if ($this->matchesExcludePattern(ltrim(self::excludeRelativePath($spelling, $basePath), '/'), $spelling, $underBase, $basePath)) {
                 return true;
             }
         }
@@ -2984,7 +2985,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         foreach ([$folded, ...$this->typedSpellings($folded)] as $spelling) {
             $underBase = self::baseRelativePath($spelling, $foldedBase, $foldedAbsoluteBase);
 
-            if ($this->matchesExcludePattern(self::foldedRelativePath($spelling, $basePath, $foldedBase), $spelling, $underBase)) {
+            if ($this->matchesExcludePattern(self::foldedRelativePath($spelling, $basePath, $foldedBase), $spelling, $underBase, $basePath)) {
                 return true;
             }
         }
@@ -3014,8 +3015,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      *   base is absolute - a consumer's 'app/Http/H.php' - and relative to
      *   the working directory where it is not: under the base 'proj',
      *   'other/x.js' is outside, as '<cwd>/other' is. Under the base '.'
-     *   or '', which relativeTo() takes for none, every relative path is
-     *   the working directory's, and so the base's.
+     *   or '', which name the working directory, every relative path is
+     *   the working directory's, and so the base's; one starting './' is
+     *   then spelled without it by matchesExcludePattern()
+     *   (belowTheDotBase()), not here.
      * - An absolute path that does not, under a relative base, is placed
      *   by the base made absolute ($absoluteBase): '<cwd>/proj/app/H.php'
      *   under 'proj' is 'app/H.php', the walk's spelling of the same file.
@@ -3094,11 +3097,12 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * getRelativePath() falls back to: under a base stored as '<T>//proj'
      * the folded '<T>/proj/...' is not under the base as stored, and
      * matched as relative, 'var/*' read the first segment of <T> and
-     * covered every file. Under the base '' or '.', where relativeTo() takes
-     * the base for none, it is the pathname, as it is for the path as
-     * given. The fold is of the pathname's own '/' bytes, and the path is
-     * cut off the base as excludeRelativePath() cuts it, so on POSIX
-     * 'app/\Http' stays a directory of its own, not 'app//Http'.
+     * covered every file. Under the base '' or '.' it is the pathname, as
+     * excludeRelativePath() answers for the path as given, and a './' one
+     * is spelled below the base by matchesExcludePattern()
+     * (belowTheDotBase()). The fold is of the pathname's own '/' bytes,
+     * and the path is cut off the base as excludeRelativePath() cuts it, so
+     * on POSIX 'app/\Http' stays a directory of its own, not 'app//Http'.
      */
     private static function foldedRelativePath(string $folded, string $basePath, string $foldedBase): ?string
     {
@@ -3120,11 +3124,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * not be named by an exclude ('w\/Http/*' met 'w//Http/H.php'), and
      * 'app/Http/*' covered a directory named 'app\Http', 'w/Http/*' one
      * named '\w', and 'app//Http/*' one named '\Http' in 'app'. Reported
-     * locations still come from getRelativePath() and are unchanged. Like
-     * relativeTo(), '' and '.' mean no base, a path not under the base comes
-     * back unchanged, and a leading '/' run left after the base is the
-     * caller's to trim; only the base's trailing '/' are trimmed, since on
-     * POSIX a trailing '\' is part of its last name.
+     * locations still come from getRelativePath() and are unchanged. '' and
+     * '.' answer the path as given (relativeTo() strips a leading './' run
+     * under '.', as matchesExcludePattern() does for itself through
+     * belowTheDotBase()), a path not under the base comes back unchanged,
+     * and a leading '/' run left after the base is the caller's to trim;
+     * only the base's trailing '/' are trimmed, since on POSIX a trailing
+     * '\' is part of its last name.
      */
     private static function excludeRelativePath(string $path, string $basePath, bool $windows = DIRECTORY_SEPARATOR === '\\'): string
     {
@@ -3182,12 +3188,33 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * 'app/Http/H.php' where the volume says 'H.PHP' is 'H.php'. With no
      * such reading - the stock excludes have none - this costs nothing.
      *
-     * Under the base '.' (or './') relativeTo() takes the base for none and
-     * answers the pathname itself, './app/Http/H.php', which no relative
-     * pattern matched. Reported paths keep that spelling, so the leading
-     * './' is dropped here only, and only for a path that has one, so the
-     * common case does no extra work; './app/Http/*' still matches the
-     * path as answered.
+     * Under the base '.' (or './') every pathname the walk yields starts
+     * './', and both its relative spelling and the pathname itself came
+     * here as './app/Http/H.php': no relative pattern matched that, and
+     * matched as written its leading '.' segment met '.*', '.*' + '/*' and
+     * '?/*', which excluded every file. Such a path (belowTheDotBase()) is
+     * matched as its path below the base, 'app/Http/H.php' (and without
+     * its inner '.' segments too), in place of both. A pattern led by '*'
+     * is also matched against that path rooted, '/app/Http/H.php', in
+     * place of the pathname, the way an absolute base's pathname is
+     * matched: '*' + '/vendor/*' still covers 'vendor', and no segment of
+     * the working directory is ever met. That is the one pattern the
+     * rooted spelling is for: a leading '*' that needs a '/' to consume.
+     * Any other pattern meets only the path below the base, so '.*'
+     * covers only dot-directories, '?/*' nothing, a '?' never stands for
+     * the rooted '/' ('?app/*' and '?R.php' cover nothing, as under an
+     * absolute base), and a leading '/', which names a place on disk,
+     * keeps '/*' covering nothing, as it never met './R.php'; its readings
+     * under the base (#131, #185) still apply. A first segment of nothing
+     * but wildcards with a '*' ('?*' + '/vendor/*') still meets the './'
+     * pathname, which gives it the character before its '/' an absolute
+     * base's pathname would (dotBaseSubjects()). The rooted spelling keeps
+     * the path's inner '.' segments, so it is a tail of the pathname,
+     * which is still what foldsOnDisk() is asked about. A path with no
+     * leading './' is matched as before, and so is every path under any
+     * other base, against the same subjects as before; './app/Http/*'
+     * still matches, through its spelling without '.' segments
+     * (excludeSpellings()).
      *
      * A null $relativePath (foldedRelativePath(), #183) is a path with no
      * relative spelling: only the patterns matched against $path are tried.
@@ -3199,19 +3226,30 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * and respelled are matched against both, so the walk's and a
      * consumer's spelling of one file agree.
      */
-    private function matchesExcludePattern(?string $relativePath, string $path, ?string $underBase = null): bool
+    private function matchesExcludePattern(?string $relativePath, string $path, ?string $underBase, string $basePath): bool
     {
-        $relativePaths = $relativePath === null ? [] : self::relativeSpellings($relativePath);
-        $baseRelatives = $underBase === null ? [] : self::relativeSpellings($underBase);
+        $below = self::belowTheDotBase($path, $basePath);
+        $relativePaths = match (true) {
+            $below !== null => self::belowSpellings($below),
+            $relativePath === null => [],
+            default => self::relativeSpellings($relativePath),
+        };
+        $baseRelatives = match (true) {
+            $underBase === null => [],
+            $below !== null => $relativePaths,
+            default => self::relativeSpellings($underBase),
+        };
         $everyRelative = array_values(array_unique([...$relativePaths, ...$baseRelatives]));
+        // What a pattern as written or respelled is matched against: the
+        // pathname, or under the base '.' the spellings dotBaseSubjects()
+        // picks for it.
+        $asWritten = static fn (string $regex): array => $below === null
+            ? [$path, ...$everyRelative]
+            : [...self::dotBaseSubjects($regex, $path, $below), ...$everyRelative];
 
         foreach ([...$this->compiledExcludePatterns, ...$this->respelledExcludePatterns] as $regex) {
-            if (preg_match($regex, $path) === 1) {
-                return true;
-            }
-
-            foreach ($everyRelative as $relative) {
-                if (preg_match($regex, $relative) === 1) {
+            foreach ($asWritten($regex) as $subject) {
+                if (preg_match($regex, $subject) === 1) {
                     return true;
                 }
             }
@@ -3233,10 +3271,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             }
         }
 
-        $subjects = ['path' => [$path, ...$everyRelative], 'relative' => $relativePaths, 'base' => $baseRelatives];
+        $subjects = ['relative' => $relativePaths, 'base' => $baseRelatives];
 
         foreach ($this->foldedExcludePatterns as [$regex, $literals, $against]) {
-            foreach ($subjects[$against] as $subject) {
+            foreach ($against === 'path' ? $asWritten($regex) : $subjects[$against] as $subject) {
                 if (preg_match($regex, $subject, $match, PREG_OFFSET_CAPTURE) === 1 && $this->foldsOnDisk($path, $subject, $match, $literals)) {
                     return true;
                 }
@@ -3642,8 +3680,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * nothing, as './' does, while '<base>/app/' still covers what is in
      * 'app'. A link to the base is not seen here, as isExcludedPath() sees
      * it (reachesTheBaseOrAbove()): this method reads no disk. The path is tried in
-     * its relative spellings (relativeSpellings()), as the walk tries it:
-     * under the base '.' also without its leading './'. It never folds a
+     * its relative spellings (relativeSpellings()), as the walk tries it;
+     * under the base '.' a path starting './', as the walk spells it there,
+     * is tried as the walk tries it (belowTheDotBase()): without its
+     * leading './' and, for a pattern led by '*', rooted, never as given,
+     * so './R.php' meets neither '.*' nor '?/*'. It never folds a
      * run of '/' in the path (#183): it is string work on a path that may
      * come from relativeTo(), which answers '/' for '\', so there a '//'
      * can stand for a '\' byte - 'app/\Http/X.php' arrives as
@@ -3675,9 +3716,16 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             }
         }
 
+        $below = self::belowTheDotBase($path, $this->getBasePath());
+
         foreach (array_unique($spellings) as $spelling) {
-            foreach (self::relativeSpellings($path) as $relative) {
-                if (preg_match(self::compileExcludePattern($spelling), $relative) === 1) {
+            $regex = self::compileExcludePattern($spelling);
+            $paths = $below === null
+                ? self::relativeSpellings($path)
+                : [...self::dotBaseSubjects($regex, $path, $below), ...self::belowSpellings($below)];
+
+            foreach ($paths as $relative) {
+                if (preg_match($regex, $relative) === 1) {
                     return true;
                 }
             }
@@ -3688,15 +3736,12 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
 
     /**
      * The spellings a relative path is matched in: as given, and, for one
-     * starting './', without its leading '.' segments. Under the base '.'
-     * (or './') relativeTo() takes the base for none and answers the
-     * pathname itself, './app/Http/H.php', which no relative pattern
-     * matched. Reported paths keep that spelling, so it is dropped for
-     * matching only, and only for a path that has one, so the common case
-     * does no extra work; './app/Http/*' still matches the path as given.
-     * It never folds a run of '/' (#183): a relative path from relativeTo()
-     * reads '\' as '/', so the fold is made on the raw pathname instead, by
-     * isExcludedPath() alone, whose relative path keeps a '\' on POSIX
+     * starting './', without its '.' segments, which a relative pattern
+     * written without them matches. Under the base '.' a path starting
+     * './' never comes here: belowTheDotBase() spells it instead, since
+     * as given its leading '.' met '.*' and '?/*'. It never folds a run of
+     * '/' (#183): a relative path from relativeTo() reads '\' as '/', so
+     * the fold is made on the raw pathname instead, by isExcludedPath() alone, whose relative path keeps a '\' on POSIX
      * (excludeRelativePath(), #235); matchesPattern() says why it has none.
      *
      * @return list<string>
@@ -3704,6 +3749,74 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     private static function relativeSpellings(string $path): array
     {
         return str_starts_with($path, './') ? [$path, self::patternWithoutDotSegments($path)] : [$path];
+    }
+
+    /**
+     * Under the base '.' (or './', which setBasePath() stores as '.'), the
+     * path below the base of a $path that starts './', as every pathname
+     * the walk yields there does: without its leading './' run, so
+     * './app/P.php', '././app/P.php' and './/app/P.php' are 'app/P.php'.
+     * Only that run goes, so the path rooted, '/' + the answer, stays a
+     * tail of $path, which foldsOnDisk() needs; belowSpellings() adds the
+     * spelling without its inner '.' segments. Null for any other path or
+     * base, which are matched as before. matchesExcludePattern() and
+     * matchesPattern() match these in place of the './' spelling, which
+     * met '.*', '.*' + '/*' and '?/*' through its leading '.' segment, and
+     * the rooted spelling for a pattern led by '*' only: it is what an
+     * absolute base's pathname gives '*' + '/vendor/*' to match, without
+     * the working directory's own segments, and any other pattern would
+     * meet its '/' where no '/' is ('?R.php') or read it as a place on
+     * disk ('/*'); dotBaseSubjects() keeps the './' pathname for a first
+     * segment of nothing but wildcards with a '*'. Only '/' separates, so on POSIX a '\' after the './'
+     * stays the filename byte it is (#241, #243). Pure string work.
+     */
+    private static function belowTheDotBase(string $path, string $basePath): ?string
+    {
+        return $basePath === '.' && str_starts_with($path, './') ? (string) preg_replace('#^(?:\./+)+#', '', $path) : null;
+    }
+
+    /**
+     * Under the base '.', the spellings of $path, a './' pathname whose
+     * path below the base is $below, that the compiled exclude $regex
+     * meets beside belowSpellings():
+     *
+     * - rooted, '/' + $below, for a pattern led by '*' (belowTheDotBase()
+     *   says why only that one);
+     * - the pathname itself, './' and all, for a pattern whose first
+     *   segment is nothing but wildcards with a '*' among them ('?*' +
+     *   '/vendor/*', '*?' + '/*', '?*'): it stands for whatever lies before
+     *   its '/', the base included, and needs at least one character
+     *   there, which the './' gives it as an absolute base's pathname
+     *   does and the rooted '/' does not. It is read from the compiled
+     *   regex - a '*' wildcard compiles to '.*' and a '?' to '.', while a
+     *   literal '.' or '*' is escaped - so the folded readings, which
+     *   compile their first segment the same way, are read alike. '.*',
+     *   '?' + '/*', '?app/*' and '?R.php' have a literal or no '*' there,
+     *   and keep meeting only the path below the base.
+     *
+     * Both are tails of $path, so foldsOnDisk() can place a match in either.
+     *
+     * @return list<string>
+     */
+    private static function dotBaseSubjects(string $regex, string $path, string $below): array
+    {
+        return [
+            ...(str_starts_with($regex, '#^.*') ? ['/'.$below] : []),
+            ...(preg_match('~^#\^[.*]*\*[.*]*(?:/|\$#)~', $regex) === 1 ? [$path] : []),
+        ];
+    }
+
+    /**
+     * The spellings a path below the base '.' (belowTheDotBase()) is
+     * matched in: as it is, and without its inner '.' segments
+     * (patternWithoutDotSegments()), as relativeSpellings() spells a './'
+     * path, so 'app/P.php' still covers './app/./P.php'.
+     *
+     * @return list<string>
+     */
+    private static function belowSpellings(string $below): array
+    {
+        return array_values(array_unique([$below, self::patternWithoutDotSegments($below)]));
     }
 
     /**
