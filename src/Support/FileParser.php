@@ -1062,6 +1062,10 @@ class FileParser
             return $token;
         }
 
+        if ($token[0] === T_YIELD_FROM) {
+            return self::yieldFromText($token[1]);
+        }
+
         if (! $blankStrings) {
             return $token[1];
         }
@@ -1084,6 +1088,30 @@ class FileParser
         }
 
         return $token[1];
+    }
+
+    /**
+     * A `yield from` token with the comments between its words stripped. From PHP 8.3 the
+     * lexer reads `yield`, any whitespace and comments, and `from` as this one token, where
+     * PHP 8.1 and 8.2 give each comment a token of its own; what is emitted is what those
+     * versions emit. The words keep their case and the whitespace is kept, each comment
+     * becomes its newlines, so line numbers stay put, and where nothing would be left
+     * between the words (`yield`, an empty comment, `from`) one space keeps them apart. A
+     * plain `yield from`, with only whitespace between, is returned as written.
+     */
+    private static function yieldFromText(string $text): string
+    {
+        $middle = substr($text, 5, -4);
+        if (ctype_space($middle)) {
+            return $text;
+        }
+
+        $kept = '';
+        foreach (array_slice(\PhpToken::tokenize('<?php '.$middle), 1) as $token) {
+            $kept .= $token->id === T_WHITESPACE ? $token->text : str_repeat("\n", substr_count($token->text, "\n"));
+        }
+
+        return substr($text, 0, 5).($kept === '' ? ' ' : $kept).substr($text, -4);
     }
 
     /**

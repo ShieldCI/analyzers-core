@@ -1888,6 +1888,148 @@ class FileParserTest extends TestCase
     }
 
     /**
+     * Regression (#212): on PHP 8.3+ `yield`, a block comment and `from` lex as one
+     * T_YIELD_FROM token holding the comment, which is stripped as on PHP 8.1 and 8.2,
+     * where the comment is a token of its own.
+     */
+    public function testStripAllCommentsRemovesBlockCommentBetweenYieldAndFrom(): void
+    {
+        $this->assertSame(
+            '<?php function g() { yield  from $g; }',
+            FileParser::stripAllComments('<?php function g() { yield /* User::all() */ from $g; }')
+        );
+    }
+
+    /**
+     * Regression (#212): a `//` comment between `yield` and `from` leaves its newline.
+     */
+    public function testStripAllCommentsRemovesLineCommentBetweenYieldAndFrom(): void
+    {
+        $this->assertSame(
+            "<?php function g() { yield \nfrom \$g; }",
+            FileParser::stripAllComments("<?php function g() { yield // User::all()\nfrom \$g; }")
+        );
+    }
+
+    /**
+     * Regression (#212): a `#` comment between `yield` and `from` leaves its newline.
+     */
+    public function testStripAllCommentsRemovesHashCommentBetweenYieldAndFrom(): void
+    {
+        $this->assertSame(
+            "<?php function g() { yield \nfrom \$g; }",
+            FileParser::stripAllComments("<?php function g() { yield # User::all()\nfrom \$g; }")
+        );
+    }
+
+    /**
+     * Regression (#212): a doc comment between `yield` and `from` is removed.
+     */
+    public function testStripAllCommentsRemovesDocCommentBetweenYieldAndFrom(): void
+    {
+        $this->assertSame(
+            '<?php function g() { yield  from $g; }',
+            FileParser::stripAllComments('<?php function g() { yield /** User::all() */ from $g; }')
+        );
+    }
+
+    /**
+     * Regression (#212): a multi-line comment between `yield` and `from` becomes its
+     * newlines, so the line count is kept.
+     */
+    public function testStripAllCommentsKeepsLinesOfMultiLineCommentBetweenYieldAndFrom(): void
+    {
+        $code = "<?php function g() {\nyield /* User::all()\n Post::all()\n */ from \$g;\n}";
+        $result = FileParser::stripAllComments($code);
+
+        $this->assertSame("<?php function g() {\nyield \n\n from \$g;\n}", $result);
+        $this->assertSame(substr_count($code, "\n"), substr_count($result, "\n"));
+    }
+
+    /**
+     * Regression (#212): `yield`, an empty comment and `from` with no whitespace between
+     * keep a space, so the words are not joined into `yieldfrom`.
+     */
+    public function testStripAllCommentsKeepsYieldAndFromApartWhereOnlyACommentSeparatesThem(): void
+    {
+        $this->assertSame(
+            '<?php function g() { yield from $g; }',
+            FileParser::stripAllComments('<?php function g() { yield/**/from $g; }')
+        );
+    }
+
+    /**
+     * Regression (#212): the keywords keep the case they were written in.
+     */
+    public function testStripAllCommentsKeepsCaseOfYieldFromAroundAComment(): void
+    {
+        $this->assertSame(
+            '<?php function g() { YIELD  FROM $g; }',
+            FileParser::stripAllComments('<?php function g() { YIELD /* c */ FROM $g; }')
+        );
+    }
+
+    /**
+     * Regression (#212): stripCommentsAndStrings() strips a comment between `yield` and `from`.
+     */
+    public function testStripCommentsAndStringsRemovesCommentBetweenYieldAndFrom(): void
+    {
+        $this->assertSame(
+            "<?php function g() { yield  from \$g; echo ''; }",
+            FileParser::stripCommentsAndStrings("<?php function g() { yield /* User::all() */ from \$g; echo 'x'; }")
+        );
+    }
+
+    /**
+     * Regression (#212): stripCommentsAndInlineHtml() strips a comment between `yield` and `from`.
+     */
+    public function testStripCommentsAndInlineHtmlRemovesCommentBetweenYieldAndFrom(): void
+    {
+        $this->assertSame(
+            "\n<?php function g() { yield  from \$g; }",
+            FileParser::stripCommentsAndInlineHtml("<p>\n<?php function g() { yield /* User::all() */ from \$g; }")
+        );
+    }
+
+    /**
+     * Control for #212: a plain `yield from` is left as written by every stripper.
+     */
+    public function testStrippersLeavePlainYieldFromUnchanged(): void
+    {
+        $code = "<?php function g() { yield from \$g; yield  from \$h; yield\nfrom \$i; }";
+
+        $this->assertSame($code, FileParser::stripAllComments($code));
+        $this->assertSame($code, FileParser::stripCommentsAndStrings($code));
+        $this->assertSame($code, FileParser::stripCommentsAndInlineHtml($code));
+    }
+
+    /**
+     * Control for #212: a plain `yield` is left as written by every stripper.
+     */
+    public function testStrippersLeavePlainYieldUnchanged(): void
+    {
+        $code = '<?php function g() { yield $x; $from = yield; }';
+
+        $this->assertSame($code, FileParser::stripAllComments($code));
+        $this->assertSame($code, FileParser::stripCommentsAndStrings($code));
+        $this->assertSame($code, FileParser::stripCommentsAndInlineHtml($code));
+    }
+
+    /**
+     * Control for #212: a comment after `yield from` is a token of its own and is stripped as
+     * any other comment.
+     */
+    public function testStrippersStillRemoveCommentAfterYieldFrom(): void
+    {
+        $code = '<?php function g() { yield from /* User::all() */ $g; }';
+        $expected = '<?php function g() { yield from  $g; }';
+
+        $this->assertSame($expected, FileParser::stripAllComments($code));
+        $this->assertSame($expected, FileParser::stripCommentsAndStrings($code));
+        $this->assertSame($expected, FileParser::stripCommentsAndInlineHtml($code));
+    }
+
+    /**
      * A path outside open_basedir is one FileParser cannot read: each reader answers its
      * unreadable value - 0, null, [], false - instead of letting the refusal reach the
      * host's error handler, which would turn it into an exception (#121). A readable file
