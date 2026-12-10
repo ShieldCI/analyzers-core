@@ -115,7 +115,8 @@ class AbstractFileAnalyzerTest extends TestCase
         $files = array_diff(scandir($dir) ?: [], ['.', '..']);
         foreach ($files as $file) {
             $path = $dir . '/' . $file;
-            // A link to a directory is removed, never descended into.
+            // A link is removed, never descended into: '<T>/httplink' sorts
+            // before '<T>/proj', and emptying the link emptied its target.
             is_dir($path) && ! is_link($path) ? $this->recursiveDelete($path) : unlink($path);
         }
         rmdir($dir);
@@ -6414,11 +6415,14 @@ class AbstractFileAnalyzerTest extends TestCase
         }
     }
 
-    public function testAnExcludeThroughALinkToABaseNamedWithAStarIsLeftAsWritten(): void
+    public function testAnExcludeThroughALinkToABaseNamedWithAStarNeverReadsTheStarAsAWildcard(): void
     {
         // Through the link the pattern is not under the base as stored, so
         // it is not respelled, and the base's '*' is never written into a
-        // respelling where it would match as a wildcard (p*q/sub/q/...).
+        // respelling where it would match as a wildcard (p*q/sub/q/...). It
+        // is read bare instead (#185), 'app/Http/*' against the relative
+        // path alone, which holds no part of the base: it covers
+        // 'app/Http/H.php' and still not 'sub/q/app/Http/S.php'.
         $base = $this->testDir . '/p*q';
         mkdir($base . '/app/Http', 0777, true);
         mkdir($base . '/sub/q/app/Http', 0777, true);
@@ -6437,7 +6441,7 @@ class AbstractFileAnalyzerTest extends TestCase
             $analyzer->setExcludePatterns([$this->testDir . '/plink/app/Http/*']);
 
             $this->assertSame(
-                [$base . '/app/Http/H.php', $base . '/app/K.php', $base . '/sub/q/app/Http/S.php'],
+                [$base . '/app/K.php', $base . '/sub/q/app/Http/S.php'],
                 $this->sortedPhpFiles($analyzer)
             );
         } finally {
@@ -6445,11 +6449,14 @@ class AbstractFileAnalyzerTest extends TestCase
         }
     }
 
-    public function testAnAbsoluteExcludeIsNotReadUnderARelativeBase(): void
+    public function testAnAbsoluteExcludeUnderARelativeBaseIsReadBareNotUnderTheBaseAsStored(): void
     {
         // Under the relative base 'p' a respelling would be written 'p/...',
         // which also matches the relative path of 'p/p/app/Http/I.php'. An
-        // absolute pattern is respelled only under the base as stored.
+        // absolute pattern is respelled only under the base as stored. It is
+        // read bare instead (#185), as 'app/Http/*' against the relative
+        // path alone, so it covers 'p/app/Http/H.php' and still not
+        // 'p/p/app/Http/I.php'.
         $cwd = (string) getcwd();
         $project = $this->testDir . '/p';
         mkdir($project . '/app/Http', 0777, true);
@@ -6464,7 +6471,7 @@ class AbstractFileAnalyzerTest extends TestCase
             $analyzer->setPaths(['']);
             $analyzer->setExcludePatterns([$project . '/app/Http/*']);
 
-            $this->assertSame(['p/app/Http/H.php', 'p/p/app/Http/I.php'], $this->sortedPhpFiles($analyzer));
+            $this->assertSame(['p/p/app/Http/I.php'], $this->sortedPhpFiles($analyzer));
         } finally {
             chdir($cwd);
         }
@@ -10181,6 +10188,998 @@ class AbstractFileAnalyzerTest extends TestCase
         sort($pathnames);
 
         return $pathnames;
+    }
+
+    // =========================================================================
+    // An absolute exclude is read through what it resolves to -
+    // ShieldCI/analyzers-core#185, #186, #187
+    //
+    // An absolute exclude was only rewritten where one of its prefixes was
+    // the base itself, and never under a relative base, so it excluded
+    // nothing written under a relative base, through a link to a directory
+    // below the base, or through a '..' segment that leads back into it.
+    // =========================================================================
+
+    public function testAnAbsoluteExcludeAppliesUnderARelativeBase(): void
+    {
+        $t = $this->resolvedProject();
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree('proj', ['app'], [$t . '/proj/app/Http/*'], ['proj/app/P.php'], [
+                'proj/app/Http/H.php' => true,
+                $t . '/proj/app/Http/H.php' => true,
+                'proj/app/P.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteExcludeAppliesUnderTheAbsoluteBase(): void
+    {
+        $t = $this->resolvedProject();
+
+        $this->assertExcludesAgree($t . '/proj', ['app'], [$t . '/proj/app/Http/*'], [$t . '/proj/app/P.php'], [
+            $t . '/proj/app/Http/H.php' => true,
+            $t . '/proj/app/P.php' => false,
+        ]);
+    }
+
+    public function testAnAbsoluteExcludeThroughAMiscasedBaseAppliesUnderARelativeBase(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $t = $this->resolvedProject();
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree('proj', ['app'], [$t . '/PROJ/app/Http/*'], ['proj/app/P.php'], [
+                'proj/app/Http/H.php' => true,
+                'proj/app/P.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteExcludeThroughALinkToADirectoryBelowTheBaseApplies(): void
+    {
+        $t = $this->resolvedProject();
+
+        // The walk reaches '<T>/httplink' as '<T>/proj/app/Http' (#96).
+        $this->assertExcludesAgree($t . '/proj', [$t . '/httplink', 'app'], [$t . '/httplink/*'], [$t . '/proj/app/P.php'], [
+            $t . '/proj/app/Http/H.php' => true,
+            $t . '/httplink/H.php' => true,
+            $t . '/proj/app/P.php' => false,
+        ]);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function excludesWithADotDotSegmentIntoTheBase(): array
+    {
+        return [
+            'through the base' => ['%T/proj/../proj/app/Http/*'],
+            'through the base to a link to it' => ['%T/proj/../projlink/app/Http/*'],
+            'leading slash, project-relative' => ['/../proj/app/Http/*'],
+        ];
+    }
+
+    #[DataProvider('excludesWithADotDotSegmentIntoTheBase')]
+    public function testAnAbsoluteExcludeWithADotDotSegmentIntoTheBaseApplies(string $pattern): void
+    {
+        $t = $this->resolvedProject();
+
+        $this->assertExcludesAgree($t . '/proj', ['app'], [str_replace('%T', $t, $pattern)], [$t . '/proj/app/P.php'], [
+            $t . '/proj/app/Http/H.php' => true,
+            $t . '/proj/app/P.php' => false,
+        ]);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function excludesThatAlreadyApplied(): array
+    {
+        return [
+            'relative' => ['app/Http/*'],
+            'through a link to the base and back' => ['%T/projlink/../proj/app/Http/*'],
+            'under the base as stored' => ['%T/proj/app/Http/*'],
+            'leading slash' => ['/app/Http/*'],
+        ];
+    }
+
+    #[DataProvider('excludesThatAlreadyApplied')]
+    public function testAnExcludeThatAlreadyAppliedStillDoes(string $pattern): void
+    {
+        $t = $this->resolvedProject();
+
+        $this->assertExcludesAgree($t . '/proj', ['app'], [str_replace('%T', $t, $pattern)], [$t . '/proj/app/P.php'], [
+            $t . '/proj/app/Http/H.php' => true,
+            $t . '/proj/app/P.php' => false,
+        ]);
+    }
+
+    public function testAnAbsoluteExcludeResolvingOutsideTheBaseAddsNoReading(): void
+    {
+        $t = $this->resolvedProject();
+        mkdir($t . '/other/app/Http', 0777, true);
+        file_put_contents($t . '/other/app/Http/O.php', "<?php\n");
+        symlink($t . '/other/app/Http', $t . '/otherlink');
+        $relative = new \ReflectionProperty(AbstractFileAnalyzer::class, 'projectRelativeExcludePatterns');
+
+        foreach ([$t . '/otherlink/*', $t . '/proj/../other/app/Http/*', $t . '/other/app/Http/*', $t . '/missing/../proj/app/Http/*'] as $pattern) {
+            $analyzer = $this->assertExcludesAgree($t . '/proj', ['app'], [$pattern], [$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php'], [
+                $t . '/proj/app/Http/H.php' => false,
+                $t . '/proj/app/P.php' => false,
+            ], $pattern);
+
+            $this->assertSame([], $relative->getValue($analyzer), $pattern);
+        }
+
+        // Read project-relative it is '../other/app/Http/*', as before.
+        $this->assertExcludesAgree($t . '/proj', ['app'], ['/../other/app/Http/*'], [$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php'], [
+            $t . '/proj/app/Http/H.php' => false,
+        ]);
+    }
+
+    public function testAnAbsoluteExcludeIntoASiblingSharingTheBaseNamePrefixAddsNoReading(): void
+    {
+        $t = $this->resolvedProject();
+        mkdir($t . '/project2/app/Http', 0777, true);
+        file_put_contents($t . '/project2/app/Http/H.php', "<?php\n");
+        symlink($t . '/project2/app/Http', $t . '/p2link');
+        $relative = new \ReflectionProperty(AbstractFileAnalyzer::class, 'projectRelativeExcludePatterns');
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            foreach ([$t . '/project2/app/Http/*', $t . '/p2link/*', $t . '/proj/../project2/app/Http/*'] as $pattern) {
+                foreach (['proj' => 'proj/', $t . '/proj' => $t . '/proj/'] as $base => $prefix) {
+                    $analyzer = $this->assertExcludesAgree($base, ['app'], [$pattern], [$prefix . 'app/Http/H.php', $prefix . 'app/P.php'], [
+                        $prefix . 'app/Http/H.php' => false,
+                    ], $pattern . ' under ' . $base);
+
+                    $this->assertSame([], $relative->getValue($analyzer), $pattern . ' under ' . $base);
+                }
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteExcludeThroughALinkInsideTheBaseIsNotWidened(): void
+    {
+        // Only the part that leads to the base is resolved, as for an entry
+        // (remainderUnderBase()): '<T>/proj/applink/Http/*' names the link,
+        // and the walk of 'app' never yields a pathname through it.
+        $t = $this->resolvedProject();
+        symlink($t . '/proj/app', $t . '/proj/applink');
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree('proj', ['app'], [$t . '/proj/applink/Http/*'], ['proj/app/Http/H.php', 'proj/app/P.php'], [
+                'proj/app/Http/H.php' => false,
+                'proj/applink/Http/H.php' => true,
+            ]);
+            $this->assertExcludesAgree($t . '/proj', ['app'], [$t . '/projlink/applink/Http/*'], [$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php'], [
+                $t . '/proj/app/Http/H.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteExcludeResolvingToANameHoldingAWildcardAddsNoReading(): void
+    {
+        // A glob has no escape: read bare, 'a*b/*' would also cover 'aXb'.
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj/a*b');
+        mkdir($t . '/proj/aXb');
+        file_put_contents($t . '/proj/a*b/S.php', "<?php\n");
+        file_put_contents($t . '/proj/aXb/Z.php', "<?php\n");
+        symlink($t . '/proj/a*b', $t . '/starlink');
+
+        $analyzer = $this->assertExcludesAgree($t . '/proj', ['a*b', 'aXb'], [$t . '/starlink/*'], [$t . '/proj/a*b/S.php', $t . '/proj/aXb/Z.php'], [
+            $t . '/proj/aXb/Z.php' => false,
+        ]);
+
+        $this->assertSame([], (new \ReflectionProperty(AbstractFileAnalyzer::class, 'projectRelativeExcludePatterns'))->getValue($analyzer));
+    }
+
+    public function testAnAbsoluteExcludeNamingTheBaseThroughALinkCoversItUnderARelativeBase(): void
+    {
+        $t = $this->resolvedProject();
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree('proj', ['app'], [$t . '/projlink/*'], [], [
+                'proj/app/P.php' => true,
+            ]);
+            // With no wildcard it names the directory, not a file in it.
+            $this->assertExcludesAgree('proj', ['app'], [$t . '/projlink'], ['proj/app/Http/H.php', 'proj/app/P.php'], [
+                'proj/app/P.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnExcludeOrBaseHoldingANulByteIsNotResolved(): void
+    {
+        $remainder = new \ReflectionMethod(AbstractFileAnalyzer::class, 'resolvedRemainderUnderBase');
+        $t = $this->resolvedProject();
+
+        $this->assertSame('app/Http', $remainder->invoke(null, $t . '/proj', $t . '/projlink/app/Http'));
+        $this->assertSame('app/Http', $remainder->invoke(null, $t . '/proj', '../proj/app/Http'));
+        $this->assertSame('', $remainder->invoke(null, $t . '/proj', $t . '/projlink'));
+        $this->assertNull($remainder->invoke(null, $t . '/proj', $t . "/projlink\0/app"));
+        $this->assertNull($remainder->invoke(null, $t . "/proj\0", $t . '/projlink/app'));
+        $this->assertNull($remainder->invoke(null, $t . '/missing', $t . '/projlink/app'));
+    }
+
+    // =========================================================================
+    // A filesystem root stays a root - ShieldCI/analyzers-core#237
+    //
+    // setBasePath() trimmed every trailing separator, so '/' was stored as
+    // '', which reads as no base path at all, and 'C:\' as 'C:', the
+    // current directory on drive C.
+    // =========================================================================
+
+    /**
+     * [given, stored on POSIX, stored on Windows]. On POSIX '\' is a
+     * filename byte, so only a run of '/' is the root there, and a drive
+     * letter names no root; a base of '\' is trimmed as on master.
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function filesystemRoots(): array
+    {
+        return [
+            'root' => ['/', '/', '/'],
+            'doubled slash' => ['//', '/', '/'],
+            'tripled slash' => ['///', '/', '/'],
+            'backslash' => ['\\', '', '/'],
+            'slash and backslash' => ['/\\', '', '/'],
+            'drive root' => ['C:\\', 'C:', 'C:\\'],
+            'drive root, forward slash' => ['C:/', 'C:', 'C:/'],
+            'drive root, doubled separator' => ['C:\\\\', 'C:', 'C:\\'],
+            'drive root, mixed separators' => ['C:/\\', 'C:', 'C:/'],
+            'lowercase drive root' => ['c:/', 'c:', 'c:/'],
+        ];
+    }
+
+    #[DataProvider('filesystemRoots')]
+    public function testSetBasePathKeepsAFilesystemRoot(string $given, string $posix, string $windows): void
+    {
+        $stored = DIRECTORY_SEPARATOR === '\\' ? $windows : $posix;
+        $analyzer = (new ConcreteFileAnalyzer())->setBasePath($given);
+
+        $this->assertSame($stored, (new \ReflectionProperty($analyzer, 'basePath'))->getValue($analyzer));
+
+        if ($stored !== '') {
+            $this->assertSame($stored, $analyzer->exposedGetBasePath());
+        }
+
+        $trimmed = new \ReflectionMethod(AbstractFileAnalyzer::class, 'trimmedBasePath');
+        $this->assertSame($posix, $trimmed->invoke(null, $given, false), 'POSIX');
+        $this->assertSame($windows, $trimmed->invoke(null, $given, true), 'Windows');
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function basePathsThatAreNotRoots(): array
+    {
+        return [
+            'trailing slash' => ['/srv/proj/', '/srv/proj'],
+            'trailing slashes' => ['/srv/proj//', '/srv/proj'],
+            'trailing backslash' => ['C:\\proj\\', 'C:\\proj'],
+            'drive-relative' => ['C:', 'C:'],
+            'relative' => ['proj/', 'proj'],
+            'none' => ['', ''],
+        ];
+    }
+
+    #[DataProvider('basePathsThatAreNotRoots')]
+    public function testSetBasePathStillTrimsABaseThatIsNotARoot(string $given, string $stored): void
+    {
+        $analyzer = (new ConcreteFileAnalyzer())->setBasePath($given);
+
+        $this->assertSame($stored, (new \ReflectionProperty($analyzer, 'basePath'))->getValue($analyzer));
+    }
+
+    public function testTheRootAsBaseWalksRelativisesAndExcludes(): void
+    {
+        $t = $this->resolvedProject();
+        $relative = ltrim($t, '/');
+        $analyzer = (new ConcreteFileAnalyzer())->setBasePath('/');
+
+        $this->assertSame($relative . '/proj/app/P.php', $analyzer->getRelativePathPublic($t . '/proj/app/P.php'));
+
+        foreach ([$relative . '/proj/app/Http/*', $t . '/proj/app/Http/*'] as $pattern) {
+            $this->assertExcludesAgree('/', [$t . '/proj/app'], [$pattern], [$t . '/proj/app/P.php'], [
+                $t . '/proj/app/Http/H.php' => true,
+                $t . '/proj/app/P.php' => false,
+            ], $pattern);
+        }
+    }
+
+    public function testAnEntryUnderTheRootBaseJoinsWithOneSeparator(): void
+    {
+        // A relative entry under setBasePath('/') walks '/<entry>', never
+        // '//<entry>', nor the entry under the working directory.
+        $t = $this->resolvedProject();
+        $analyzer = (new ConcreteFileAnalyzer())->setBasePath('/')->setPaths([ltrim($t, '/') . '/proj/app']);
+
+        $this->assertSame([$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php'], $this->sortedPhpFiles($analyzer));
+        $this->assertSame([], $analyzer->getMissingPathsPublic());
+    }
+
+    public function testARootDirectoryIsReadAsTheRootNotTheCurrentDirectory(): void
+    {
+        // Trimmed, '/' is '' and 'C:\' is 'C:': read as paths, both name a
+        // current directory - the process's, or the one on drive C.
+        $rooted = new \ReflectionMethod(AbstractFileAnalyzer::class, 'rootedDirectory');
+
+        $this->assertSame('/', $rooted->invoke(null, ''));
+        $this->assertSame('C:/', $rooted->invoke(null, 'C:'));
+        $this->assertSame('c:/', $rooted->invoke(null, 'c:'));
+        $this->assertSame('/srv/proj', $rooted->invoke(null, '/srv/proj'));
+        $this->assertSame('proj', $rooted->invoke(null, 'proj'));
+        $this->assertSame('C:x', $rooted->invoke(null, 'C:x'));
+        $this->assertSame('CD:', $rooted->invoke(null, 'CD:'));
+    }
+
+    public function testAReadingUnderTheBaseNeverCoversAPathOutsideIt(): void
+    {
+        // A consumer's path outside the base has no relative path, and
+        // getRelativePath() answers it as given: matched bare, '*' (the base
+        // itself through a link) covered every file anywhere.
+        $t = $this->resolvedProject();
+        mkdir($t . '/other');
+
+        $this->assertExcludesAgree($t . '/proj', ['app'], [$t . '/projlink/*'], [], [
+            '/usr/lib/x.js' => false,
+            $t . '/other/x.js' => false,
+            $t . '/proj/app/x.js' => true,
+        ], 'through a link to the base');
+        $this->assertExcludesAgree($t . '/proj', ['app'], [$t . '/proj/../proj/*'], [], [
+            '/usr/lib/x.js' => false,
+            $t . '/proj/app/x.js' => true,
+        ], 'through a dot-dot segment');
+        $this->assertExcludesAgree($t . '/proj', ['app'], [$t . '/httplink/*'], [$t . '/proj/app/P.php'], [
+            '/app/Http/x.js' => false,
+            $t . '/proj/app/Http/x.js' => true,
+        ], 'through a link below the base');
+        // The project-relative reading of a leading '/' (#131) is matched
+        // as on master, against the relative path relativeTo() answers;
+        // here that covers nothing outside the base.
+        $this->assertExcludesAgree($t . '/proj', ['app'], ['/app/Http/*'], [$t . '/proj/app/P.php'], [
+            '/srv/app/Http/x.js' => false,
+            $t . '/proj/app/Http/x.js' => true,
+        ], 'leading slash');
+
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree('proj', ['app'], [$t . '/proj/*'], [], [
+                '/usr/lib/x.js' => false,
+                'proj/app/x.js' => true,
+            ], 'under a relative base');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteExcludeThroughALinkBelowAMiscasedBaseApplies(): void
+    {
+        // realpath() keeps the case it was given, so the link's target and
+        // the base are one directory spelled two ways (#186).
+        $this->requireCaseInsensitiveFilesystem();
+        $t = $this->resolvedProject();
+        symlink($t . '/PROJ/app/Http', $t . '/hl2');
+
+        $this->assertExcludesAgree($t . '/PROJ', ['app'], [$t . '/httplink/*'], [$t . '/PROJ/app/P.php'], [
+            $t . '/PROJ/app/Http/H.php' => true,
+        ], 'a miscased base');
+        $this->assertExcludesAgree($t . '/proj', ['app'], [$t . '/hl2/*'], [$t . '/proj/app/P.php'], [
+            $t . '/proj/app/Http/H.php' => true,
+        ], 'a link to a miscased spelling');
+    }
+
+    public function testTheRootAsADirectoryIsAskedAsTheRoot(): void
+    {
+        // onDiskSpelling() and onDiskPattern() trim the base and append '/',
+        // so under the root base a first segment's directory is ''. Read as
+        // a path, '' is the working directory: its volume answered whether
+        // the root folds case, and its permissions whether the root reads.
+        $t = $this->resolvedProject();
+        $foldsCase = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldsCase');
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertSame($foldsCase->invoke(null, '/'), $foldsCase->invoke(null, ''));
+
+        } finally {
+            chdir($cwd);
+        }
+
+        // probedSpelling() asks this of a directory before recording a
+        // segment it keeps unlisted; reached on every volume once the
+        // segment needs no listing. The root is readable, '' is not a path.
+        $unreadable = new \ReflectionMethod(AbstractFileAnalyzer::class, 'unreadableDirectory');
+        $this->assertFalse($unreadable->invoke(null, ''));
+        $this->assertFalse($unreadable->invoke(null, $t));
+        mkdir($t . '/shut');
+        $this->lock($t . '/shut', 0111);
+        $this->assertTrue($unreadable->invoke(null, $t . '/shut'));
+    }
+
+    // =========================================================================
+    // Which paths a reading made under the base covers - round 2 of the
+    // review of #185-#187: a path is judged by whether it lies under the
+    // base, not by whether it is absolute.
+    // =========================================================================
+
+    public function testAPathOutsideARelativeBaseIsNotCoveredByAReadingUnderIt(): void
+    {
+        // Under the relative base 'proj' the walk spells '../shared' as
+        // 'proj/../shared/...', which relativises to '../shared/...':
+        // outside the base. A path relative to the working directory that
+        // does not start with the base is outside it too.
+        $t = $this->resolvedProject();
+        mkdir($t . '/shared');
+        file_put_contents($t . '/shared/Z.php', "<?php\n");
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            foreach ([$t . '/projlink/*', $t . '/httplink/../../*'] as $pattern) {
+                $this->assertExcludesAgree('proj', ['../shared'], [$pattern], ['proj/../shared/Z.php'], [
+                    'proj/../shared/Z.php' => false,
+                    'other/x.js' => false,
+                    'x.js' => false,
+                    'proj/app/x.js' => true,
+                ], $pattern);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testARelativePathClimbingOutOfTheBaseIsNotCoveredByAReadingUnderIt(): void
+    {
+        $t = $this->resolvedProject();
+
+        foreach ([$t . '/proj/../proj/*', $t . '/projlink/*'] as $pattern) {
+            $this->assertExcludesAgree($t . '/proj', ['app'], [$pattern], [], [
+                '../x.js' => false,
+                'app/../../x.js' => false,
+                'app/x.js' => true,
+                'app/../x.js' => true,
+            ], $pattern);
+        }
+
+        $this->assertExcludesAgree($t . '/proj', ['app'], [$t . '/proj/../proj/app/*'], [], [
+            'app/../../outside/app/x.js' => false,
+            'app/x.js' => true,
+        ]);
+    }
+
+    public function testAFoldedPathOutsideTheBaseIsNotCoveredByAReadingUnderIt(): void
+    {
+        $t = $this->resolvedProject();
+        $cwd = (string) getcwd();
+        chdir($t . '/proj');
+
+        try {
+            $this->assertExcludesAgree('.', ['app'], [$t . '/proj/*'], [], [
+                '/usr/lib/x.js' => false,
+                '/usr//lib/x.js' => false,
+                './app//x.js' => true,
+                './app/x.js' => true,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testADriveLetterIsNoRootOnPosix(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A name holding a colon cannot be created on Windows.');
+        }
+
+        // 'c:/x.php' is a relative path on POSIX, under the base like any
+        // other, so the project-relative reading of '/c:/*' (#131) covers it.
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj/c:');
+        file_put_contents($t . '/proj/c:/x.php', "<?php\n");
+
+        $this->assertExcludesAgree($t . '/proj', ['c:'], ['/c:/*'], [], [
+            'c:/x.php' => true,
+            $t . '/proj/c:/x.php' => true,
+        ]);
+    }
+
+    public function testTheBaseAsStoredCoversWhatALinkToItCovers(): void
+    {
+        $t = $this->resolvedProject();
+
+        foreach (['%T/proj/app/Http/*', '%T/projlink/app/Http/*', '%T/httplink/*', '%T/proj/../proj/app/Http/*'] as $pattern) {
+            $pattern = str_replace('%T', $t, $pattern);
+
+            $this->assertExcludesAgree($t . '/proj', ['app'], [$pattern], [$t . '/proj/app/P.php'], [
+                'app/Http/H.php' => true,
+                'app/P.php' => false,
+                $t . '/proj/app/Http/H.php' => true,
+            ], $pattern);
+        }
+    }
+
+    public function testAnAbsolutePathUnderARelativeBaseIsJudgedAsTheWalkSpellsIt(): void
+    {
+        $t = $this->resolvedProject();
+        $cwd = (string) getcwd();
+
+        try {
+            chdir($t);
+            $this->assertExcludesAgree('proj', ['app'], [$t . '/httplink/*'], ['proj/app/P.php'], [
+                'proj/app/Http/H.php' => true,
+                $t . '/proj/app/Http/H.php' => true,
+                $t . '/proj/app/P.php' => false,
+                $t . '/other/app/Http/H.php' => false,
+            ], 'proj');
+
+            chdir($t . '/proj');
+            $this->assertExcludesAgree('.', ['app'], [$t . '/httplink/*'], ['./app/P.php'], [
+                './app/Http/H.php' => true,
+                $t . '/proj/app/Http/H.php' => true,
+                $t . '/proj/app/P.php' => false,
+            ], '.');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testALeadingSlashReadingIsMatchedAsOnMaster(): void
+    {
+        // The project-relative reading of a leading '/' (#131) is matched
+        // against the relative path relativeTo() answers, outside the base
+        // or not, exactly as before #185; only the readings #185-#187 add
+        // are kept to paths under the base.
+        $t = $this->resolvedProject();
+        mkdir($t . '/shared');
+        file_put_contents($t . '/shared/Z.php', "<?php\n");
+        $cwd = (string) getcwd();
+
+        try {
+            foreach (['/../shared/*', '/../*'] as $pattern) {
+                $this->assertExcludesAgree($t . '/proj', ['../shared', 'app'], [$pattern], [$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php'], [
+                    $t . '/proj/../shared/Z.php' => true,
+                ], $pattern . ' under the absolute base');
+
+                chdir($t);
+                $this->assertExcludesAgree('proj', ['../shared', 'app'], [$pattern], ['proj/app/Http/H.php', 'proj/app/P.php'], [
+                    'proj/../shared/Z.php' => true,
+                ], $pattern . ' under a relative base');
+                chdir($cwd);
+            }
+
+            // Under a relative base a path relative to the working directory
+            // is matched by it as given.
+            chdir($t);
+            $this->assertExcludesAgree('proj', ['app'], ['/app/Http/*'], ['proj/app/P.php'], [
+                'app/Http/x.js' => true,
+                'proj/app/Http/x.js' => true,
+                $t . '/proj/app/Http/x.js' => false,
+            ], 'cwd-relative');
+
+            // With the base the working directory, '//app/Http/x.js' relativises
+            // to itself and is matched without its leading '/'.
+            chdir($t . '/proj');
+
+            foreach ([null, '.'] as $base) {
+                $analyzer = new JavaScriptFileAnalyzer();
+
+                if ($base !== null) {
+                    $analyzer->setBasePath($base);
+                }
+
+                $analyzer->setExcludePatterns(['/app/Http/*']);
+                $this->assertSame([], $analyzer->keptJavaScript(['//app/Http/x.js']), (string) $base);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testReadingsUnderARelativeBaseFollowTheWorkingDirectory(): void
+    {
+        // A relative base names another directory once the working
+        // directory changes, and so do the readings resolved under it.
+        $t = $this->resolvedProject();
+        mkdir($t . '/other2/proj/app/Http', 0777, true);
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns([$t . '/proj/app/Http/*']);
+            $this->assertSame([], $analyzer->keptJavaScript(['proj/app/Http/H.php']));
+
+            chdir($t . '/other2');
+            $fresh = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns([$t . '/proj/app/Http/*']);
+            $this->assertSame(['proj/app/Http/H.php'], $fresh->keptJavaScript(['proj/app/Http/H.php']), 'fresh');
+            $this->assertSame(['proj/app/Http/H.php'], $analyzer->keptJavaScript(['proj/app/Http/H.php']), 'same instance');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAReadingUnderTheBaseIsJudgedSegmentBySegment(): void
+    {
+        $t = $this->resolvedProject();
+        mkdir($t . '/shared');
+        mkdir($t . '/app/Http', 0777, true);
+        file_put_contents($t . '/app/Http/x.js', '');
+        $cwd = (string) getcwd();
+
+        try {
+            // A '.' segment is no level: './..' climbs out of the base '.'.
+            chdir($t . '/proj');
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('.')->setExcludePatterns([$t . '/projlink/*']);
+            $this->assertSame(['./../shared/Z.php'], $analyzer->keptJavaScript(['./../shared/Z.php']));
+
+            chdir($t);
+            // A relative pattern covers an absolute path under a relative
+            // base as it covers the walk's spelling of it.
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns(['app/Http/*']);
+            $this->assertSame([], $analyzer->keptJavaScript([$t . '/proj/app/Http/H.php']));
+
+            // A folded reading under the base covers nothing above it.
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns([$t . '/projlink/*/HTTP/*']);
+            $this->assertSame(['proj/../app/Http/x.js'], $analyzer->keptJavaScript(['proj/../app/Http/x.js']));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAChdirKeepsTheLeadingSlashReadingsAsOnMaster(): void
+    {
+        // Only the readings #185-#187 add follow the working directory; the
+        // #131 readings are computed and kept as master keeps them.
+        $t = $this->resolvedProject();
+        mkdir($t . '/shared');
+        file_put_contents($t . '/shared/X.php', "<?php\n");
+        mkdir($t . '/other');
+        $cwd = (string) getcwd();
+
+        try {
+            chdir($t);
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setPaths([''])->setExcludePatterns(['/app/Http/*']);
+            $this->assertSame(['proj/app/P.php', 'proj/routes/web.php', 'proj/vendor/V.php'], $this->sortedPhpFiles($analyzer));
+
+            chdir($t . '/other');
+            $this->assertSame([], $analyzer->keptJavaScript(['proj/app/Http/H.php', 'app/Http/H.php']));
+
+            // Each with the spelling master's #131 reading of it covers.
+            foreach (['/../shared/*' => 'proj/../shared/X.php', '/app/../../shared/*' => 'proj/app/../../shared/X.php', '/../*' => 'proj/../shared/X.php'] as $pattern => $path) {
+                chdir($t);
+                $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setPaths(['']);
+                $analyzer->setExcludePatterns([$pattern]);
+                $this->assertSame([], $analyzer->keptJavaScript([$path]), $pattern);
+
+                chdir($t . '/other');
+                $this->assertSame([], $analyzer->keptJavaScript([$path]), $pattern . ' after chdir');
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAChdirMovesTheReadingsUnderTheFallbackBase(): void
+    {
+        // With no base set the working directory is the base, and a reading
+        // resolved under one working directory names nothing under the next.
+        $t = $this->resolvedProject();
+        mkdir($t . '/other/app/Http', 0777, true);
+        file_put_contents($t . '/other/app/Http/O.php', "<?php\n");
+        $cwd = (string) getcwd();
+
+        try {
+            foreach (['%T/projlink/*', '%T/httplink/*', '%T/proj/app/Http/*', '%T/proj/../proj/app/Http/*', '/../proj/app/Http/*'] as $pattern) {
+                $pattern = str_replace('%T', $t, $pattern);
+                chdir($t . '/proj');
+                $analyzer = (new JavaScriptFileAnalyzer())->setPaths([''])->setExcludePatterns([$pattern]);
+                $this->assertSame([$t . '/other/app/Http/O.php'], $analyzer->keptJavaScript([$t . '/other/app/Http/O.php']), $pattern);
+                $this->assertSame([], $analyzer->keptJavaScript([$t . '/proj/app/Http/H.php']), $pattern);
+
+                chdir($t . '/other');
+                $this->assertSame(
+                    [$t . '/other/app/Http/O.php', 'app/Http/O.php'],
+                    $analyzer->keptJavaScript([$t . '/other/app/Http/O.php', 'app/Http/O.php']),
+                    $pattern . ' after chdir'
+                );
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testADotDotLeftBelowTheBaseIsNotReadUnderIt(): void
+    {
+        // '<T>/proj/..' reaches the base '<T>/projlink' at '<T>/proj', but
+        // the rest '../shared' climbs back out of it.
+        $t = $this->resolvedProject();
+        mkdir($t . '/shared');
+        file_put_contents($t . '/shared/X.php', "<?php\n");
+        $analyzer = (new ConcreteFileAnalyzer())->setBasePath($t . '/projlink')->setPaths(['', '../shared'])->setExcludePatterns([$t . '/proj/../shared/*']);
+
+        $this->assertContains($t . '/projlink/../shared/X.php', $analyzer->getPhpFilesPublic());
+
+        // The rest at the first prefix that is the base can hold a '..' and
+        // still end inside it: '<T>/projlink' + 'app/../routes'. Read there,
+        // 'app/../routes/*' matches no relative path; the search goes on to
+        // '<T>/projlink/app/..', the base again, and reads 'routes/*'.
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $analyzer = (new ConcreteFileAnalyzer())->setBasePath('proj')->setPaths(['routes', 'app'])->setExcludePatterns([$t . '/projlink/app/../routes/*']);
+            $this->assertSame(['proj/app/Http/H.php', 'proj/app/P.php'], $this->sortedPhpFiles($analyzer));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAFoldedLeadingSlashReadingIsMatchedAgainstTheRelativePathOnly(): void
+    {
+        // '/app/*/HTTP/*' under the relative base 'app' reads 'app/*/HTTP/*'
+        // (#131), '<base>/app/*/HTTP/*'. The pathname 'app/z/Http/F.php' is
+        // '<base>/z/Http/F.php', which it does not name: matched against the
+        // pathname as well, its folded reading would have covered it.
+        $this->requireCaseInsensitiveFilesystem();
+        $t = $this->resolvedProject();
+        mkdir($t . '/app/app', 0777, true);
+        mkdir($t . '/app/z/Http', 0777, true);
+        file_put_contents($t . '/app/z/Http/F.php', "<?php\n");
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('app')->setPaths(['z'])->setExcludePatterns(['/app/*/HTTP/*']);
+
+            $this->assertSame(['app/z/Http/F.php'], $this->sortedPhpFiles($analyzer));
+            $this->assertSame(['app/z/Http/F.php'], $analyzer->keptJavaScript(['app/z/Http/F.php']));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testABackslashAfterTheBaseIsAFilenameByteOnPosix(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A backslash is a separator on Windows, not a filename byte.');
+        }
+
+        // '<T>/proj\evil' is a sibling of the base '<T>/proj', not a
+        // directory below it: no reading under the base covers it.
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj\\evil');
+        file_put_contents($t . '/proj\\evil/x.php', "<?php\n");
+        mkdir($t . '/proj\\app/Http', 0777, true);
+        file_put_contents($t . '/proj\\app/Http/H.php', "<?php\n");
+
+        foreach ([$t . '/projlink/*', $t . '/proj/*', $t . '/httplink/*'] as $pattern) {
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath($t . '/proj')->setExcludePatterns([$pattern]);
+
+            $this->assertSame(
+                [$t . '/proj\\evil/x.php', $t . '/proj\\app/Http/H.php'],
+                $analyzer->keptJavaScript([$t . '/proj\\evil/x.php', $t . '/proj\\app/Http/H.php']),
+                $pattern
+            );
+        }
+    }
+
+    public function testARefreshDropsTheFoldedReadingsItReplaces(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $t = $this->resolvedProject();
+        mkdir($t . '/other');
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns([$t . '/proj/*/HTTP/*']);
+            $this->assertSame([], $analyzer->keptJavaScript(['proj/app/Http/H.php']));
+
+            chdir($t . '/other');
+            $this->assertSame(['proj/app/Http/H.php'], $analyzer->keptJavaScript(['proj/app/Http/H.php']));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * The refresh after a chdir probes the filesystem as the first reading
+     * does, so it runs under the same fence: here realpath() of the
+     * prefixes outside open_basedir warns, under a handler that throws.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testARefreshAfterAChdirStaysQuietUnderOpenBasedir(): void
+    {
+        // '<T>/other/proj' exists, so the base resolves there and the
+        // refresh walks the pattern's prefixes from the root up.
+        $t = $this->resolvedProject();
+        mkdir($t . '/other/proj', 0777, true);
+        $tmp = sys_get_temp_dir();
+        $cwd = (string) getcwd();
+        chdir($t);
+        $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns([$t . '/projlink/app/Http/*']);
+        ini_set('open_basedir', implode(PATH_SEPARATOR, [dirname(__DIR__, 3), $t, $tmp, (string) realpath($tmp)]));
+        error_reporting(E_ALL);
+        set_error_handler(static function (int $severity, string $message): bool {
+            throw new \ErrorException($message, 0, $severity);
+        });
+
+        try {
+            $this->assertSame([], $analyzer->keptJavaScript(['proj/app/Http/H.php']));
+
+            chdir($t . '/other');
+            $this->assertSame(['proj/app/Http/H.php'], $analyzer->keptJavaScript(['proj/app/Http/H.php']));
+        } finally {
+            restore_error_handler();
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * getcwd() calls per judgement: none where the stored base is absolute,
+     * as on master; one more than master's under a relative base or the
+     * working-directory fallback, to tell whether the base moved. Counted
+     * through a function of the analyzers' namespace, which an unqualified
+     * call resolves to before the global one; defined in a child process
+     * before any analyzer runs, so no other test sees it.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testAJudgementAsksForTheWorkingDirectoryAtMostOnceMoreThanMaster(): void
+    {
+        $t = $this->resolvedProject();
+        eval('namespace ShieldCI\AnalyzersCore\Abstracts; function getcwd(): string|false { $GLOBALS["__shieldci_getcwd_calls"] = ($GLOBALS["__shieldci_getcwd_calls"] ?? 0) + 1; return \getcwd(); }');
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            // [base, getcwd() calls per judgement on master]
+            foreach ([[$t . '/proj', 0], ['proj', 0], ['.', 0], [null, 1]] as [$base, $master]) {
+                $analyzer = new JavaScriptFileAnalyzer();
+
+                if ($base !== null) {
+                    $analyzer->setBasePath($base);
+                }
+
+                $analyzer->setExcludePatterns([$t . '/projlink/app/Http/*', 'vendor/*']);
+                $analyzer->keptJavaScript(['proj/app/P.php']);
+                $GLOBALS['__shieldci_getcwd_calls'] = 0;
+                $analyzer->keptJavaScript(array_fill(0, 50, 'proj/app/P.php'));
+
+                $this->assertLessThanOrEqual(50 * ($master + ($base !== null && str_starts_with($base, '/') ? 0 : 1)), $GLOBALS['__shieldci_getcwd_calls'], (string) $base);
+
+                if ($base !== null && str_starts_with($base, '/')) {
+                    $this->assertSame(0, $GLOBALS['__shieldci_getcwd_calls']);
+                }
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testWhetherAPathLiesUnderTheBaseIsPureStringWork(): void
+    {
+        $under = new \ReflectionMethod(AbstractFileAnalyzer::class, 'baseRelativePath');
+        $absolute = new \ReflectionMethod(AbstractFileAnalyzer::class, 'isAbsolutePath');
+        $climbs = new \ReflectionMethod(AbstractFileAnalyzer::class, 'climbsOut');
+
+        // Absolute base: as stored, or relative to it; nothing above it.
+        $this->assertSame('app/H.php', $under->invoke(null, '/srv/p/app/H.php', '/srv/p', null, false));
+        $this->assertSame('app/H.php', $under->invoke(null, 'app/H.php', '/srv/p', null, false));
+        $this->assertNull($under->invoke(null, '/srv/q/app/H.php', '/srv/p', null, false));
+        $this->assertNull($under->invoke(null, '/srv/p/../q/H.php', '/srv/p', null, false));
+        // Relative base: as stored, or absolute through the base made absolute.
+        $this->assertSame('app/H.php', $under->invoke(null, 'p/app/H.php', 'p', '/cwd/p', false));
+        $this->assertSame('app/H.php', $under->invoke(null, '/cwd/p/app/H.php', 'p', '/cwd/p', false));
+        $this->assertNull($under->invoke(null, '/cwd/p/app/H.php', 'p', null, false));
+        $this->assertNull($under->invoke(null, 'other/H.php', 'p', '/cwd/p', false));
+        $this->assertNull($under->invoke(null, '/elsewhere/H.php', 'p', '/cwd/p', false));
+        // The base '.': every relative path, an absolute one under the cwd.
+        $this->assertSame('./app/H.php', $under->invoke(null, './app/H.php', '.', '/cwd', false));
+        $this->assertSame('app/H.php', $under->invoke(null, '/cwd/app/H.php', '.', '/cwd', false));
+        $this->assertNull($under->invoke(null, '../H.php', '.', '/cwd', false));
+        // A drive letter is a root on Windows only.
+        $this->assertSame('c:/x.php', $under->invoke(null, 'c:/x.php', '/srv/p', null, false));
+        $this->assertNull($under->invoke(null, 'c:/x.php', 'C:\\p', null, true));
+        $this->assertSame('app/H.php', $under->invoke(null, 'C:\\p\\app\\H.php', 'C:\\p', null, true));
+
+        $this->assertFalse($absolute->invoke(null, 'c:/x', false));
+        $this->assertTrue($absolute->invoke(null, 'c:/x', true));
+        $this->assertFalse($absolute->invoke(null, '\\x', false));
+        $this->assertTrue($absolute->invoke(null, '\\x', true));
+        $this->assertTrue($absolute->invoke(null, '/x', false));
+
+        $this->assertFalse($climbs->invoke(null, 'app/../x', false));
+        $this->assertFalse($climbs->invoke(null, './app//x', false));
+        $this->assertTrue($climbs->invoke(null, '../x', false));
+        $this->assertTrue($climbs->invoke(null, 'app/../../x', false));
+        $this->assertFalse($climbs->invoke(null, 'app\\..\\..\\x', false));
+        $this->assertTrue($climbs->invoke(null, 'app\\..\\..\\x', true));
+    }
+
+    public function testAProjectRelativeDotDotReadingNamingTheBaseCoversNothing(): void
+    {
+        // '/x/../*' read project-relative is '<base>/x/../*', the base itself:
+        // read bare it would be '*', every file.
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj/x');
+
+        $this->assertExcludesAgree($t . '/proj', ['app'], ['/x/../*'], [$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php'], [
+            $t . '/proj/app/P.php' => false,
+        ]);
+    }
+
+    /**
+     * The realpath of the test directory, holding spellingProject() and the
+     * links #186 and #187 name: '<T>/httplink' to '<T>/proj/app/Http' and
+     * '<T>/projlink' to '<T>/proj'.
+     */
+    private function resolvedProject(): string
+    {
+        $this->spellingProject();
+        $t = (string) realpath($this->testDir);
+
+        if (! function_exists('symlink') || ! @symlink($t . '/proj/app/Http', $t . '/httplink') || ! @symlink($t . '/proj', $t . '/projlink')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        return $t;
+    }
+
+    /**
+     * Configure an analyzer, walk it and assert it yields $kept; and assert
+     * isExcludedPath() judges each of $judged as given (true: excluded) on a
+     * fresh instance with no walk and on the walked one alike.
+     *
+     * @param  list<string>  $paths
+     * @param  list<string>  $patterns
+     * @param  list<string>  $kept
+     * @param  array<string, bool>  $judged
+     */
+    private function assertExcludesAgree(string $base, array $paths, array $patterns, array $kept, array $judged, string $message = ''): JavaScriptFileAnalyzer
+    {
+        $judge = static fn (JavaScriptFileAnalyzer $analyzer): array => array_map(
+            static fn (string $path): bool => $analyzer->keptJavaScript([$path]) === [],
+            array_combine(array_keys($judged), array_keys($judged))
+        );
+
+        $fresh = (new JavaScriptFileAnalyzer())->setBasePath($base)->setPaths($paths)->setExcludePatterns($patterns);
+        $this->assertSame($judged, $judge($fresh), $message . ' (no walk)');
+
+        $walked = (new JavaScriptFileAnalyzer())->setBasePath($base)->setPaths($paths)->setExcludePatterns($patterns);
+        $this->assertSame($kept, $this->sortedPhpFiles($walked), $message);
+        $this->assertSame($judged, $judge($walked), $message . ' (after the walk)');
+
+        return $walked;
     }
 
     /**
