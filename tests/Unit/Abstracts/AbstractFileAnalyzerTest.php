@@ -115,7 +115,8 @@ class AbstractFileAnalyzerTest extends TestCase
         $files = array_diff(scandir($dir) ?: [], ['.', '..']);
         foreach ($files as $file) {
             $path = $dir . '/' . $file;
-            is_dir($path) ? $this->recursiveDelete($path) : unlink($path);
+            // A link to a directory is removed, never descended into.
+            is_dir($path) && ! is_link($path) ? $this->recursiveDelete($path) : unlink($path);
         }
         rmdir($dir);
     }
@@ -511,8 +512,16 @@ class AbstractFileAnalyzerTest extends TestCase
         $analyzer = new ConcreteFileAnalyzer();
         $analyzer->setBasePath('C:\\proj\\app');
         $analyzer->setExcludePatterns(['vendor/*']);
+        $relative = new \ReflectionMethod(AbstractFileAnalyzer::class, 'excludeRelativePath');
 
-        $this->assertFalse(
+        // The Windows reading, which the walk takes there, runs anywhere.
+        $this->assertSame('vendor/a.php', $relative->invoke(null, 'C:\\proj\\app\\vendor\\a.php', 'C:\\proj\\app', true));
+        $this->assertTrue($analyzer->matchesPatternPublic('vendor/a.php', 'vendor/*'));
+
+        // On POSIX '\' is a filename byte (#235): 'C:\proj\app\vendor\a.php'
+        // is one name, not a file under the directory 'C:\proj\app'.
+        $this->assertSame(
+            DIRECTORY_SEPARATOR !== '\\',
             $analyzer->shouldAnalyzeFilePublic(new \SplFileInfo('C:\\proj\\app\\vendor\\a.php'))
         );
     }
@@ -2253,7 +2262,8 @@ class AbstractFileAnalyzerTest extends TestCase
     public function testADirectoryShapedExcludeDoesNotHideAnUnreadableDirectory(): void
     {
         // 'app/*/' matches the directory spelled with a trailing slash but no
-        // file below it, so the files it hides from the walk stay unaccounted.
+        // file below it - a wildcard directory gets no reading as its
+        // contents (#184) - so the files it hides stay unaccounted.
         $project = $this->unreadableProject();
         $this->lock($project . '/app/Providers');
 
@@ -2271,15 +2281,23 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame([$project . '/app/Providers'], $unreadable);
     }
 
-    public function testATrailingSlashDirectoryExcludeDoesNotHideAnUnreadableDirectory(): void
+    public function testATrailingSlashDirectoryExcludeHidesAnUnreadableDirectory(): void
     {
         $project = $this->unreadableProject();
         $this->lock($project . '/app/Providers');
 
         $analyzer = new ConcreteFileAnalyzer();
         $analyzer->setBasePath($project);
-        $analyzer->setExcludePatterns(['app/Providers/']);
 
+        foreach (['app/Providers/', 'app/Providers/.'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+            $analyzer->getPhpFilesPublic();
+
+            $this->assertSame([], $analyzer->getUnreadablePathsPublic(), $pattern);
+        }
+
+        // Control: a sibling's trailing slash still leaves it recorded.
+        $analyzer->setExcludePatterns(['app/Http/']);
         $analyzer->getPhpFilesPublic();
 
         $this->assertSame([$project . '/app/Providers'], $analyzer->getUnreadablePathsPublic());
@@ -6583,11 +6601,12 @@ class AbstractFileAnalyzerTest extends TestCase
     {
         $analyzer = $this->spellingAnalyzer(['app']);
 
+        // A trailing '/.' is kept, and names the directory: 'app/Http/.'
+        // reads as what lies below it (#184).
         foreach (['app/./Http/*', '././app/Http/./*', 'app/Http/.'] as $pattern) {
             $analyzer->setExcludePatterns([$pattern]);
-            $expected = $pattern === 'app/Http/.' ? ['app/Http/H.php', 'app/P.php'] : ['app/P.php'];
 
-            $this->assertSame($expected, $this->spellingFiles($analyzer), $pattern);
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer), $pattern);
         }
     }
 
@@ -6995,10 +7014,13 @@ class AbstractFileAnalyzerTest extends TestCase
         // 'app/P.php/.' the file itself, so they matched what they never did.
         $analyzer = $this->spellingAnalyzer(['app']);
 
+        // A wildcard directory gets no reading as its contents either
+        // (#184), so '*/.' excludes nothing, never every file.
         foreach (['*/.', 'app/P.php/.', '*.php/.', '/*/H.php/.', 'app/./P.php/.'] as $pattern) {
             $analyzer->setExcludePatterns([$pattern]);
 
             $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer), $pattern);
+            $this->assertFalse($analyzer->matchesPatternPublic('app/P.php', $pattern), $pattern);
         }
     }
 
@@ -7474,6 +7496,723 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app//Http/H.php')));
         $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/Http/H.php')));
         $this->assertSame([$base . '/app/' => ['HTTP/Http' => true]], $names->getValue($analyzer));
+    }
+
+    // #184: an exclude ending in '/' (or '/.') names a directory, but it was
+    // matched as written, and no pathname ends in '/', so it excluded nothing.
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function excludesEndingInASlash(): iterable
+    {
+        foreach (['app/Http/', 'app/Http//', 'app/Http/./', 'app/Http/.', './app/Http/', 'app//Http/', '/app/Http/'] as $pattern) {
+            yield $pattern => [$pattern];
+        }
+    }
+
+    #[DataProvider('excludesEndingInASlash')]
+    public function testAnExcludeEndingInASlashExcludesWhatIsBelowTheDirectory(string $pattern): void
+    {
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns([$pattern]);
+
+        $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer));
+    }
+
+    #[DataProvider('excludesEndingInASlash')]
+    public function testAnExcludeEndingInASlashAppliesWithNoWalk(string $pattern): void
+    {
+        $base = $this->spellingProject();
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base);
+        $analyzer->setExcludePatterns([$pattern]);
+
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/Http/H.php')));
+        $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/P.php')));
+    }
+
+    public function testAnAbsoluteExcludeEndingInASlashApplies(): void
+    {
+        $base = $this->spellingProject();
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach ([$base . '/app/Http/', $base . '/app/Http/.'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testMatchesPatternAgreesWithTheExcludesOnATrailingSlash(): void
+    {
+        $analyzer = new ConcreteFileAnalyzer();
+
+        foreach (['app/Http/', 'app/Http//', 'app/Http/./', 'app/Http/.'] as $pattern) {
+            $this->assertTrue($analyzer->matchesPatternPublic('app/Http/H.php', $pattern), $pattern);
+            $this->assertFalse($analyzer->matchesPatternPublic('app/P.php', $pattern), $pattern);
+        }
+    }
+
+    public function testAnExcludeOfOnlySlashesAndDotsStillExcludesNothing(): void
+    {
+        // Control: '/' read as a directory would be '/*', every absolute
+        // pathname; '.', './' and '/.' name the base, never a reading that
+        // drops every file.
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach (['/', '//', '///', '/.', '/./', '.', './', './/'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testATrailingSlashAfterAFileExcludesNothing(): void
+    {
+        // Control: 'app/P.php/' names a directory, and none is there.
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach (['app/P.php/', 'app/P.php/.', 'app/Http/H.php/'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testATrailingSlashNamesADirectory(): void
+    {
+        $spellings = new \ReflectionMethod(AbstractFileAnalyzer::class, 'excludeSpellings');
+        $directory = new \ReflectionMethod(AbstractFileAnalyzer::class, 'directorySpelling');
+
+        foreach (['app/Http/', 'app/Http/.', 'app/Http//', 'app/Http/./', 'app/Http/./.'] as $pattern) {
+            $this->assertSame('app/Http', $directory->invoke(null, $pattern), $pattern);
+        }
+
+        foreach (['/', '//', '/.', './', '.', '/./', '../', '../../', './../', 'app/Http', 'app/Http/*', 'app/..', 'app' . chr(92), '*/', '?/', '.*/', 'app/H*/', '/*/', '/srv/pro?/'] as $pattern) {
+            $this->assertNull($directory->invoke(null, $pattern), $pattern);
+        }
+
+        $this->assertSame('app/..', $directory->invoke(null, 'app/../'));
+        // The reading is not a spelling: it needs the base
+        // (addPathReadings(), matchesPattern()).
+        $this->assertSame(['app/Http/'], $spellings->invoke(null, 'app/Http/'));
+        $this->assertSame(['/p/app/Http/'], $spellings->invoke(null, '/p/app/Http/'));
+        $this->assertSame(['//', '/'], $spellings->invoke(null, '//'));
+    }
+
+    public function testAnAbsoluteDirectoryIsTheBaseOrAboveIt(): void
+    {
+        $names = new \ReflectionMethod(AbstractFileAnalyzer::class, 'namesTheBaseOrAbove');
+        $reaches = new \ReflectionMethod(AbstractFileAnalyzer::class, 'reachesTheBaseOrAbove');
+
+        foreach (['/srv/p', '/srv//p', '/srv/./p', '/srv', '/srv/.', '//srv'] as $directory) {
+            $this->assertTrue($names->invoke(null, $directory, '/srv/p'), $directory);
+            $this->assertTrue($names->invoke(null, $directory, '/srv//p/'), $directory);
+        }
+
+        foreach (['/srv/p/app', '/srv/pq', '/sr', '/other'] as $directory) {
+            $this->assertFalse($names->invoke(null, $directory, '/srv/p'), $directory);
+        }
+
+        $base = $this->spellingProject();
+        $link = $this->spellingLink();
+        $this->assertTrue($reaches->invoke(null, $link, $base));
+        $this->assertTrue($reaches->invoke(null, $link . '/..', $base));
+        $this->assertTrue($reaches->invoke(null, '/', $base));
+        $this->assertFalse($reaches->invoke(null, $link . '/app', $base));
+        $this->assertFalse($reaches->invoke(null, $this->testDir . '/gone', $base));
+        $this->assertFalse($reaches->invoke(null, $link, $this->testDir . '/gone'));
+        $this->assertFalse($reaches->invoke(null, $link . "\0", $base));
+    }
+
+    // #234: an exclude holding a '..' segment was matched as written, and
+    // no pathname the walk yields holds one, so it excluded nothing. It is
+    // resolved on disk, never by collapsing the string: 'app/x/..' is 'app'
+    // only where 'app/x' is no link.
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function excludesThroughADotDotSegment(): iterable
+    {
+        foreach (['app/../app/Http/*', 'routes/../app/Http/*', 'app/Http/../Http/*', 'app/x/../Http/*', 'app/x/..//Http/*', 'app/x/./../Http/*', 'app/x/../Http/', 'app/x/../Http/H.php'] as $pattern) {
+            yield $pattern => [$pattern];
+        }
+    }
+
+    #[DataProvider('excludesThroughADotDotSegment')]
+    public function testAnExcludeThroughADotDotSegmentApplies(string $pattern): void
+    {
+        $base = $this->spellingProject();
+        mkdir($base . '/app/x');
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns([$pattern]);
+
+        $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer));
+    }
+
+    #[DataProvider('excludesThroughADotDotSegment')]
+    public function testAnExcludeThroughADotDotSegmentAppliesWithNoWalk(string $pattern): void
+    {
+        $base = $this->spellingProject();
+        mkdir($base . '/app/x');
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base);
+        $analyzer->setExcludePatterns([$pattern]);
+
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/Http/H.php')));
+        $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/P.php')));
+    }
+
+    public function testAnExcludeThroughADotDotSegmentReachingTheBaseApplies(): void
+    {
+        $analyzer = $this->spellingAnalyzer(['app', 'routes']);
+
+        // 'app/..' alone names the base, and no file.
+        $analyzer->setExcludePatterns(['app/..']);
+        $this->assertSame(['app/Http/H.php', 'app/P.php', 'routes/web.php'], $this->spellingFiles($analyzer));
+
+        // '*' matches '/' too, so 'app/../*.php' is '*.php'.
+        $analyzer->setExcludePatterns(['app/../*.php']);
+        $this->assertSame([], $this->spellingFiles($analyzer));
+        $analyzer->setExcludePatterns(['app/../routes/*']);
+        $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer));
+        $analyzer->setExcludePatterns(['app/Http/../../*']);
+        $this->assertSame([], $this->spellingFiles($analyzer));
+    }
+
+    public function testAnExcludeThroughADotDotSegmentIsRespelledOnDisk(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $base = $this->spellingProject();
+        mkdir($base . '/app/x');
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach (['app/x/../HTTP/*', 'APP/x/../Http/*', 'app/x/../?ttp/h.PHP'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testAnExcludeThroughALinkFollowedByADotDotIsResolvedPhysically(): void
+    {
+        // 'app/x' links to '<base>/routes/deep': its '..' is 'routes', not
+        // 'app', so 'app/x/../Http/*' names '<base>/routes/Http', and
+        // 'app/x/../web.php' the file in 'routes'.
+        $base = $this->spellingProject();
+        mkdir($base . '/routes/deep');
+        mkdir($base . '/routes/Http');
+        file_put_contents($base . '/routes/Http/R.php', "<?php\n");
+
+        if (! function_exists('symlink') || ! @symlink($base . '/routes/deep', $base . '/app/x')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        $analyzer = $this->spellingAnalyzer(['app', 'routes']);
+        $analyzer->setExcludePatterns(['app/x/../Http/*']);
+        $this->assertSame(['app/Http/H.php', 'app/P.php', 'routes/web.php'], $this->spellingFiles($analyzer));
+
+        $analyzer->setExcludePatterns(['app/x/../web.php']);
+        $this->assertSame(['app/Http/H.php', 'app/P.php', 'routes/Http/R.php'], $this->spellingFiles($analyzer));
+    }
+
+    public function testAnExcludeThroughALinkWhoseParentIsReallyTheDirectoryApplies(): void
+    {
+        $base = $this->spellingProject();
+
+        if (! function_exists('symlink') || ! @symlink($base . '/app/Http', $base . '/app/x')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns(['app/x/../Http/*']);
+
+        $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer));
+    }
+
+    public function testAnExcludeThroughALinkOutOfTheBaseFollowedByADotDotExcludesNothing(): void
+    {
+        $base = $this->spellingProject();
+        mkdir($this->testDir . '/elsewhere/deep', 0777, true);
+
+        if (! function_exists('symlink') || ! @symlink($this->testDir . '/elsewhere/deep', $base . '/app/x')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns(['app/x/../Http/*', 'app/x/../../*']);
+
+        $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer));
+    }
+
+    public function testALinkNotFollowedByADotDotIsNotResolved(): void
+    {
+        // Control: 'applink' links to 'app', but 'applink/Http/*' names the
+        // files the walk reaches through 'applink', not those under 'app'.
+        $base = $this->spellingProject();
+
+        if (! function_exists('symlink') || ! @symlink($base . '/app', $base . '/applink')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach (['applink/Http/*', 'applink/*', $base . '/applink/Http/*'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testAnExcludeThroughADotDotSegmentNamingNothingExcludesNothing(): void
+    {
+        // Control: resolved on disk, so a '..' after a missing directory, a
+        // '..' out of the base, or one after the first wildcard names
+        // nothing, and the pattern is matched only as written.
+        $analyzer = $this->spellingAnalyzer(['app']);
+
+        foreach (['app/missing/../Http/*', '../*', '../../*', 'app/../../*', '*/../Http/*', 'app/P.php/../Http/*', "app/x\0/../Http/*"] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testAnExcludeThroughADotDotSegmentStaysQuietUnderAThrowingErrorHandler(): void
+    {
+        $base = $this->spellingProject();
+        mkdir($base . '/app/x');
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns(['app/x/../Http/*', '../../../../../../../../../../nowhere/../*']);
+
+        $this->withThrowingErrorHandler(function () use ($analyzer): void {
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer));
+        });
+    }
+
+    public function testAnExcludeThroughADotDotSegmentOutOfOpenBasedirStaysQuiet(): void
+    {
+        // '<base>/../other/..' resolves to the base's parent, outside
+        // open_basedir, where realpath() warns.
+        $project = $this->testDir . '/proj';
+        $other = $this->testDir . '/other';
+        mkdir($project . '/app/Http', 0777, true);
+        mkdir($project . '/app/x');
+        mkdir($other);
+        file_put_contents($project . '/app/A.php', "<?php\n");
+        file_put_contents($project . '/app/Http/H.php', "<?php\n");
+
+        $run = $this->analyzeUnderOpenBasedir($project, ['app'], [$project, $other], 'strict', WalkingFileAnalyzer::class, ['../other/../proj/app/A.php', 'app/x/../Http/*']);
+
+        $this->assertSame('passed: 1 files analyzed', $run['result'], $run['output']);
+        $this->assertSame(['app/A.php'], $run['files']);
+    }
+
+    public function testADotDotReadingIsOnlyMadeForARelativePatternWithADotDotBeforeTheFirstWildcard(): void
+    {
+        $base = $this->spellingProject();
+        mkdir($base . '/app/x');
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'dotDotReading');
+
+        $this->assertSame('app/Http/*', $method->invoke(null, $base, 'app/x/../Http/*'));
+        $this->assertSame('app/Http/*', $method->invoke(null, $base, 'app/x/..//Http/*'));
+        $this->assertSame('Http/*', $method->invoke(null, $base, 'app/../Http/*'));
+        $this->assertSame('app', $method->invoke(null, $base, 'app/x/..'));
+        $this->assertSame('app', $method->invoke(null, $base, 'app/x/../'));
+        $this->assertSame('app/Http', $method->invoke(null, $base, 'app/./x/../Http'));
+        $this->assertSame('', $method->invoke(null, $base, 'app/..'));
+        $this->assertSame('', $method->invoke(null, $base . '/', 'app/x/../..'));
+        $this->assertSame('app/Http/*', $method->invoke(null, $base, '../proj/app/Http/*'));
+        $this->assertSame('app', $method->invoke(null, $base, 'app/x/..', true));
+        $this->assertNull($method->invoke(null, $base, '..'));
+        // A sibling whose name starts with the base's is not under it.
+        mkdir($base . 'x');
+        $this->assertNull($method->invoke(null, $base, '../projx/*'));
+        $this->assertNull($method->invoke(null, $base, 'app/P.php/../Http/*'));
+        $this->assertNull($method->invoke(null, $base, "app\0/../Http/*"));
+        $this->assertNull($method->invoke(null, $base . "\0", 'app/../Http/*'));
+        $this->assertNull($method->invoke(null, $this->testDir . '/gone', 'app/../Http/*'));
+        $this->assertNull($method->invoke(null, $base, 'app/Http/*'));
+        $this->assertNull($method->invoke(null, $base, '*/../Http/*'));
+        $this->assertNull($method->invoke(null, $base, 'app/x..y/Http/*'));
+        $this->assertNull($method->invoke(null, $base, $base . '/app/x/../Http/*'));
+        $this->assertNull($method->invoke(null, $base, 'app/missing/../Http/*'));
+
+        // A directory named with a wildcard, reached through a link, is not
+        // written into the reading, where it would match as one.
+        foreach (['a*b', 'a?b'] as $name) {
+            mkdir($base . '/' . $name . '/x', 0777, true);
+
+            if (! function_exists('symlink') || ! @symlink($base . '/' . $name . '/x', $base . '/app/' . $name)) {
+                $this->markTestSkipped('symlink() is not available here');
+            }
+
+            $this->assertNull($method->invoke(null, $base, 'app/' . $name . '/../Http/*'), $name);
+        }
+    }
+
+    // Review of #184/#234: a directory reading that resolves to the base
+    // names it as './' does, and excludes nothing; '*/' is matched against
+    // the relative path only; a link '..' does not follow keeps its
+    // written spelling; and a '..' out of the base may come back into it.
+
+    public function testATrailingSlashExcludeResolvingToTheBaseExcludesNothing(): void
+    {
+        $base = $this->spellingProject();
+        mkdir($base . '/app/x');
+        file_put_contents($base . '/R.php', "<?php\n");
+        $all = ['R.php', 'app/Http/H.php', 'app/P.php', 'routes/web.php'];
+        $analyzer = $this->spellingAnalyzer(['app', 'routes', 'R.php']);
+
+        foreach (['./', 'app/../', 'app/..//', 'app/../.', 'routes/../', 'app/x/../../'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame($all, $this->spellingFiles($analyzer), $pattern);
+        }
+
+        // 'app/x/..' is 'app', so 'app/x/../' still names what is below it.
+        foreach (['app/x/../', 'app/x/../.', 'routes/../app/'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['R.php', 'routes/web.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testAnExplicitStarThroughADotDotToTheBaseAgreesWithDotSlashStar(): void
+    {
+        $analyzer = $this->spellingAnalyzer(['app', 'routes']);
+
+        foreach (['./*', 'app/../*'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame([], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testADirectoryReadingOfARelativeExcludeIsMatchedAgainstTheRelativePathOnly(): void
+    {
+        // Under the relative base 'proj', 'proj/' names '<base>/proj', not
+        // the pathname 'proj/...' of every file under the base.
+        $base = $this->spellingProject();
+        mkdir($base . '/proj');
+        file_put_contents($base . '/proj/X.php', "<?php\n");
+        $cwd = (string) getcwd();
+        chdir($this->testDir);
+
+        try {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath('proj');
+            $analyzer->setExcludePatterns(['proj/']);
+
+            $this->assertSame(['proj/app/Http/H.php', 'proj/app/P.php', 'proj/routes/web.php', 'proj/vendor/V.php'], $this->sortedPhpFiles($analyzer));
+            $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo('proj/app/P.php')));
+            $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo('proj/proj/X.php')));
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testMatchesPatternGivesOnlyALiteralDirectoryItsReading(): void
+    {
+        $analyzer = new ConcreteFileAnalyzer();
+
+        foreach (['*/', '*/.', '?/', 'app/H*/'] as $pattern) {
+            $this->assertFalse($analyzer->matchesPatternPublic('app/Http/R.php', $pattern), $pattern);
+        }
+
+        $this->assertTrue($analyzer->matchesPatternPublic('app/R.php', 'app/'));
+        // An absolute pattern's directory reading is absolute.
+        $this->assertTrue($analyzer->matchesPatternPublic('/abs/app/R.php', '/abs/app/'));
+        $this->assertFalse($analyzer->matchesPatternPublic('/abs/R.php', '/abs/app/'));
+    }
+
+    public function testALinkTheDotDotDoesNotFollowKeepsItsWrittenSpelling(): void
+    {
+        $base = $this->spellingProject();
+        mkdir($base . '/app/x');
+
+        if (! function_exists('symlink') || ! @symlink($base . '/app', $base . '/applink')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        foreach (['applink/Http/*', 'applink/Http/../Http/*', 'applink/x/../Http/*'] as $pattern) {
+            $analyzer = $this->spellingAnalyzer(['app']);
+            $analyzer->setExcludePatterns([$pattern]);
+            $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer), $pattern);
+
+            $analyzer = $this->spellingAnalyzer(['applink']);
+            $analyzer->setExcludePatterns([$pattern]);
+            $this->assertSame(['applink/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testAnExcludeThroughADotDotOutOfTheBaseAndBackInApplies(): void
+    {
+        $base = $this->spellingProject();
+        mkdir($base . '/app/x');
+
+        foreach (['../proj/app/Http/*', 'app/x/../../../proj/app/Http/*', '../proj/./app/Http/*'] as $pattern) {
+            $analyzer = $this->spellingAnalyzer(['app']);
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer), $pattern);
+        }
+    }
+
+    public function testALinkOutsideTheBaseIntoItIsResolvedOnlyWhereADotDotFollowsIt(): void
+    {
+        // '<T>/ext' links to '<base>/app/Http': '../ext/..' is '<base>/app',
+        // but '../ext/Http/*' names nothing below the base, and is not
+        // widened to '<base>/app/Http/Http'.
+        $base = $this->spellingProject();
+
+        if (! function_exists('symlink') || ! @symlink($base . '/app/Http', $this->testDir . '/ext')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns(['../ext/../Http/*']);
+        $this->assertSame(['app/P.php'], $this->spellingFiles($analyzer));
+
+        $analyzer->setExcludePatterns(['../ext/*', '../ext/H.php', '../elsewhere/../proj/app/Http/*', '../../*']);
+        $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer));
+    }
+
+    public function testAnAbsoluteSpellingOfTheBaseEndingInASlashExcludesNothing(): void
+    {
+        // The base, a link to it, or a directory above it, ending in '/',
+        // names the base as './' does, and excludes nothing.
+        $base = $this->spellingProject();
+        $link = $this->spellingLink();
+        file_put_contents($base . '/R.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['.']);
+
+        foreach ([$base . '/', $base . '/.', $base . '//', $base . '/./', $link . '/', $this->testDir . '/', $this->testDir . '/./', './', '/', 'app/../', '../proj/'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertContains('R.php', $this->spellingFiles($analyzer), $pattern);
+            $this->assertContains('app/P.php', $this->spellingFiles($analyzer), $pattern);
+            $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/R.php')), $pattern);
+            $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/P.php')), $pattern);
+        }
+
+        foreach ([$base . '/', $base . '/.', $base . '//', $this->testDir . '/'] as $pattern) {
+            $this->assertFalse($analyzer->matchesPatternPublic($base . '/R.php', $pattern), $pattern);
+        }
+    }
+
+    public function testAnAbsoluteDirectoryBelowTheBaseEndingInASlashStillApplies(): void
+    {
+        $base = $this->spellingProject();
+        $link = $this->spellingLink();
+        file_put_contents($base . '/R.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['.']);
+        $all = ['R.php', 'app/P.php', 'routes/web.php', 'vendor/V.php'];
+
+        foreach ([$base . '/app/Http/', $base . '/app/Http/.', $base . '//app/Http/', $link . '/app/Http/', '/app/Http/'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame($all, $this->spellingFiles($analyzer), $pattern);
+            $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/Http/H.php')), $pattern);
+        }
+
+        // Under the join rule (#131) '/app/' is '<base>/app', not '/app'.
+        $analyzer->setExcludePatterns(['/app/']);
+        $this->assertSame(['R.php', 'routes/web.php', 'vendor/V.php'], $this->spellingFiles($analyzer));
+
+        $this->assertTrue($analyzer->matchesPatternPublic($base . '/app/Http/H.php', $base . '/app/Http/'));
+        $this->assertFalse($analyzer->matchesPatternPublic($base . '/app/P.php', $base . '/app/Http/'));
+    }
+
+    // A trailing-slash pattern gets its directory reading only where its
+    // directory holds no '*' or '?': a wildcard one names no one directory,
+    // and read as its contents it covered the base itself.
+
+    public function testAWildcardDirectoryPatternExcludesNothingUnderTheBaseDot(): void
+    {
+        $base = $this->spellingProject();
+        file_put_contents($base . '/R.php', "<?php\n");
+        mkdir($base . '/.git');
+        file_put_contents($base . '/.git/G.php', "<?php\n");
+        $cwd = (string) getcwd();
+        chdir($base);
+
+        try {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath('.');
+            $analyzer->setPaths(['']);
+            $analyzer->setExcludePatterns([]);
+            $all = $this->sortedPhpFiles($analyzer);
+            $this->assertContains('./R.php', $all);
+
+            foreach (['*/', '?/', '?*/', '*/.', '.*/'] as $pattern) {
+                $analyzer->setExcludePatterns([$pattern]);
+
+                $this->assertSame($all, $this->sortedPhpFiles($analyzer), $pattern);
+                $this->assertFalse($analyzer->matchesPatternPublic('./R.php', $pattern), $pattern);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAWildcardAbsoluteDirectoryPatternExcludesNothing(): void
+    {
+        $base = $this->spellingProject();
+        file_put_contents($base . '/R.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['.']);
+
+        foreach (['/*/', '/*/*/', '/' . explode('/', ltrim($this->testDir, '/'))[0] . '/*/', $this->testDir . '/pro?/', $this->testDir . '/pro*/', dirname($this->testDir) . '/*/', $base . '/app/H*/'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertContains('R.php', $this->spellingFiles($analyzer), $pattern);
+            $this->assertContains('app/Http/H.php', $this->spellingFiles($analyzer), $pattern);
+            $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/R.php')), $pattern);
+        }
+    }
+
+    public function testADirectoryPatternNamingTheParentOfTheBaseExcludesNothing(): void
+    {
+        // '../' names the base's parent as '<T>/' does, and like it, and
+        // './' and '/', excludes nothing, even for an entry outside the base.
+        $base = $this->spellingProject();
+        mkdir($this->testDir . '/ext');
+        file_put_contents($this->testDir . '/ext/E.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['../ext', 'app']);
+
+        foreach (['../', '../../', './../', $this->testDir . '/'] as $pattern) {
+            $analyzer->setExcludePatterns([$pattern]);
+
+            $this->assertSame(['../ext/E.php', 'app/Http/H.php', 'app/P.php'], array_map(static fn (string $f): string => str_replace($base . '/', '', $f), $this->sortedPhpFiles($analyzer)), $pattern);
+        }
+    }
+
+    // #235: on POSIX '\' is a filename byte, but the relative path excludes
+    // were matched against read it as '/' (relativeTo()), so a directory
+    // named 'w\' or '\w' could not be named, and 'app\Http' or 'app/\Http'
+    // was covered by a pattern naming 'app/Http' or 'app//Http'.
+
+    public function testAnExcludeNamesADirectoryWhoseNameEndsInABackslash(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A backslash is a separator on Windows, not a filename byte.');
+        }
+
+        $bs = chr(92);
+        $base = $this->spellingProject();
+        mkdir($base . '/w' . $bs . '/Http', 0777, true);
+        mkdir($base . '/w');
+        file_put_contents($base . '/w' . $bs . '/Http/H.php', "<?php\n");
+        file_put_contents($base . '/w/P.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['w' . $bs, 'w']);
+        $analyzer->setExcludePatterns(['w' . $bs . '/Http/*']);
+
+        $this->assertSame(['w/P.php'], $this->spellingFiles($analyzer));
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/w' . $bs . '/Http/H.php')));
+        // A consumer's own '//' is folded on the pathname, never through '\'.
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/w' . $bs . '//Http/H.php')));
+    }
+
+    public function testAnExcludeNamesADirectoryWhoseNameStartsWithABackslash(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A backslash is a separator on Windows, not a filename byte.');
+        }
+
+        $bs = chr(92);
+        $base = $this->spellingProject();
+        mkdir($base . '/' . $bs . 'w/Http', 0777, true);
+        file_put_contents($base . '/' . $bs . 'w/Http/H.php', "<?php\n");
+        // The whole base is walked: an entry '\w' is joined as 'w'
+        // (PathHelper::join() trims a leading '\'), which is not this test.
+        $analyzer = $this->spellingAnalyzer([]);
+
+        $analyzer->setExcludePatterns([$bs . 'w/Http/*']);
+        $this->assertNotContains($bs . 'w/Http/H.php', $this->spellingFiles($analyzer));
+        $this->assertContains('app/Http/H.php', $this->spellingFiles($analyzer));
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/' . $bs . 'w/Http/H.php')));
+
+        // 'w/Http/*' names 'w', not '\w': relativeTo() reads '<base>/\w' as
+        // '<base>//w', which the leading '/' trim made 'w/Http/H.php'.
+        $analyzer->setExcludePatterns(['w/Http/*']);
+        $this->assertContains($bs . 'w/Http/H.php', $this->spellingFiles($analyzer));
+        $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/' . $bs . 'w/Http/H.php')));
+    }
+
+    public function testAnExcludeNamingAPathDoesNotCoverADirectoryNamedWithABackslashInIt(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A backslash is a separator on Windows, not a filename byte.');
+        }
+
+        $bs = chr(92);
+        $base = $this->spellingProject();
+        mkdir($base . '/app' . $bs . 'Http');
+        file_put_contents($base . '/app' . $bs . 'Http/X.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['app', 'app' . $bs . 'Http']);
+        $analyzer->setExcludePatterns(['app/Http/*']);
+
+        $this->assertSame(['app/P.php', 'app' . $bs . 'Http/X.php'], $this->spellingFiles($analyzer));
+        $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app' . $bs . 'Http/X.php')));
+    }
+
+    public function testADoubledSlashExcludeDoesNotCoverADirectoryNamedWithALeadingBackslash(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A backslash is a separator on Windows, not a filename byte.');
+        }
+
+        $bs = chr(92);
+        $base = $this->spellingProject();
+        mkdir($base . '/app/' . $bs . 'Http');
+        file_put_contents($base . '/app/' . $bs . 'Http/X.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns(['app//Http/*']);
+
+        $this->assertSame(['app/P.php', 'app/' . $bs . 'Http/X.php'], $this->spellingFiles($analyzer));
+        $this->assertTrue($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/' . $bs . 'Http/X.php')));
+    }
+
+    public function testAnExcludeNamesADirectoryWithALeadingBackslashBelowASlash(): void
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped('A backslash is a separator on Windows, not a filename byte.');
+        }
+
+        $bs = chr(92);
+        $base = $this->spellingProject();
+        mkdir($base . '/app/' . $bs . 'Http');
+        file_put_contents($base . '/app/' . $bs . 'Http/X.php', "<?php\n");
+        $analyzer = $this->spellingAnalyzer(['app']);
+        $analyzer->setExcludePatterns(['app/' . $bs . 'Http/*']);
+
+        $this->assertSame(['app/Http/H.php', 'app/P.php'], $this->spellingFiles($analyzer));
+        $this->assertFalse($analyzer->shouldAnalyzeFilePublic(new \SplFileInfo($base . '/app/' . $bs . 'Http/X.php')));
+    }
+
+    public function testExcludeRelativePathKeepsABackslashOnPosixOnly(): void
+    {
+        $bs = chr(92);
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'excludeRelativePath');
+
+        // POSIX: '\' is a byte, so the path is cut off the base exactly.
+        $this->assertSame('w' . $bs . '/Http/H.php', $method->invoke(null, '/b/w' . $bs . '/Http/H.php', '/b', false));
+        $this->assertSame($bs . 'w/Http/H.php', $method->invoke(null, '/b/' . $bs . 'w/Http/H.php', '/b', false));
+        $this->assertSame('app/H.php', $method->invoke(null, '/b/app/H.php', '/b/', false));
+        $this->assertSame('/app/H.php', $method->invoke(null, '/b//app/H.php', '/b', false));
+        $this->assertSame('b/app/H.php', $method->invoke(null, '/b/app/H.php', '/', false));
+        $this->assertSame('app/H.php', $method->invoke(null, '/b' . $bs . '/app/H.php', '/b' . $bs, false));
+        $this->assertSame('/c/app/H.php', $method->invoke(null, '/c/app/H.php', '/b', false));
+        $this->assertSame('/bx/H.php', $method->invoke(null, '/bx/H.php', '/b', false));
+        $this->assertSame('/b/H.php', $method->invoke(null, '/b/H.php', '', false));
+        $this->assertSame('./app/H.php', $method->invoke(null, './app/H.php', '.', false));
+
+        // Windows: '\' is a separator, read as '/' as relativeTo() reads it.
+        $this->assertSame('app/Http/H.php', $method->invoke(null, 'C:' . $bs . 'p' . $bs . 'app' . $bs . 'Http' . $bs . 'H.php', 'C:' . $bs . 'p', true));
+        $this->assertSame('app/Http/H.php', $method->invoke(null, 'C:/p/app' . $bs . 'Http/H.php', 'C:/p', true));
+        $this->assertSame('w/Http/H.php', $method->invoke(null, '/b/w' . $bs . 'Http/H.php', '/b', true));
     }
 
     /**
