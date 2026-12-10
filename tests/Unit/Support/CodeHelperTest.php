@@ -1008,4 +1008,314 @@ class CodeHelperTest extends TestCase
         );
         $this->assertSame(1, CodeHelper::calculateComplexity('<p>if (a) || b ?: c</p>'));
     }
+
+    /**
+     * A nullable type's `?` is not a ternary, wherever the type sits (#220).
+     */
+    public function testCalculateComplexityDoesNotCountANullableTypeAsATernary(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('function f(?int $a): int { return 1; }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('function f(): ?int { return null; }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity("class A {\n    private ?Foo \$p = null;\n    public function b(): Foo { return \$x; }\n}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(#[Attr] ?\Foo\Bar $a, ?array ...$rest) {} }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { const ?int X = null; public static ?self $i = null; }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public private(set) ?int $x = null; }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('$f = function (?int $a, int|null $b): ?int { return $a; };'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('$f = fn(?int $a, ?Foo $b): ?int => $a;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$f = fn(?int $a): ?int => $a ? 1 : 2;'));
+    }
+
+    /**
+     * The `?` of a nullsafe `?->` is not a ternary, even with a `:` later on the line (#220).
+     */
+    public function testCalculateComplexityDoesNotCountANullsafeOperatorAsATernary(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('$u = $x?->name; $y = Foo::bar();'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('$u = $x?->profile?->address?->city(); $y = Foo::bar();'));
+    }
+
+    /**
+     * An enum's `case` is a member, not a branch; a switch's `case` still is, also inside an
+     * enum's method (#221).
+     */
+    public function testCalculateComplexityDoesNotCountAnEnumCase(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('enum Suit { case Hearts; case Spades; }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity("enum Suit: string implements HasLabel { case Hearts = 'H'; case Spades = 'S'; }"));
+
+        $enum = 'enum Suit { case Hearts; case Spades;'
+            .' public function label(): string { switch ($this) { case self::Hearts: return "h"; case self::Spades: return "s"; } }'
+            .' const Wild = self::Spades; }';
+        $this->assertSame(3, CodeHelper::calculateComplexity($enum));
+    }
+
+    /**
+     * A decision keyword used as a name, a method, a static method, a declared method or
+     * constant, or a named argument, is not a decision point (#221).
+     */
+    public function testCalculateComplexityDoesNotCountAKeywordUsedAsAName(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('User::factory()->for($team)->create();'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('$q?->if($a)->while($b)->and($c)->or($d)->match($e);'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('Foo::for($a); Foo::foreach($b); Foo::case(); Foo::match($c); Foo::or();'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function for() {} public function &if() {} const CATCH = 1; }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('f(for: 1, if: $b, while: 3);'));
+    }
+
+    /**
+     * Every ternary counts, two on one line included.
+     */
+    public function testCalculateComplexityCountsEveryTernaryOnALine(): void
+    {
+        $this->assertSame(3, CodeHelper::calculateComplexity('$a = $b ? 1 : 2; $c = $d ? 3 : 4;'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('$a = $b ? ($c ? 1 : 2) : 3;'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('$a = $b ?: $c ?: 3;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = $b instanceof static ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = f() ? Foo::X : B;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = $b[0] ? FOO : BAR;'));
+    }
+
+    /**
+     * The `?` of an open tag on the same line is not a ternary.
+     */
+    public function testCalculateComplexityDoesNotCountAnOpenTagAsATernary(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('<?php $x = Foo::bar();'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('<div><?= Foo::bar() ?></div>'));
+    }
+
+    /**
+     * The `and` and `or` keywords count like `&&` and `||`; `xor` evaluates both sides and
+     * does not.
+     */
+    public function testCalculateComplexityCountsTheLogicalKeywords(): void
+    {
+        $this->assertSame(4, CodeHelper::calculateComplexity('if ($a and $b or $c) {}'));
+        $this->assertSame(4, CodeHelper::calculateComplexity('if ($a AND $b OR $c) {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('if ($a xor $b) {}'));
+    }
+
+    /**
+     * Each match arm but `default` counts once, as a switch `case` does, however many
+     * conditions it lists; a comma or `=>` inside an arm does not start another.
+     */
+    public function testCalculateComplexityCountsMatchArms(): void
+    {
+        $this->assertSame(3, CodeHelper::calculateComplexity("\$r = match(\$x) { 1 => 'a', 2 => 'b', default => 'c' };"));
+        $this->assertSame(3, CodeHelper::calculateComplexity("\$r = match(\$x) {\n    1, 2 => 'a',\n    3 => 'b',\n};"));
+        $this->assertSame(3, CodeHelper::calculateComplexity('$r = match(true) { $a => f(1, 2), default => [1 => 2, 3 => 4], $b => fn($y) => $y };'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('$r = match($x) { 1 => $a ? 2 : 3, default => 4 };'));
+        $this->assertSame(5, CodeHelper::calculateComplexity('$r = match(match($x) { 1 => 2, default => 3 }) { 2 => 4, 3 => match($y) { default => 5, 6 => 7 } };'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$r = match(f(function () { return 1; })) { 1 => function () { return [2]; }, default => 3 };'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('$r = match($x) { default => 1 };'));
+    }
+
+    /**
+     * A `case` inside a closure, or in the alternative switch syntax, still counts; a brace
+     * in an interpolated string or an attribute does not upset which construct owns a `case`.
+     */
+    public function testCalculateComplexityCountsSwitchCasesInsideNestedConstructs(): void
+    {
+        $this->assertSame(4, CodeHelper::calculateComplexity('switch ($x) { case 1: $f = function () { if ($a) {} }; break; case 2: break; }'));
+        $this->assertSame(3, CodeHelper::calculateComplexity("switch (\$x):\n    case 1: break;\n    case 2: break;\nendswitch;"));
+        $this->assertSame(2, CodeHelper::calculateComplexity('enum E { #[Attr([1])] case A; public function f() { return "{$this->a} ${b}" ?? 1; } case B; }'));
+    }
+
+    /**
+     * Counts that were already right stay so.
+     */
+    public function testCalculateComplexityKeepsTheBasicCounts(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a ?: 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a ?? 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a ??= 2;'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('switch ($x) { case 1: break; case 2: break; default: break; }'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('foreach ($a as $b) {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('for ($i = 0; $i < 3; $i++) {}'));
+        $this->assertSame(4, CodeHelper::calculateComplexity('if ($a && $b || $c) {}'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('do { if ($a) {} } while ($b);'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('try {} catch (A $e) {} catch (B $e) {} finally {}'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('}} if'.'_x();'));
+    }
+
+    /**
+     * A piece of string text that reads `?`, `,`, `(`, `)` or `]` is not punctuation.
+     */
+    public function testCalculateComplexityIgnoresPunctuationInsideInterpolatedStrings(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('$u = "{$base}?{$query}";'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('$u = "$base?$query";'));
+        $this->assertSame(1, CodeHelper::calculateComplexity("\$u = <<<EOT\n{\$a}?{\$b}\nEOT;\n"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("\$u = `{\$a}?{\$b}`;"));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$r = match(true) { $a => "{$x},{$y}", default => \'z\' };'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('$r = match($t) { \'a\' => "x ({$i})", \'b\' => "y ({$i})", default => \'z\' };'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('enum E { case A; public function f() { return "{$this->name})"; } case B; }'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$s = "$a[0] {$b}{" ?? "]";'));
+    }
+
+    /**
+     * A shebang line or a UTF-8 byte order mark before the open tag does not hide it.
+     */
+    public function testCalculateComplexityHonoursAnOpenTagAfterAShebangOrBom(): void
+    {
+        $bom = chr(0xEF).chr(0xBB).chr(0xBF);
+
+        $this->assertSame(2, CodeHelper::calculateComplexity("#!/usr/bin/env php\n<?php\nif (\$a) {}\n"));
+        $this->assertSame(2, CodeHelper::calculateComplexity($bom.'<?php if ($a) {} ?>'));
+        $this->assertSame(2, CodeHelper::calculateComplexity($bom."#!/usr/bin/env php\n<?php if (\$a) {}"));
+    }
+
+    /**
+     * A keyword naming an enum case, a constant or a trait alias is not a decision point;
+     * `case match (...)` in a switch is still a case and a match.
+     */
+    public function testCalculateComplexityDoesNotCountAKeywordNamingAMember(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity("enum Op: string { case AND = 'and'; case OR = 'or'; }"));
+        $this->assertSame(2, CodeHelper::calculateComplexity('enum Kw { case MATCH; public function f() { yield 1 => 2; if ($a) {} } }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity("class A { const AND = 'and', OR = 'or'; }"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("class A { const string OR = 'or'; }"));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { use T { T::x as for; if as protected y; } }'));
+        $this->assertSame(3, CodeHelper::calculateComplexity('switch ($x) { case match ($y) { 1 => 2, default => 3 }: break; }'));
+    }
+
+    /**
+     * The `?` of a nullable by-reference parameter after a modifier or an attribute is a type.
+     */
+    public function testCalculateComplexityDoesNotCountANullableByReferenceParameter(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(private ?Foo &$a) {} }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('function f(#[A] ?int &$a) {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $a[0] ? FOO &$b : 2;'));
+    }
+
+    /**
+     * Input that opens with a bare `<?` is read as PHP reads it, as hasPhpDoc() does since #219:
+     * PHP code when short_open_tag is on, inline HTML when it is off.
+     */
+    public function testCalculateComplexityReadsAShortOpenTagAsPhpDoes(): void
+    {
+        $expected = filter_var(ini_get('short_open_tag'), FILTER_VALIDATE_BOOLEAN) ? 2 : 1;
+
+        $this->assertSame($expected, CodeHelper::calculateComplexity('<? if ($a) {} ?>'));
+    }
+
+    /**
+     * A class constant or property named like a modifier (`Modifiers::PUBLIC`) is an operand:
+     * the `?` after it is a ternary.
+     */
+    public function testCalculateComplexityCountsATernaryAfterAConstantNamedLikeAModifier(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = $m & Modifiers::PUBLIC ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = $v === Visibility::PRIVATE ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = Foo::PROTECTED ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = Foo::READONLY ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = Foo::VAR ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = Foo::CONST ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = $o->public ? 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$a = $o?->private ? 1 : 2;'));
+    }
+
+    /**
+     * A keyword naming a trait alias after a modifier is not a decision point.
+     */
+    public function testCalculateComplexityDoesNotCountAKeywordAliasAfterAModifier(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { use T { T::for as public if; } }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { use T { T::x as final for; } }'));
+    }
+
+    /**
+     * A leading byte order mark is dropped before a tagless fragment too, and a `#` comment
+     * line that is not followed by an open tag stays a comment.
+     */
+    public function testCalculateComplexityReadsAFragmentAfterABomOrAHashComment(): void
+    {
+        $bom = chr(0xEF).chr(0xBB).chr(0xBF);
+
+        $this->assertSame(2, CodeHelper::calculateComplexity($bom.'if ($a) {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity("#!important\nif (\$a) {}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("#!/usr/bin/env php\n  <?php if (\$a) {}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity('#!/usr/bin/env php'));
+    }
+
+    /**
+     * Only calculateComplexity() looks past a shebang or byte order mark: hasPhpDoc() and
+     * normalizeCode() read such input as they always have.
+     */
+    public function testAShebangOrBomDoesNotChangeHowOtherMethodsReadInput(): void
+    {
+        $bom = chr(0xEF).chr(0xBB).chr(0xBF);
+        $markup = "#! note\n<b>bold</b> /** D */ function f() {}";
+        $script = "#!/usr/bin/env php\n<?php /** D */ function f() {}";
+
+        $this->assertTrue(CodeHelper::hasPhpDoc($markup));
+        $this->assertSame('<b>bold</b> function f() {}', CodeHelper::normalizeCode($markup));
+        $this->assertTrue(CodeHelper::hasPhpDoc($script));
+        $this->assertSame('<?php function f() {}', CodeHelper::normalizeCode($script));
+        $this->assertTrue(CodeHelper::hasPhpDoc($bom.$script));
+        $this->assertSame($bom.' <?php function f() {}', CodeHelper::normalizeCode($bom.$script));
+    }
+
+    /**
+     * A `#!` line before markup is dropped as it is before an open tag.
+     */
+    public function testCalculateComplexityReadsMarkupAfterAShebang(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("#!/usr/bin/env php\n<div><?php if (\$a) {} ?></div>"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("#!/x\n<!DOCTYPE html><?php if (\$a) {} ?>"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("#!important\nif (\$a) {}"));
+    }
+
+    /**
+     * In a fragment, an open tag after leading text lexes as `<`, `?` and `php` or `=`; that
+     * `?` is not a ternary. A `?` after a real `<` comparison still is.
+     */
+    public function testCalculateComplexityDoesNotCountAnOpenTagAfterLeadingTextAsATernary(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("Title\n<?php if (\$a) {} ?>"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Title\n<?PHP if (\$a) {} ?>"));
+        $this->assertSame(1, CodeHelper::calculateComplexity('Title <?= $a ?>'));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Report\n<?php echo \$a ?: 'x'; ?>"));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$x = $a < $b ? $c : $d;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$x = $a < PHP ? $c : $d;'));
+    }
+
+    /**
+     * A nullable by-reference promoted parameter after a PHP 8.4 set visibility is a type; it
+     * reads like the ternary `$c ? FOO &$b : 2` up to the variable, and only the parameter goes
+     * on with `)`, `,` or a default.
+     */
+    public function testCalculateComplexityDoesNotCountANullableByReferenceParameterAfterSetVisibility(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &$x) {} }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(public protected(set) ?Foo &$x) {} }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &$x = null, int $y = 0) {} }'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $a[0] ? FOO &$b : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $c ? Foo &$b : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $c ? Foo & 1 : 2;'));
+    }
+
+    /**
+     * After `? Type &$var`, what follows at the same depth decides: an unclaimed `:` makes the
+     * `?` a ternary (an assignment may come first), while `,`, `)`, a property hook's `{` or
+     * the end of the input make it a by-reference parameter's type. A ternary in the
+     * parameter's default claims its own `:`.
+     */
+    public function testCalculateComplexityReadsPastAByReferenceOperandToTellATernaryFromAType(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $c ? FOO &$b = 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $c ? FOO & $b = $d : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $c ? \Foo\BAR & $b = 1 : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $c ? FOO &$b =& $d : 2;'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('f($c ? FOO &$b = 1 : 2, 1);'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$v = $c ? FOO &$b = function () { return 1; } : 2;'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &$x { set => $value; }) {} }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &...$x) {} }'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &$x = [1, 2], $y = 0) {} }'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &$x = A ? 1 : 2) {} }'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('function f(?int &$x = A ? 1 : 2) {}'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &$x'));
+    }
 }
