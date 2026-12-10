@@ -77,18 +77,34 @@ class PathHelper
      * Interior '//' is left alone for the same reason relativeTo() leaves it
      * alone: only trailing separators are ours to touch.
      *
+     * Only '/' is a leading separator on POSIX, where '\' is an ordinary
+     * filename byte (#242): '\w' and '/\w' both name a directory called '\w'
+     * under the base, and trimming the '\' joined on 'w' instead, a different
+     * directory or none. With no base, the root kept is the leading '/' run.
+     * On Windows '\' is a separator too, and the whole run is trimmed as before.
+     *
      * @param  string  $basePath  The root to join onto; '' means no root
      * @param  string  $path  The segment to append; '' means the base path itself
+     * @param  bool  $windows  Whether a leading '\' is a separator; tests pass it
      * @return string The joined path
      */
-    public static function join(string $basePath, string $path): string
+    public static function join(string $basePath, string $path, bool $windows = DIRECTORY_SEPARATOR === '\\'): string
     {
-        $segment = self::withoutDotSegments(ltrim($path, '/\\'));
+        $lead = strspn($path, $windows ? '/\\' : '/');
+        $segment = self::withoutDotSegments(substr($path, $lead), $windows);
+
+        // withoutDotSegments() still folds '\.' as a '.' segment on POSIX, so
+        // '\./w' comes back as '/w'. That '/' must not reach the join: it gave
+        // 'base//w', a second spelling of 'base/w', and with no base a path
+        // rooted at '/'. On Windows the lead already took every separator.
+        if (! $windows) {
+            $segment = ltrim($segment, '/');
+        }
 
         if ($basePath === '') {
             // No base means the path answers for itself, so its leading
             // separators stay: '/src' must not come back relative.
-            $root = substr($path, 0, strspn($path, '/\\'));
+            $root = substr($path, 0, $lead);
 
             if ($root === '' && $segment === '' && $path !== '') {
                 return '.';
@@ -116,10 +132,16 @@ class PathHelper
      * 'app/./Http' answers 'app/Http' and a trailing 'app/.' answers 'app'. The
      * lookahead is what keeps '..', '.env' and '.github' intact: a '.' only
      * counts as a segment when a separator or the end of the path follows it.
+     *
+     * On POSIX a leading '.' ended by '/' takes only the '/' run (#242): in
+     * './\w' the '\' is a filename byte that starts the name. A '.' followed
+     * directly by '\' still reads as a '.' segment, as '.\app' always has.
+     * On Windows every separator after the '.' goes, as before.
      */
-    private static function withoutDotSegments(string $path): string
+    private static function withoutDotSegments(string $path, bool $windows): string
     {
-        $path = (string) preg_replace('#^(?:\.(?:[/\\\\]+|$))+#', '', $path);
+        $leading = $windows ? '#^(?:\.(?:[/\\\\]+|$))+#' : '#^(?:\.(?:/+|\\\\[/\\\\]*|$))+#';
+        $path = (string) preg_replace($leading, '', $path);
 
         return (string) preg_replace('#[/\\\\]\.(?=[/\\\\]|$)#', '', $path);
     }

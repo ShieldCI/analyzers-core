@@ -3413,7 +3413,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * The part of $path below $basePath, or null when $path is not inside it.
      *
      * Only an entry inside the base path is read as absolute. Anything else -
-     * '/', '/app', '\app', 'a:/b', an absolute path elsewhere - is joined
+     * '/', '/app', '\app' on Windows, 'a:/b', an absolute path elsewhere - is joined
      * onto the base exactly as before: a leading separator meaning
      * project-relative is an established convention (Laravel's
      * base_path('/app'), join('/var/www/project', '/src')), and treating '/'
@@ -3464,10 +3464,21 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * $sameDirectory replaces sameDirectory() in tests only, so the identity
      * branch can be exercised on a case-sensitive filesystem as well.
      *
+     * On POSIX an entry that starts with '\' is never inside the base (#242):
+     * '\' is a filename byte there, so '\w' is one relative name, and
+     * PathHelper::join() keeps it. Read lexically it was '/w', and resolved
+     * by realpath() it named '\w' in the working directory, so either could
+     * claim a directory the entry does not name. On Windows it is a
+     * separator, and such an entry is compared as before.
+     *
      * @param (\Closure(string, string): bool)|null $sameDirectory
      */
-    private static function remainderUnderBase(string $path, string $basePath, ?\Closure $sameDirectory = null): ?string
+    private static function remainderUnderBase(string $path, string $basePath, ?\Closure $sameDirectory = null, bool $windows = DIRECTORY_SEPARATOR === '\\'): ?string
     {
+        if (! $windows && str_starts_with($path, '\\')) {
+            return null;
+        }
+
         if (preg_match('#^(?:[/\\\\]|[A-Za-z]:[/\\\\])#', $basePath) === 1) {
             $remainder = self::relativeRemainder($path, $basePath);
 

@@ -3225,7 +3225,18 @@ class AbstractFileAnalyzerTest extends TestCase
         // base_path('/app') is the Laravel spelling of 'app', and join() keeps
         // '/src' inside the base on purpose. Not inside the base, so joined.
         $this->assertSame(['app/A.php', 'app/Http/H.php'], $this->relativePhpFiles($this->dotSegmentAnalyzer(['/app'])));
-        $this->assertSame(['app/A.php', 'app/Http/H.php'], $this->relativePhpFiles($this->dotSegmentAnalyzer(['\\app'])));
+
+        // '\app' is the same spelling on Windows only. On POSIX '\' is a
+        // filename byte, so it names a directory called '\app' (#242), and
+        // there is none here.
+        $analyzer = $this->dotSegmentAnalyzer(['\\app']);
+
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->assertSame(['app/A.php', 'app/Http/H.php'], $this->relativePhpFiles($analyzer));
+        } else {
+            $this->assertSame([], $analyzer->getPhpFilesPublic());
+            $this->assertSame(['\\app'], $analyzer->getMissingPathsPublic());
+        }
     }
 
     public function testADriveShapedPosixDirectoryIsStillRelative(): void
@@ -3881,7 +3892,8 @@ class AbstractFileAnalyzerTest extends TestCase
             ['C:\\app', 'C:\\app\\', ''],
             ['C:\\application\\src', 'C:\\app', null],
             ['C:app\\src', 'C:\\app', null],
-            ['\\\\server\\share\\app', '\\\\server\\share', 'app'],
+            // A UNC entry starts with '\', a separator on Windows only (#242):
+            // see testRemainderUnderBaseReadsALeadingBackslashAsASeparatorOnWindowsOnly.
         ];
 
         foreach ($cases as [$path, $base, $expected]) {
@@ -10149,6 +10161,175 @@ class AbstractFileAnalyzerTest extends TestCase
         } finally {
             unlink($probe);
         }
+    }
+
+    // =========================================================================
+    // A configured path with a leading '\' on POSIX - ShieldCI/analyzers-core#242
+    //
+    // '\' is an ordinary filename byte on POSIX, but PathHelper::join()
+    // trimmed it as a separator: '\w' was walked as 'w', and with no 'w' it
+    // was recorded missing. On Windows it still reads as root-relative.
+    // =========================================================================
+
+    public function testALeadingBackslashEntryWalksItsOwnDirectoryOnPosix(): void
+    {
+        $project = $this->leadingBackslashProject();
+
+        $analyzer = $this->leadingBackslashAnalyzer($project, ['\\w']);
+
+        $this->assertSame([$project . '/\\w/Http/H.php'], $this->sortedPhpFiles($analyzer));
+        $this->assertSame([], $analyzer->getMissingPathsPublic());
+    }
+
+    public function testASlashThenBackslashEntryWalksTheBackslashDirectoryOnPosix(): void
+    {
+        // '/\w' is the project-relative spelling of '\w': only '/' leads.
+        $project = $this->leadingBackslashProject();
+
+        $analyzer = $this->leadingBackslashAnalyzer($project, ['/\\w']);
+
+        $this->assertSame([$project . '/\\w/Http/H.php'], $this->sortedPhpFiles($analyzer));
+        $this->assertSame([], $analyzer->getMissingPathsPublic());
+    }
+
+    public function testABackslashDotEntryBesideItsPlainSpellingYieldsTheFileOnceOnPosix(): void
+    {
+        // '\.' still folds as a '.' segment; once the leading '\' stopped
+        // being trimmed, the '/' it exposed joined on as 'P//w', a second
+        // pathname for every file under 'w'.
+        $project = $this->leadingBackslashProject();
+
+        foreach ([['w', '\\./w'], ['\\./w'], ['\\.\\./w']] as $paths) {
+            $analyzer = $this->leadingBackslashAnalyzer($project, $paths);
+
+            $this->assertSame([$project . '/w/P.php'], $analyzer->getPhpFilesPublic(), implode(', ', $paths));
+            $this->assertSame([], $analyzer->getMissingPathsPublic(), implode(', ', $paths));
+        }
+    }
+
+    public function testADotSlashThenBackslashEntryWalksTheBackslashDirectoryOnPosix(): void
+    {
+        // './' takes only its '/' run, so './\w' is '\w', not 'w'.
+        $project = $this->leadingBackslashProject();
+        $this->recursiveDelete($project . '/w');
+
+        $analyzer = $this->leadingBackslashAnalyzer($project, ['.' . '/' . chr(92) . 'w']);
+
+        $this->assertSame([$project . '/' . chr(92) . 'w/Http/H.php'], $this->sortedPhpFiles($analyzer));
+        $this->assertSame([], $analyzer->getMissingPathsPublic());
+    }
+
+    public function testALeadingBackslashEntryBesideItsUnprefixedTwinWalksBothOnPosix(): void
+    {
+        $project = $this->leadingBackslashProject();
+
+        $analyzer = $this->leadingBackslashAnalyzer($project, ['\\w', 'w']);
+
+        $this->assertSame([$project . '/\\w/Http/H.php', $project . '/w/P.php'], $this->sortedPhpFiles($analyzer));
+        $this->assertSame([], $analyzer->getMissingPathsPublic());
+    }
+
+    public function testAMissingLeadingBackslashEntryIsRecordedUnderItsOwnNameOnPosix(): void
+    {
+        $project = $this->leadingBackslashProject();
+        $this->recursiveDelete($project . '/\\w');
+
+        // With a 'w' beside it, master walked 'w' instead and recorded nothing.
+        $analyzer = $this->leadingBackslashAnalyzer($project, ['\\w']);
+
+        $this->assertSame([], $analyzer->getPhpFilesPublic());
+        $this->assertSame(['\\w'], $analyzer->getMissingPathsPublic());
+
+        // And with neither, it is recorded as typed.
+        $this->recursiveDelete($project . '/w');
+        $analyzer = $this->leadingBackslashAnalyzer($project, ['\\w']);
+
+        $this->assertSame([], $analyzer->getPhpFilesPublic());
+        $this->assertSame(['\\w'], $analyzer->getMissingPathsPublic());
+    }
+
+    public function testAMissingLeadingBackslashEntryIsNotResolvedAgainstTheWorkingDirectoryOnPosix(): void
+    {
+        // On POSIX '\w' is relative, so remainderUnderBase() must not hand it
+        // to realpath(), which resolves it against the working directory: a
+        // '\w' there linking into the base claimed it as that directory.
+        $project = $this->leadingBackslashProject();
+        $this->recursiveDelete($project . '/\\w');
+        $cwd = $this->testDir . '/cwd-242';
+        mkdir($cwd);
+        symlink($project . '/w', $cwd . '/\\w');
+        $saved = (string) getcwd();
+        chdir($cwd);
+
+        try {
+            $analyzer = $this->leadingBackslashAnalyzer($project, ['\\w']);
+
+            $this->assertSame([], $analyzer->getPhpFilesPublic());
+            $this->assertSame(['\\w'], $analyzer->getMissingPathsPublic());
+        } finally {
+            chdir($saved);
+            unlink($cwd . '/\\w');
+        }
+    }
+
+    public function testForwardSlashEntriesBesideABackslashTwinAreUnchangedOnPosix(): void
+    {
+        // Controls: 'w' and '/w' still name the project's 'w'.
+        $project = $this->leadingBackslashProject();
+
+        foreach (['w', '/w'] as $entry) {
+            $analyzer = $this->leadingBackslashAnalyzer($project, [$entry]);
+
+            $this->assertSame([$project . '/w/P.php'], $this->sortedPhpFiles($analyzer), $entry);
+            $this->assertSame([], $analyzer->getMissingPathsPublic(), $entry);
+        }
+    }
+
+    public function testRemainderUnderBaseReadsALeadingBackslashAsASeparatorOnWindowsOnly(): void
+    {
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'remainderUnderBase');
+        $entry = '\\p\\app';
+
+        // Lexically '\p\app' is '/p/app' once separators are normalised, so
+        // on Windows it is inside base '/p'. On POSIX it is one relative name.
+        $this->assertSame('app', $method->invoke(null, $entry, '/p', null, true));
+        $this->assertNull($method->invoke(null, $entry, '/p', null, false));
+
+        // A UNC root is the same comparison on Windows; on POSIX both are
+        // relative names.
+        $this->assertSame('app', $method->invoke(null, '\\\\server\\share\\app', '\\\\server\\share', null, true));
+        $this->assertNull($method->invoke(null, '\\\\server\\share\\app', '\\\\server\\share', null, false));
+    }
+
+    /**
+     * A project holding a directory literally named '\w' (a backslash byte,
+     * then 'w') beside a plain 'w', each with one PHP file.
+     */
+    private function leadingBackslashProject(): string
+    {
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $this->markTestSkipped("'\\' is a separator on Windows, not a filename byte");
+        }
+
+        $project = $this->testDir . '/backslash-project';
+        mkdir($project . '/\\w/Http', 0777, true);
+        mkdir($project . '/w');
+        file_put_contents($project . '/\\w/Http/H.php', "<?php\n");
+        file_put_contents($project . '/w/P.php', "<?php\n");
+
+        return $project;
+    }
+
+    /**
+     * @param  list<string>  $paths
+     */
+    private function leadingBackslashAnalyzer(string $project, array $paths): ConcreteFileAnalyzer
+    {
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($project);
+        $analyzer->setPaths($paths);
+
+        return $analyzer;
     }
 
     /**
