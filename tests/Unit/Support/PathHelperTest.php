@@ -33,6 +33,27 @@ class PathHelperTest extends TestCase
         );
     }
 
+    public function test_strips_a_leading_dot_slash_run_when_the_base_path_is_dot(): void
+    {
+        // The walk spells every path under the base '.' with a leading './'.
+        foreach (['./src/File.php', '././src/File.php', './/src/File.php', './/.//src/File.php'] as $file) {
+            $this->assertSame('src/File.php', PathHelper::relativeTo($file, '.'), $file);
+        }
+
+        // Stripped, it is normalised as any other hit is.
+        $this->assertSame('src/File.php', PathHelper::relativeTo('./src' . chr(92) . 'File.php', '.'));
+        // Only a leading '.' segment goes.
+        $this->assertSame('../x/File.php', PathHelper::relativeTo('./../x/File.php', '.'));
+        $this->assertSame('.env', PathHelper::relativeTo('./.env', '.'));
+    }
+
+    public function test_leaves_a_path_with_no_leading_dot_slash_alone_when_the_base_path_is_dot(): void
+    {
+        foreach (['src/File.php', '.env', '../x/File.php', '..', '.', '.' . chr(92) . 'src' . chr(92) . 'File.php'] as $file) {
+            $this->assertSame($file, PathHelper::relativeTo($file, '.'), $file);
+        }
+    }
+
     public function test_strips_the_base_path(): void
     {
         $this->assertSame(
