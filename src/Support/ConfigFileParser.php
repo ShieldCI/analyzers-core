@@ -291,7 +291,7 @@ final class ConfigFileParser
                 continue;
             }
 
-            if (! $memo->contains($node)) {
+            if (! isset($memo[$node])) {
                 $memo[$node] = $node instanceof Stmt\Break_ || $node instanceof Stmt\Continue_
                     ? ($node->num === null ? 1 : ($node->num instanceof Node\Scalar\Int_ ? $node->num->value : PHP_INT_MAX))
                     : self::innerEscapeDepth($node, $memo);
