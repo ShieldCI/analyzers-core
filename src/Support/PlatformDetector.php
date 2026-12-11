@@ -358,9 +358,11 @@ class PlatformDetector
             return null;
         }
 
-        $content = QuietProbe::run(static fn (): string|false => file_get_contents($path, false, null, 0, self::PROC_FILE_READ_LIMIT + 1));
+        // RegularFile::read() opens without blocking and reads only a regular file, so a path
+        // that becomes a FIFO after the is_file() guard is no answer either (#238).
+        $content = RegularFile::read($path, self::PROC_FILE_READ_LIMIT + 1);
 
-        if ($content === false) {
+        if ($content === null) {
             return null;
         }
 

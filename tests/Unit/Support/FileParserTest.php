@@ -1233,6 +1233,123 @@ class FileParserTest extends TestCase
         $this->assertStringContainsString('line 3', $lines[2]);
     }
 
+    /**
+     * getLines() and countLines() split exactly as file() does, which they no longer call
+     * (#238): after each "\n", kept on its line, a "\r" kept as text, a last line without a
+     * newline kept, and an empty file having no lines.
+     */
+    #[DataProvider('fileLineSplits')]
+    public function testGetLinesAndCountLinesSplitAsFileDoes(string $content): void
+    {
+        $file = $this->testDir . '/split.txt';
+        file_put_contents($file, $content);
+        $expected = file($file);
+        $this->assertIsArray($expected);
+
+        $this->assertSame([$expected, count($expected)], [FileParser::getLines($file), FileParser::countLines($file)]);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function fileLineSplits(): array
+    {
+        return [
+            'empty' => [''],
+            'one line, no newline' => ['a'],
+            'one line, newline' => ["a\n"],
+            'no trailing newline' => ["a\nb"],
+            'only a newline' => ["\n"],
+            'blank lines' => ["\n\na\n\n"],
+            'CRLF' => ["a\r\nb\r\n"],
+            'CRLF, no trailing newline' => ["a\r\nb"],
+            'CR only' => ["a\rb\r"],
+        ];
+    }
+
+    /**
+     * With auto_detect_line_endings on (deprecated since PHP 8.1, still honoured), file()
+     * splits at "\r" for the whole file when the first line end is a lone "\r", and at "\n"
+     * otherwise; getLines() and countLines() split the same way.
+     */
+    #[DataProvider('autoDetectedLineSplits')]
+    public function testGetLinesAndCountLinesSplitAsFileDoesWithAutoDetectedLineEndings(string $content): void
+    {
+        $file = $this->testDir . '/split.txt';
+        file_put_contents($file, $content);
+        $previous = @ini_set('auto_detect_line_endings', '1');
+
+        try {
+            $this->assertSame('1', ini_get('auto_detect_line_endings'));
+            $expected = file($file);
+            $actual = [FileParser::getLines($file), FileParser::countLines($file)];
+        } finally {
+            @ini_set('auto_detect_line_endings', $previous === false ? '0' : $previous);
+        }
+
+        $this->assertIsArray($expected);
+        $this->assertSame([$expected, count($expected)], $actual);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function autoDetectedLineSplits(): array
+    {
+        return [
+            'empty' => [''],
+            'no line end' => ['abc'],
+            'CR only' => ["a\rb\rc"],
+            'CR first, then LF' => ["a\rb\nc"],
+            'CRLF first, then CR' => ["a\r\nb\rc"],
+            'LF first, then CR' => ["a\nb\rc"],
+            'trailing CR' => ["a\r"],
+            'CRLF then lone CR' => ["\r\n\r"],
+            'two CRs, then LF' => ["a\r\rb\n"],
+            'LF then CR' => ["\n\r"],
+        ];
+    }
+
+    /**
+     * auto_detect_line_endings is on as PHP reads an ini boolean (zend_ini_parse_bool()):
+     * "true", "yes" or "on" in any case, exactly, or else whatever atoi() reads as non-zero -
+     * after leading whitespace and a sign, up to the first non-digit, and truncated to a C
+     * int. getLines() and countLines() split "a\rb" as file() does under each value.
+     */
+    #[DataProvider('autoDetectSettings')]
+    public function testAutoDetectLineEndingsIsReadAsPhpReadsAnIniBoolean(string $setting): void
+    {
+        $file = $this->testDir . '/split.txt';
+        file_put_contents($file, "a\rb");
+        $previous = @ini_set('auto_detect_line_endings', $setting);
+
+        try {
+            $expected = file($file);
+            $actual = [FileParser::getLines($file), FileParser::countLines($file)];
+        } finally {
+            @ini_set('auto_detect_line_endings', $previous === false ? '0' : $previous);
+        }
+
+        $this->assertIsArray($expected);
+        $this->assertSame([$expected, count($expected)], $actual);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function autoDetectSettings(): array
+    {
+        $settings = [
+            '1', '2', '-1', '10', 'true', 'TRUE', 'yes', 'YES', 'on', 'On', 'true ', ' 1', "\t1", "\n1", "\x0B1",
+            "\f1", "\r1", '1abc', '0x1', '+1', '-0', '1e3', '00', '0.5', '0', '', 'off', 'false', 'none',
+            '4294967296', '-4294967296', '4294967297', '9223372036854775807', '9223372036854775808',
+            '-9223372036854775808', '-9223372036854775809', '99999999999999999999', '-99999999999999999999',
+            '2147483648', '+-1', ' +1', '  -2x', 'yes ', 'o n', "\x851",
+        ];
+
+        return array_combine(array_map(static fn (string $setting): string => json_encode($setting) ?: $setting, $settings), array_map(static fn (string $setting): array => [$setting], $settings));
+    }
+
     public function testGetLinesReturnsEmptyArrayForNonExistentFile(): void
     {
         $lines = FileParser::getLines('/non/existent/file.php');

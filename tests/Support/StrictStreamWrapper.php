@@ -144,6 +144,7 @@ final class StrictStreamWrapper
 
     private static function realPath(string $url): string
     {
-        return substr($url, strlen(self::SCHEME . '://'));
+        // After the scheme, however it is spelled or registered (also under another name).
+        return substr($url, (int) strpos($url, '://') + 3);
     }
 }
