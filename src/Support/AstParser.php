@@ -238,11 +238,12 @@ class AstParser implements RecordingParserInterface
             return $this->astCache[$cacheKey];
         }
 
-        $code = QuietProbe::run(static fn (): string|false => file_get_contents($filePath));
+        $code = RegularFile::read($filePath);
 
-        if ($code === false) {
-            // The guard passed, but the path changed before the read: deleted, or swapped
-            // for a link out of open_basedir. Answered as the guard would have answered.
+        if ($code === null) {
+            // The guard passed, but the path changed before the read: deleted, swapped for a
+            // link out of open_basedir, or swapped for a FIFO, which the read refuses rather
+            // than blocking on (#238). Answered as the guard would have answered.
             $this->record($filePath, new ParseFailure(
                 $filePath,
                 null,

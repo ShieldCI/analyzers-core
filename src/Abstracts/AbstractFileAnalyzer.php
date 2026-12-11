@@ -10,6 +10,7 @@ use RecursiveIteratorIterator;
 use ShieldCI\AnalyzersCore\Contracts\RecordsPathGapsInterface;
 use ShieldCI\AnalyzersCore\Support\PathHelper;
 use ShieldCI\AnalyzersCore\Support\QuietProbe;
+use ShieldCI\AnalyzersCore\Support\RegularFile;
 use SplFileInfo;
 
 /**
@@ -3934,7 +3935,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         // Fenced: shouldRun() reaches here before analyze()'s try, and a
         // host handler may throw on any warning whatever error_reporting()
         // says - a base outside open_basedir warns on file_exists(), an
-        // unreadable .env on file_get_contents() (#119). Either way the .env
+        // unreadable .env on the read (#119). Either way the .env
         // goes unread and is no answer. Only a regular file (is_file()
         // follows symlinks) is read: opening a FIFO blocks until a writer
         // comes, and a directory or device is no .env. The read stops at
@@ -3944,10 +3945,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         }
 
         // One byte past the limit, to tell a line the limit cuts in two from
-        // one that ends exactly there.
-        $content = self::quietly(static fn (): string|false => file_get_contents($envFile, false, null, 0, self::ENV_FILE_READ_LIMIT + 1));
+        // one that ends exactly there. RegularFile::read() opens without
+        // blocking and reads only a regular file, so a .env that becomes a
+        // FIFO after the guard (or since a stat the cache still answers it
+        // from) is no answer either, rather than a wait for a writer (#238).
+        $content = RegularFile::read($envFile, self::ENV_FILE_READ_LIMIT + 1);
 
-        if ($content === false) {
+        if ($content === null) {
             return null;
         }
 

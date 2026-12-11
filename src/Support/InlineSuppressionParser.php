@@ -115,9 +115,10 @@ class InlineSuppressionParser
             return [];
         }
 
-        $content = QuietProbe::run(static fn (): string|false => file_get_contents($filePath));
+        // Never blocks: a path swapped for a FIFO after the guard has no lines either (#238).
+        $content = RegularFile::read($filePath);
 
-        if ($content === false) {
+        if ($content === null) {
             $this->fileCache[$filePath] = [];
 
             return [];

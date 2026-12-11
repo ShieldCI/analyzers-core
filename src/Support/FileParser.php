@@ -760,17 +760,23 @@ class FileParser
      * path outside open_basedir answers the unreadable value - 0 here - instead of letting
      * the refusal reach a host handler that throws on warnings (#121). The read is fenced as
      * well as the guard because the path can change between the two: a file swapped for a
-     * link out of open_basedir passes the guard and is refused at the read.
+     * link out of open_basedir passes the guard and is refused at the read. So is one
+     * swapped for a FIFO, which the read never blocks on (RegularFile::read(), #238).
+     *
+     * The count is that of file()'s lines: one per line end (see lineEnd()), plus a last
+     * line without one.
      */
     public static function countLines(string $filePath): int
     {
-        if (! self::isReadableFile($filePath)) {
+        $contents = self::readFile($filePath);
+
+        if ($contents === null || $contents === '') {
             return 0;
         }
 
-        $lines = QuietProbe::run(static fn (): array|false => file($filePath));
+        $end = self::lineEnd($contents);
 
-        return $lines !== false ? count($lines) : 0;
+        return substr_count($contents, $end) + (str_ends_with($contents, $end) ? 0 : 1);
     }
 
     /**
@@ -788,7 +794,11 @@ class FileParser
     }
 
     /**
-     * Read file contents.
+     * Read file contents, or null if the path is no regular file or cannot be read.
+     *
+     * The read never blocks: a path another process replaced by a FIFO after the guard (or
+     * since a stat PHP's stat cache still answers the guard from) is refused by the open
+     * rather than waited on for a writer (RegularFile::read(), #238).
      */
     public static function readFile(string $filePath): ?string
     {
@@ -796,25 +806,89 @@ class FileParser
             return null;
         }
 
-        $contents = QuietProbe::run(static fn (): string|false => file_get_contents($filePath));
-
-        return $contents !== false ? $contents : null;
+        return RegularFile::read($filePath);
     }
 
     /**
-     * Get lines from file.
+     * Get lines from file, as file() splits them: after each line end (see lineEnd()),
+     * which each line but a last one without it keeps. An empty file has none. Read as
+     * readFile() reads, so a path swapped for a FIFO has none either, rather than blocking
+     * (#238).
      *
      * @return array<int, string>
      */
     public static function getLines(string $filePath): array
     {
-        if (! self::isReadableFile($filePath)) {
+        $contents = self::readFile($filePath);
+
+        if ($contents === null || $contents === '') {
             return [];
         }
 
-        $lines = QuietProbe::run(static fn (): array|false => file($filePath));
+        $end = self::lineEnd($contents);
+        $lines = explode($end, $contents);
+        $last = array_pop($lines);
 
-        return $lines !== false ? $lines : [];
+        foreach ($lines as $i => $line) {
+            $lines[$i] = $line.$end;
+        }
+
+        if ($last !== '') {
+            $lines[] = $last;
+        }
+
+        return $lines;
+    }
+
+    /**
+     * The line end file() splits $contents at: "\n", unless auto_detect_line_endings is on
+     * (deprecated since PHP 8.1, still honoured) and the first "\r" in $contents comes before
+     * any "\n" and is not followed by one. Then it is "\r" for the whole file, as
+     * php_stream_locate_eol() decides once from the first line end it finds.
+     *
+     * @return non-empty-string
+     */
+    private static function lineEnd(string $contents): string
+    {
+        $setting = ini_get('auto_detect_line_endings');
+
+        if ($setting === false || ! self::iniBoolean($setting)) {
+            return "\n";
+        }
+
+        $cr = strpos($contents, "\r");
+        $lf = strpos($contents, "\n");
+
+        return $cr !== false && $lf !== $cr + 1 && ($lf === false || $lf > $cr) ? "\r" : "\n";
+    }
+
+    /**
+     * $value as PHP reads an ini boolean (zend_ini_parse_bool()): "true", "yes" or "on" in
+     * any case and nothing else, or else whether atoi() reads it as non-zero. atoi() skips
+     * leading C whitespace, takes a sign and the digits up to the first non-digit, and is
+     * strtol() truncated to a C int: a value past a C long saturates at LONG_MAX (whose low
+     * 32 bits are all ones) or LONG_MIN (whose low 32 bits are zero where a long has 64
+     * bits), and the int is the low 32 bits.
+     */
+    private static function iniBoolean(string $value): bool
+    {
+        if (in_array(strtolower($value), ['true', 'yes', 'on'], true)) {
+            return true;
+        }
+
+        if (preg_match('/^[ \t\n\x0B\f\r]*([+-]?)0*([0-9]*)/', $value, $match) !== 1 || $match[2] === '') {
+            return false;
+        }
+
+        $longIs32Bit = PHP_OS_FAMILY === 'Windows' || PHP_INT_SIZE === 4;
+        $longMax = $longIs32Bit ? '2147483647' : '9223372036854775807';
+        $digits = $match[2];
+
+        if (strlen($digits) > strlen($longMax) || (strlen($digits) === strlen($longMax) && strcmp($digits, $longMax) > 0)) {
+            return $match[1] !== '-' || $longIs32Bit;
+        }
+
+        return $longIs32Bit || ((int) $digits & 0xFFFFFFFF) !== 0;
     }
 
     /**

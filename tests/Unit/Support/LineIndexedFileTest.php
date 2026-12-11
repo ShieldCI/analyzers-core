@@ -8,8 +8,10 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\LineIndexedFile;
 use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
+use ShieldCI\AnalyzersCore\Tests\Support\FileOverrideStreamWrapper;
 use ShieldCI\AnalyzersCore\Tests\Support\RefusesReadsUnderStrictHandler;
 use ShieldCI\AnalyzersCore\Tests\Support\RefusingStreamWrapper;
+use ShieldCI\AnalyzersCore\Tests\Support\RunsInChildUntilBlocked;
 use ShieldCI\AnalyzersCore\Tests\Support\StrictStreamWrapper;
 use ShieldCI\AnalyzersCore\ValueObjects\CodeSnippet;
 
@@ -17,9 +19,7 @@ class LineIndexedFileTest extends TestCase
 {
     use EvaluatesUnderOpenBasedir;
     use RefusesReadsUnderStrictHandler;
-
-    /** How long a child may take past READY, where it could block on a FIFO, before it is killed. */
-    private const CHILD_DEADLINE_SECONDS = 5;
+    use RunsInChildUntilBlocked;
 
     /** How long the flipping-link race runs: thousands of attempts even on a loaded machine. */
     private const RACE_SECONDS = 2.5;
@@ -33,6 +33,7 @@ class LineIndexedFileTest extends TestCase
     protected function tearDown(): void
     {
         StrictStreamWrapper::unregister();
+        FileOverrideStreamWrapper::restore();
 
         foreach ($this->files as $file) {
             if (file_exists($file)) {
@@ -477,6 +478,87 @@ class LineIndexedFileTest extends TestCase
     }
 
     /**
+     * Under a user-space wrapper registered for "file", open() behaves as it always has: a
+     * plain path opens with 'rbn' and is kept only if the stream's stat says regular file,
+     * with no second try. So an override as strict about modes as vfsStream, and one whose
+     * stat has no file-type bits, index nothing, and a pass-through one indexes as PHP's own
+     * wrapper does.
+     */
+    public function test_open_under_a_file_override_is_as_it_always_was(): void
+    {
+        $path = $this->write("a\nb\n");
+        $this->assertSame(3, LineIndexedFile::open($path)?->lineCount());
+        $answers = [];
+
+        foreach ([[true, false], [false, true], [false, false]] as [$strictModes, $statWithoutType]) {
+            FileOverrideStreamWrapper::override($strictModes, $statWithoutType);
+
+            try {
+                $answers[] = LineIndexedFile::open($path)?->lineCount();
+            } finally {
+                FileOverrideStreamWrapper::restore();
+            }
+        }
+
+        $this->assertSame([null, null, 3], $answers);
+    }
+
+    /**
+     * Nor does open() ever block under a pass-through "file" override while another process
+     * keeps replacing the path by a regular file and then by a FIFO: a half-finished swap
+     * (the path unlinked, the FIFO not yet made) fails the 'rbn' open, which is not tried
+     * again, so the FIFO that follows is never opened blocking. The swapping lasts
+     * RACE_SECONDS: at least RACE_MIN_ATTEMPTS opens, usually thousands.
+     */
+    public function test_open_never_blocks_under_a_file_override_while_the_path_swaps_between_a_file_and_a_fifo(): void
+    {
+        $results = $this->runInChildUntilBlocked("a\nb\n", str_replace('RACE_SECONDS', (string) self::RACE_SECONDS, <<<'PHP'
+            $started = $path . '.started';
+            ShieldCI\AnalyzersCore\Support\LineIndexedFile::open($path)?->lineCount();
+
+            // Ends by itself, so it never outlives the swapping time even if this child is killed.
+            $swapper = proc_open([PHP_BINARY, '-r', <<<'SWAP'
+                [, $path, $started, $seconds] = $argv;
+                $end = microtime(true) + (float) $seconds;
+                touch($started);
+
+                while (microtime(true) < $end) {
+                    @unlink($path);
+                    file_put_contents($path, "a\n");
+                    @unlink($path);
+                    posix_mkfifo($path, 0600);
+                }
+                SWAP, $path, $started, (string) RACE_SECONDS], [], $pipes);
+
+            while (! file_exists($started) && proc_get_status($swapper)['running']) {
+                usleep(1000);
+                clearstatcache(true, $started);
+            }
+
+            echo file_exists($started) ? "READY\n" : "SETUP> the swapper never started\n";
+            ShieldCI\AnalyzersCore\Tests\Support\FileOverrideStreamWrapper::override(false, false);
+            $attempts = 0;
+
+            try {
+                while (proc_get_status($swapper)['running']) {
+                    ShieldCI\AnalyzersCore\Support\LineIndexedFile::open($path);
+                    $attempts++;
+                }
+            } finally {
+                ShieldCI\AnalyzersCore\Tests\Support\FileOverrideStreamWrapper::restore();
+            }
+
+            proc_close($swapper);
+            echo "RESULT> finished after {$attempts} attempts\n";
+            PHP), (int) ceil(self::RACE_SECONDS) + 15);
+
+        $this->assertCount(1, $results);
+        $this->assertMatchesRegularExpression('/^RESULT> finished after [0-9]+ attempts$/', $results[0]);
+        $attempts = (int) substr($results[0], strlen('RESULT> finished after '));
+        $this->assertGreaterThanOrEqual(self::RACE_MIN_ATTEMPTS, $attempts, 'Too few attempts to exercise the race: ' . $results[0]);
+    }
+
+    /**
      * Neither clone nor open() blocks while another process keeps re-pointing a symlink
      * between the indexed file and a FIFO, so that it can be a regular file at the is_file()
      * check and a FIFO at the open. The child races only once the link has flipped, and the
@@ -536,92 +618,6 @@ class LineIndexedFileTest extends TestCase
         $this->assertMatchesRegularExpression('/^RESULT> finished after [0-9]+ attempts$/', $results[0]);
         $attempts = (int) substr($results[0], strlen('RESULT> finished after '));
         $this->assertGreaterThanOrEqual(self::RACE_MIN_ATTEMPTS, $attempts, 'Too few attempts to exercise the race: ' . $results[0]);
-    }
-
-    /**
-     * Run $body in a php subprocess with $path (a file holding $content) and $swap (a closure
-     * that replaces a path by a FIFO from another process, returning once it has), and answer
-     * its RESULT lines. So that a call blocking on a FIFO fails the test instead of hanging the
-     * suite, the body prints READY just before that call, and the child is killed if it has
-     * not finished $deadlineSeconds later. The body may create files named $path plus a
-     * suffix; they are removed afterwards. Skipped without posix_mkfifo().
-     *
-     * @return list<string>
-     */
-    private function runInChildUntilBlocked(string $content, string $body, int $deadlineSeconds = self::CHILD_DEADLINE_SECONDS): array
-    {
-        if (! function_exists('posix_mkfifo')) {
-            $this->markTestSkipped('posix_mkfifo() is not available.');
-        }
-
-        $path = $this->write($content);
-
-        $script = <<<'PHP'
-            [, $autoload, $path] = $argv;
-            require $autoload;
-
-            // The swap runs in another php process, which needs nothing on PATH. proc_close()
-            // waits for it, so the swap is done when this returns, and nothing in this process
-            // has stat()ed the path meanwhile. A swap that failed is a setup failure, not an
-            // answer from the code under test.
-            $swap = static function (string $path): void {
-                $process = proc_open([PHP_BINARY, '-r', 'unlink($argv[1]); exit(posix_mkfifo($argv[1], 0600) ? 0 : 1);', $path], [], $pipes);
-
-                if (! is_resource($process) || proc_close($process) !== 0) {
-                    echo "SETUP> the swap to a FIFO failed\n";
-                    exit(1);
-                }
-            };
-
-            PHP . $body;
-
-        $process = proc_open(
-            [PHP_BINARY, '-d', 'display_errors=stderr', '-d', 'xdebug.mode=off', '-r', $script, dirname(__DIR__, 3) . '/vendor/autoload.php', $path],
-            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
-            $pipes
-        );
-        $this->assertIsResource($process);
-        stream_set_blocking($pipes[1], false);
-        stream_set_blocking($pipes[2], false);
-
-        $output = '';
-        // Generous until READY, as a loaded machine can be slow to start php; the call that
-        // could block gets only CHILD_DEADLINE_SECONDS.
-        $deadline = microtime(true) + 120;
-        $ready = false;
-
-        try {
-            while (proc_get_status($process)['running']) {
-                $output .= stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
-
-                if (! $ready && str_contains($output, "READY\n")) {
-                    $ready = true;
-                    $deadline = microtime(true) + $deadlineSeconds;
-                }
-
-                if (microtime(true) > $deadline) {
-                    proc_terminate($process, 9);
-                    $this->fail(($ready ? "The child blocked for more than {$deadlineSeconds}s" : 'The child never got READY') . ":\n" . $output);
-                }
-
-                usleep(20_000);
-            }
-
-            $output .= stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
-        } finally {
-            proc_close($process);
-
-            // The child's FIFOs, links and temporary names are $path plus a suffix.
-            foreach ([$path, ...(glob($path . '.*') ?: [])] as $leftover) {
-                @unlink($leftover);
-            }
-        }
-
-        $this->assertStringNotContainsString('SETUP> ', $output, 'The test setup failed');
-        $results = array_values(preg_grep('/^RESULT> /', explode("\n", $output)) ?: []);
-        $this->assertNotSame([], $results, $output);
-
-        return $results;
     }
 
     private function checkpoints(LineIndexedFile $file): string

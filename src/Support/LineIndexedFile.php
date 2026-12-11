@@ -362,23 +362,24 @@ final class LineIndexedFile
      *
      * The callers' is_file() guards cannot see what the open itself finds: a plain path may
      * be a FIFO by then, and a blocking open of a FIFO waits for a writer forever (#178). So a
-     * plain path (no scheme, or file://) opens without blocking ('n', O_NONBLOCK: a FIFO
-     * opens at once), and the handle is kept only if fstat() says it is a regular file.
-     * O_NONBLOCK changes nothing for reads of a regular file. php_stream_parse_fopen_modes()
-     * (main/streams/plain_wrapper.c) honours 'n' only `#if defined(O_NONBLOCK)` and
-     * otherwise ignores it, so where there is no O_NONBLOCK (Windows) the mode still opens,
-     * as 'rb'.
+     * plain path (RegularFile::isPlainPath()) opens without blocking ('n', O_NONBLOCK: a
+     * FIFO opens at once), with no second try, and the handle is kept only if fstat() says
+     * it is a regular file - whichever wrapper opened it, PHP's own or a user-space one
+     * registered for "file" in its place. O_NONBLOCK changes nothing for reads of a regular
+     * file. php_stream_parse_fopen_modes() (main/streams/plain_wrapper.c) honours 'n' only
+     * `#if defined(O_NONBLOCK)` and otherwise ignores it, so where there is no O_NONBLOCK
+     * (Windows) the mode still opens, as 'rb'.
      *
-     * Any other wrapper (user-space, phar://) opens with 'rb' and no file-type check, as
-     * before: strict wrappers reject modes they do not know (vfsStream refuses "rbn"), and
-     * a wrapper's stream_stat() need not report file-type bits. Such a wrapper opens its own
-     * backing file with its own mode, so it cannot be made to block by the mode given here.
+     * Any other wrapper (user-space, phar://) opens with 'rb' and no file-type check: strict
+     * wrappers reject modes they do not know (vfsStream refuses "rbn"), and a wrapper's
+     * stream_stat() need not report file-type bits. Such a wrapper opens its own backing
+     * file with its own mode.
      *
      * @return resource|null
      */
     private static function openHandle(string $path)
     {
-        $plain = self::isPlainPath($path);
+        $plain = RegularFile::isPlainPath($path);
         $handle = QuietProbe::run(static fn () => fopen($path, $plain ? 'rbn' : 'rb'));
 
         if ($handle === false) {
@@ -398,16 +399,6 @@ final class LineIndexedFile
         QuietProbe::run(static fn (): int => stream_set_read_buffer($handle, 0));
 
         return $handle;
-    }
-
-    /**
-     * Whether PHP opens $path with its plain-files wrapper: no scheme, or file://. A scheme is
-     * what php_stream_locate_url_wrapper() takes for one: two or more letters, digits, "+",
-     * "-" or "." at the start, then "://".
-     */
-    private static function isPlainPath(string $path): bool
-    {
-        return preg_match('#^[a-z0-9+.-]{2,}://#i', $path) !== 1 || stripos($path, 'file://') === 0;
     }
 
     /**
