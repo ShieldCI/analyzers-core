@@ -2460,8 +2460,8 @@ class MessageHelperTest extends TestCase
         $this->assertSame($expected, $actual);
 
         // The Bearer rule, as written in redact().
-        $this->assertNotFalse(preg_match_all('/\b(bearer)[ \t]++(?!\*\*\*)[^\s&;,)\]]++/i', $subject, $expected, PREG_OFFSET_CAPTURE));
-        $this->assertNotFalse(preg_match_all('/(*NO_START_OPT)\b(bearer)[ \t]++(?!\*\*\*)[^\s&;,)\]]++/i', $subject, $actual, PREG_OFFSET_CAPTURE));
+        $this->assertNotFalse(preg_match_all('/\b(bearer)[ \t]++(?!\*\*\*)(?:[^\s&;,)\]\x1B]++|\x1B(?:\[[\x30-\x3F]*+[\x20-\x2F]*+[\x40-\x7E]|[\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\))(?=[^\s&;,)\]])|\x1B(?![\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\)))++/i', $subject, $expected, PREG_OFFSET_CAPTURE));
+        $this->assertNotFalse(preg_match_all('/(*NO_START_OPT)\b(bearer)[ \t]++(?!\*\*\*)(?:[^\s&;,)\]\x1B]++|\x1B(?:\[[\x30-\x3F]*+[\x20-\x2F]*+[\x40-\x7E]|[\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\))(?=[^\s&;,)\]])|\x1B(?![\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\)))++/i', $subject, $actual, PREG_OFFSET_CAPTURE));
         $this->assertSame($expected, $actual);
     }
 
@@ -2934,6 +2934,361 @@ class MessageHelperTest extends TestCase
     public function testRedactsShortMessagesReviewLeaks(string $input, string $expected): void
     {
         $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    // ---------------------------------------------------------------------
+    // #228–#230: highlights hidden elsewhere, escape residue, slow and withheld inputs
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function escapeGapRows(): array
+    {
+        $st = "\e".chr(92);
+
+        return [
+            '#228 ripgrep highlight in another line' => ["DB_PASSWORD=my\e[0m\e[1m\e[31mdatabase\e[0mpass\nDB_DATABASE=laravel_\e[0m\e[1m\e[31mdatabase\e[0m", 'DB_PASSWORD=*** DB_DATABASE=laravel_ database'],
+            '#228 plain copy of a ripgrep-split password' => ["DB_PASSWORD=my\e[0m\e[1m\e[31mdatabase\e[0mpass\nlog: mydatabasepass end", 'DB_PASSWORD=*** log: *** end'],
+            '#228 highlight at the start of a value' => ["DB_USERNAME=\e[01;31m\e[Kforge\e[m\e[K\nDB_PASSWORD=\e[01;31m\e[Kforge\e[m\e[K123", 'DB_USERNAME=forge DB_PASSWORD=***'],
+            '#228 tag around a coloured value' => ["<error>pass=Zq8\e[37;41mWv7Ux\e[39;49m</error>", '<error>pass=*** </error>'],
+            '#228 coloured key before an ordinary word and a full stop' => ["\e[33mtoken\e[0m=invalid. (the session is invalid)", 'token=*** (the session is invalid)'],
+            '#228 ordinary word and a full stop' => ['token=invalid. (the session is invalid)', 'token=*** (the session is invalid)'],
+            '#229 token in an osc 8 url' => ["\e]8;;https://x/?token=abc123def456".$st.'link'."\e]8;;".$st.' more', 'link more'],
+            '#229 osc 8 inside a quoted value' => ['{"token":"'."\e]8;;u".$st.'abc123def456'."\e]8;;".$st.'"}', '{"token":"***"}'],
+            '#229 colour code between a quote and a key' => ['{"message":"'."\e[1mtoken=abc123def456\e[0m".'"}', '{"message":"token=***"}'],
+            '#229 stray esc before a bracketed word' => ["\e[mysql] connection refused", ' [mysql] connection refused'],
+            '#229 bearer token before an osc 8 end' => ['Bearer abc123def456'."\e]8;;".$st, 'Bearer ***'],
+        ];
+    }
+
+    #[DataProvider('escapeGapRows')]
+    public function testEscapeGapsLeaveNoResidueAndKeepOtherLines(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 100000));
+    }
+
+    /**
+     * Secrets next to the #228/#229 rows, each still hidden.
+     *
+     * @return array<string, array{string, string}> input, the secret that must not show
+     */
+    public static function escapeGapControls(): array
+    {
+        $st = "\e".chr(92);
+
+        return [
+            'ripgrep-split password copied with the same colours' => ["DB_PASSWORD=my\e[0m\e[1m\e[31mdatabase\e[0mpass\nlog: my\e[0m\e[1m\e[31mdatabase\e[0mpass rejected", 'database'],
+            'ripgrep-split password copied with a grep split' => ["DB_PASSWORD=my\e[0m\e[1m\e[31mdatabase\e[0mpass\nlog: my\e[1mdatabase\e[0mpass rejected", 'database'],
+            'grep highlight at the start of a password, copied plain' => ["DB_PASSWORD=\e[01;31m\e[Kforge\e[m\e[K123\nlog: forge123 rejected", 'forge123'],
+            'grep highlight at the start of a password, copied coloured' => ["DB_PASSWORD=\e[01;31m\e[Kforge\e[m\e[K123\nlog: \e[01;31m\e[Kforge\e[m\e[K123 rejected", '123 rejected'],
+            'coloured pass value inside a tag' => ["<error>pass=Zq8\e[37;41mWv7Ux\e[39;49m</error>", 'Wv7Ux'],
+            'coloured pass value inside a tag, copied' => ["<error>pass=Zq8\e[37;41mWv7Ux\e[39;49m</error> and Zq8Wv7Ux", 'Zq8Wv7Ux'],
+            'ordinary word and a full stop after a colon key' => ['api_key: invalid. and more', 'invalid.'],
+            'token in an osc 8 url' => ["\e]8;;https://x/?token=abc123def456".$st.'link'."\e]8;;".$st.' more', 'abc123def456'],
+            'token in an osc 8 url, copied' => ["\e]8;;https://x/?token=abc123def456".$st.'link'."\e]8;;".$st.' abc123def456', 'abc123def456'],
+            'osc 8 inside a quoted value' => ['{"token":"'."\e]8;;u".$st.'abc123def456'."\e]8;;".$st.'"}', 'abc123def456'],
+            'colour code between a quote and a key' => ['{"message":"'."\e[1mtoken=abc123def456\e[0m".'"}', 'abc123def456'],
+            'colour code between a single quote and a key' => ["['\e[1mpassword=hunter2xyz\e[0m']", 'hunter2xyz'],
+            'bearer token before an osc 8 end' => ['Bearer abc123def456'."\e]8;;".$st, 'abc123def456'],
+            'bearer token split by bold' => ["Bearer abc123\e[1mdef456ghi\e[0m", 'def456ghi'],
+            'bare reset before a bracketed secret' => ["\e[mpassword=hunter2xyz]", 'hunter2xyz'],
+        ];
+    }
+
+    #[DataProvider('escapeGapControls')]
+    public function testEscapeGapControlsStayHidden(string $input, string $secret): void
+    {
+        $this->assertStringNotContainsString($secret, MessageHelper::sanitizeErrorMessage($input, 100000));
+    }
+
+    public function testEscapeSplitWordsSharingAPrefixScaleLinearly(): void
+    {
+        // One value of many dash-joined words with the same first 4 bytes, then as many
+        // escape-split words that start the same way: each split word was compared with
+        // every value word that shares those bytes.
+        $build = static function (int $bytes): string {
+            $count = intdiv($bytes, 24);
+            $words = '';
+
+            for ($i = 0; $i < $count; $i++) {
+                $words .= sprintf('-abcd%06dq', $i);
+            }
+
+            return "pass\e[2~=x\e[2~y".$words.' '.str_repeat("abcdZ\e[2~Yqq ", $count);
+        };
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertStringNotContainsString('abcd000001q', $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
+    /**
+     * @return array<string, array{int, string, bool}> count, value template, withheld
+     */
+    public static function valueCapWithAndWithoutColour(): array
+    {
+        return [
+            '1000 plain values' => [1000, 'password=v%dabcd ', false],
+            '1000 coloured values' => [1000, "password=\e[1mv%dabcd\e[0m ", false],
+            '1000 values coloured from the key' => [1000, "\e[33mpassword=\e[39m\e[37;41mv%dabcd\e[39;49m ", false],
+            '1001 plain values' => [1001, 'password=v%dabcd ', true],
+            '1001 coloured values' => [1001, "password=\e[1mv%dabcd\e[0m ", true],
+        ];
+    }
+
+    #[DataProvider('valueCapWithAndWithoutColour')]
+    public function testValueCapIsTheSameWithAndWithoutColour(int $count, string $template, bool $withheld): void
+    {
+        $message = '';
+
+        for ($i = 0; $i < $count; $i++) {
+            $message .= sprintf($template, $i);
+        }
+
+        $result = MessageHelper::sanitizeErrorMessage($message, PHP_INT_MAX);
+
+        if ($withheld) {
+            $this->assertSame(self::REDACTION_FAILED, $result);
+
+            return;
+        }
+
+        $this->assertNotSame(self::REDACTION_FAILED, $result);
+        $this->assertStringNotContainsString('v'.($count - 1).'abcd', $result);
+        $this->assertStringNotContainsString("\e", $result);
+    }
+
+    /**
+     * @return array<string, array{int, bool}> distinct values, withheld
+     */
+    public static function valuesInManyColourings(): array
+    {
+        return [
+            'under four times the cap as written' => [600, false],
+            'over four times the cap as written' => [800, true],
+        ];
+    }
+
+    #[DataProvider('valuesInManyColourings')]
+    public function testValuesInManyColouringsAreBoundedAsWritten(int $count, bool $withheld): void
+    {
+        // Each value in five colourings counts once against the cap, but is six values
+        // as written (five coloured, one past the colour), which are bounded too.
+        $message = '';
+
+        for ($i = 0; $i < $count; $i++) {
+            foreach ([31, 32, 33, 34, 35] as $colour) {
+                $message .= "password=\e[{$colour}mv{$i}abcd\e[0m ";
+            }
+        }
+
+        $result = MessageHelper::sanitizeErrorMessage($message, PHP_INT_MAX);
+
+        $this->assertSame($withheld, $result === self::REDACTION_FAILED);
+        $this->assertStringNotContainsString('abcd', $result);
+    }
+
+    public function testRepeatedColouredValuesCountOnce(): void
+    {
+        // 128 KB of 800 distinct values, each written twice in colour.
+        $message = '';
+
+        for ($i = 0; $i < 800; $i++) {
+            $value = sprintf('v%03d', $i).str_repeat('k', 64);
+            $message .= "token=\e[1m{$value}\e[0m token=\e[1m{$value}\e[0m ";
+        }
+
+        $result = MessageHelper::sanitizeErrorMessage($message, PHP_INT_MAX);
+
+        $this->assertGreaterThan(128000, strlen($message));
+        $this->assertNotSame(self::REDACTION_FAILED, $result);
+        $this->assertStringNotContainsString('kkkk', $result);
+    }
+
+    /**
+     * Review of the #228–#230 fix: secrets the first version of it showed.
+     *
+     * @return array<string, array{string, string}> input, the secret that must not show
+     */
+    public static function escapeGapReviewLeaks(): array
+    {
+        $st = "\e".chr(92);
+
+        return [
+            'copy of a value split by a colour before a 7' => ["token=Zq8Wv\e[1;31m7Ux3kPq\e[0m\nlog: Zq8Wv7Ux3kPq rejected", 'Zq8Wv7Ux3kPq'],
+            'copy of a quoted value with a reset before an E' => ["auth_token=\"Q2P_s7\e[1;31mxaE23vzD\e[0mE\"\nlog: Q2P_s7xaE23vzDE rejected", 'Q2P_s7xaE23vzDE'],
+            'bare reset inside a bracketed value' => ["[password=forge\e[mSecretTail99]", 'SecretTail99'],
+            'grep highlight inside a bracketed value' => ["[DB_PASSWORD=\e[01;31m\e[Kforge\e[m\e[K123]", '123]'],
+            'grep highlight in a print_r style value' => ["Array ( [secret: \e[01;31m\e[KQV6ZbQ5b_TSW3tH]]", 'QV6ZbQ5b_TSW3tH'],
+            'stray st before the quote in a json value' => ['{"token":"abc'.$st.'"def456ghi"}', 'def456ghi'],
+            'stray st before the quote in a php literal' => ["'password' => 'abc{$st}'hunter2xyz'", 'hunter2xyz'],
+            'stray st in an authorization bearer token' => ["Authorization: Bearer abc123{$st}def456ghi more", 'def456ghi'],
+            'text glued after a closing tag' => ["password=hunter\e[0m</b>2xyzsecret", '2xyzsecret'],
+            'second half of a split secret, highlighted' => ["password=abcd1234\e[1mefgh5678\e[0m and efgh5678", 'efgh5678'],
+            'first half of a split secret, highlighted' => ["password=abcd1234\e[1mefgh5678\e[0m and abcd1234", 'abcd1234'],
+            'second half of a secret split by a stray esc' => ["password=abcd1234\eefgh5678 and efgh5678", 'efgh5678'],
+            'first half of a secret split by a stray esc' => ["password=abcd1234\eefgh5678 and abcd1234", 'abcd1234'],
+            // Found by fuzzing the fix against the previous release.
+            'copy split by a colour, of a value cut before a closing tag' => ["\"secret=\e[1;31mQsXskWTfe6tNiQ\e[0m</b> tail\nlog: QsXskWTfe6tNi\e[39;49mQ rejected", 'QsXskWTfe6tNi'],
+            'copy split by a key code, of a value cut before a closing tag' => ["(\"auth_token: QEEijDzEJsskTY\e[39;49m</error>\nlog: \e[0mQEEijDz\e[2~EJsskTY rejected", 'EJsskTY'],
+            'bare reset after a stray esc in a bracketed value' => ["[auth_token=QBeUVWDs\e\e[01;31m\e[K[mzBd4uN]", 'zBd4uN'],
+            'plain copy of a bearer token that starts with grep codes' => ["{Authorization: Bearer \e[m\e[KQKtvqK\e(B\e[m5zc\e[01;31m\e[Kk6hbg\"}\nlog: \e[m\e[KQKtvqK5zck6hbg rejected", 'QKtvqK5zck6hbg'],
+            'bearer token with a title sequence and a colour inside' => ["x \"Bearer Q9\e]0;t\x07h94MKE\e[0;38;5;113mMBFxM2)", 'MBFxM2'],
+            'plain copy of a quoted value split by a hyperlink and stray escapes' => ["x \"api_key=\"QX\e]8;;u{$st}7{$st}F\e[39;49m+BRQmjd97xY;\nlog: QX7F+BRQmjd97xY rejected", 'BRQmjd97xY'],
+            'bel inside a value' => ["password=hunter\x07xyz123", 'xyz123'],
+        ];
+    }
+
+    #[DataProvider('escapeGapReviewLeaks')]
+    public function testEscapeGapReviewLeaksStayHidden(string $input, string $secret): void
+    {
+        $this->assertStringNotContainsString($secret, MessageHelper::sanitizeErrorMessage($input, 100000));
+    }
+
+    /**
+     * Review of the #228–#230 fix: residue and words hidden that the first version of it
+     * left or hid, and a BEL-terminated hyperlink around a token.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function escapeGapReviewOutputs(): array
+    {
+        return [
+            'grep highlight at the start of a bracketed word' => ["[\e[01;31m\e[Kuser\e[m\e[Kname] logged in", '[ user name] logged in'],
+            'grep highlight at the start of a bracketed key' => ["config[\e[01;31m\e[Kpass\e[m\e[Kword] = x", 'config[ pass word] = x'],
+            'start of a split password highlighted before an at sign' => ["DB_PASSWORD=forge\e[1m123\e[0m\nDB_USERNAME=\e[1mforge\e[0m@host", 'DB_PASSWORD=*** DB_USERNAME=forge @host'],
+            'start of a split password highlighted before a tag' => ["DB_PASSWORD=forge\e[1m123\e[0m\nDB_USERNAME=\e[1mforge\e[0m</x>", 'DB_PASSWORD=*** DB_USERNAME=forge </x>'],
+            'start of a split password highlighted before a plus' => ["DB_PASSWORD=forge\e[1m123\e[0m\nDB_USERNAME=\e[1mforge\e[0m+x", 'DB_PASSWORD=*** DB_USERNAME=forge +x'],
+            'both halves of a split secret' => ["password=abcd1234\e[1mefgh5678\e[0m and efgh5678 and abcd1234", 'password=*** and *** and ***'],
+            'a split secret with punctuation in its first half' => ["password=abcd-1234\e[1mefgh5678\e[0m and abcd-1234", 'password=*** and ***-***'],
+            'a short letters-only half stays' => ["DB_USERNAME=\e[01;31m\e[Kforge\e[m\e[K\nDB_PASSWORD=\e[01;31m\e[Kforge\e[m\e[K123", 'DB_USERNAME=forge DB_PASSWORD=***'],
+            'token in a bel-terminated osc 8 url' => ["\e]8;;https://x/?token=abc123def456\x07link\e]8;;\x07 more", 'link more'],
+        ];
+    }
+
+    #[DataProvider('escapeGapReviewOutputs')]
+    public function testEscapeGapReviewOutputs(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 100000));
+    }
+
+    /**
+     * Second review of the #228–#230 fix: secrets its first revision showed.
+     *
+     * @return array<string, array{string, string}> input, the secret that must not show
+     */
+    public static function escapeGapSecondReviewLeaks(): array
+    {
+        $st = "\e".chr(92);
+
+        return [
+            'git color-words copy after a bare reset' => ["password=hunter2xyz\nlist[\e[31m-\e[mhunter2xyz]", 'hunter2xyz'],
+            'bare reset before a bracketed copy' => ["password=hunter2xyz\n[\e[mhunter2xyz]", 'hunter2xyz'],
+            'keyed value in parentheses after a bare reset' => ["password=(\e[mhunter2xyz])", 'hunter2xyz'],
+            'bold inside a parenthesised value' => ["api_key=(Zq8\e[1mWv7Ux3kPq9\e[0m)", 'Wv7Ux3kPq9'],
+            'colour inside a bracketed value' => ["password=[\e[31mhunter2xyz\e[0m]", 'hunter2xyz'],
+            'colour inside a bracketed colon value' => ["api_key: [Q\e[32mPapCqQg6YGgng\e[m]", 'PapCqQg6YGgng'],
+            'colour inside a json list value' => ["{\"password\":[\e[0;32m\"abc123def456\"\e[0m]}", 'abc123def456'],
+            'colour inside a list after a colon key' => ["password: [\e[31mhunter2xyz\e[0m]", 'hunter2xyz'],
+            'stray esc before p in a bearer token' => ["Bearer abc123\ePdefghijkl", 'defghijkl'],
+            'stray esc before x in a quoted bearer token' => ["curl -H 'Bearer abc123\eXdefghijkl'", 'defghijkl'],
+            'stray st in an authorization bearer token' => ["Authorization: Bearer Qs{$st}enfSegwffcuj", 'enfSegwffcuj'],
+        ];
+    }
+
+    #[DataProvider('escapeGapSecondReviewLeaks')]
+    public function testEscapeGapSecondReviewLeaksStayHidden(string $input, string $secret): void
+    {
+        $this->assertStringNotContainsString($secret, MessageHelper::sanitizeErrorMessage($input, 100000));
+    }
+
+    /**
+     * Second review of the #228–#230 fix: residue, a list hidden whole, and console tags
+     * kept without escapes too.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function escapeGapSecondReviewOutputs(): array
+    {
+        return [
+            'bare reset inside a bracketed word' => ["[\e[mlocal] password reset", '[ local] password reset'],
+            'bare reset after a blank inside a value' => ["password=abc \e[m123xyz]", 'password=*** 123xyz]'],
+            'colour inside a bracketed value' => ["password=[\e[31mhunter2xyz\e[0m]", 'password=[***]'],
+            'colour inside a json list value' => ["{\"password\":[\e[0;32m\"abc123def456\"\e[0m]}", '{"password":[ "***"]}'],
+            'console tag around a value' => ['<error>pass=Zq8Wv7Ux</error>', '<error>pass=***</error>'],
+            'console tag around a colon value' => ['<info>token: abc123def456</info>', '<info>token: ***</info>'],
+            'console tag around a coloured value' => ["<error>pass=Zq8\e[37;41mWv7Ux\e[39;49m</error>", '<error>pass=*** </error>'],
+        ];
+    }
+
+    #[DataProvider('escapeGapSecondReviewOutputs')]
+    public function testEscapeGapSecondReviewOutputs(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 100000));
+    }
+
+    /**
+     * @return array<string, array{string, int}> repeated text, small size in bytes (the large one is four times as many)
+     */
+    public static function escapeGapScalingShapes(): array
+    {
+        return [
+            'values each before a bel' => ["token=a\x07 ", 131072],
+            'values before a bel after a long open hyperlink' => ['belfar', 131072],
+            'values cut at a semicolon inside a colour code' => [">pass=a\e[1;2mb", 8192],
+            'values cut at a semicolon before a reset' => ["(token=ab\e[0;1mc", 8192],
+            'tagged values cut at a semicolon' => ["pass=Zq8\e[37;41mWv\e[39;49m</error>", 8192],
+            'values each ending at a bel' => ["password=ab\x07", 262144],
+            'values each ending at an st' => ["password=ab\e".chr(92), 262144],
+            'values each in a dcs' => ["\ePtoken=ab\e".chr(92), 65536],
+            'values each in a pm' => ["\e^token=ab\e".chr(92), 65536],
+            'values each in an apc' => ["\e_api_key=ab\e".chr(92), 65536],
+            'values each in a pm with a colour after its st' => ["\e^token=ab\e".chr(92)."\e[0m", 65536],
+            'values each in an osc 0' => ["\e]0;password=ab\e".chr(92), 65536],
+        ];
+    }
+
+    /**
+     * Fourth review of the #228–#230 fix: a closing tag inside a value does not end it.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function closingTagInsideAValue(): array
+    {
+        return [
+            'empty closing tag before a dash' => ['password=Zq8W</>-v7Ux9'],
+            'closing tag before a full stop' => ['password=Zq8W</a>.v7Ux9'],
+            'closing tag before a slash' => ['api_key=Zq8W</x>/v7Ux9 done'],
+            'empty closing tag after a colon key' => ['password: Zq8W</>-v7Ux9'],
+            'closing tag after a colour code' => ["secret=Zq8W\e[1m</b>-v7Ux9"],
+            'closing tag in a value and its copy' => ['password=Zq8W</>-v7Ux9 and Zq8W</>-v7Ux9'],
+        ];
+    }
+
+    #[DataProvider('closingTagInsideAValue')]
+    public function testClosingTagInsideAValueDoesNotShowItsTail(string $input): void
+    {
+        $this->assertStringNotContainsString('v7Ux9', MessageHelper::sanitizeErrorMessage($input, 100000));
+    }
+
+    #[DataProvider('escapeGapScalingShapes')]
+    public function testEscapeGapShapesScaleLinearly(string $seed, int $bytes): void
+    {
+        $build = static fn (int $size): string => $seed === 'belfar'
+            ? "\e]8;;".str_repeat('x', intdiv($size, 2)).str_repeat(" token=ab\x07", intdiv($size, 20))
+            : str_repeat($seed, intdiv($size, strlen($seed)) + 1);
+
+        [$small, $smallResult] = $this->fastestOfTwo($build($bytes));
+        [$large, $largeResult] = $this->fastestOfTwo($build(4 * $bytes));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('%d KB: %.3fs, %d KB: %.3fs', $bytes / 1024, $small, 4 * $bytes / 1024, $large));
     }
 
     private static function previousReleasePattern(int $index): string
