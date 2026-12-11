@@ -1474,6 +1474,18 @@ class CodeHelperTest extends TestCase
         $this->assertSame(99.78, CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\n", $changed)));
     }
 
+    public function testCalculateSimilarityComparesStatementsBetweenASharedStartAndEnd(): void
+    {
+        $statements = self::numberedStatements(910);
+        $changed = $statements;
+        $changed[5] = '$first = 0;';
+        $changed[904] = '$last = 0;';
+
+        // Five statements match at each end, and the span between the two changes is over the cap.
+        $this->assertSame(99.78, CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\n", $changed)));
+        $this->assertSame(99.78, CodeHelper::calculateSimilarity(implode("\n", $changed), implode("\n", $statements)));
+    }
+
     public function testCalculateSimilarityOfTheIssueInputIsFastAndComparesStatements(): void
     {
         $start = microtime(true);
