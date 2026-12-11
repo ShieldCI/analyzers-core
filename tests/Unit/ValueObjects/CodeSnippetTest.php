@@ -114,6 +114,16 @@ PHP;
         $this->assertNull($snippet);
     }
 
+    /**
+     * A path with a NUL byte cannot be read, so fromFile() answers null rather than throwing
+     * the ValueError clearstatcache() raises for it (#259). A regular file still snippets.
+     */
+    public function test_from_file_returns_null_for_a_path_containing_a_nul_byte(): void
+    {
+        $this->assertNull(CodeSnippet::fromFile(sys_get_temp_dir()."/a\0b", 1));
+        $this->assertNotNull(CodeSnippet::fromFile($this->testFile, 1));
+    }
+
     public function test_from_file_truncates_long_lines(): void
     {
         // Create a file with a very long line

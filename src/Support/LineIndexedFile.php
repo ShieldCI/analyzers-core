@@ -141,11 +141,18 @@ final class LineIndexedFile
      * which never blocks and keeps only a regular file (see openHandle()), so open() never
      * waits on a FIFO (#178).
      *
+     * A path with a NUL byte names no file and is unreadable too, refused before the stat
+     * cache is cleared for it: clearstatcache() throws a ValueError for such a path (#259).
+     *
      * @param int $maxCheckpoints Index size limit, at least 2; lowered only by tests, to compact
      *                            a small file
      */
     public static function open(string $path, int $maxCheckpoints = self::MAX_CHECKPOINTS): ?self
     {
+        if (str_contains($path, "\0")) {
+            return null;
+        }
+
         clearstatcache(true, $path);
 
         if (! QuietProbe::run(static fn (): bool => is_file($path) && is_readable($path))) {

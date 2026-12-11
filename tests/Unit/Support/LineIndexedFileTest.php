@@ -49,6 +49,16 @@ class LineIndexedFileTest extends TestCase
         $this->assertNull(LineIndexedFile::open(sys_get_temp_dir()));
     }
 
+    /**
+     * A path with a NUL byte names no file: open() answers null, as for a missing path, instead
+     * of the ValueError clearstatcache() throws for it (#259). A regular file still opens.
+     */
+    public function test_open_returns_null_for_a_path_containing_a_nul_byte(): void
+    {
+        $this->assertNull(LineIndexedFile::open(sys_get_temp_dir()."/a\0b"));
+        $this->assertSame(2, $this->open("a\nb")->lineCount());
+    }
+
     public function test_counts_lines_as_split_on_newline(): void
     {
         $this->assertSame(1, $this->open('')->lineCount());
