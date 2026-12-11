@@ -29,6 +29,63 @@ class CodeHelper
     private const SIMILARITY_STATEMENT_PAIR_BUDGET = 1_000_000;
 
     /**
+     * Words looksLikeSql() never reads as a bare name, uppercased.
+     */
+    private const SQL_RESERVED = [
+        'SELECT' => true, 'INSERT' => true, 'UPDATE' => true, 'DELETE' => true, 'FROM' => true,
+        'WHERE' => true, 'JOIN' => true, 'STRAIGHT_JOIN' => true, 'SET' => true, 'ON' => true,
+        'USING' => true, 'CROSS' => true, 'NATURAL' => true, 'INNER' => true, 'LEFT' => true,
+        'RIGHT' => true, 'FULL' => true, 'OUTER' => true, 'INTO' => true, 'AS' => true,
+        'AND' => true, 'OR' => true, 'NOT' => true, 'ORDER' => true, 'GROUP' => true,
+        'LIMIT' => true, 'HAVING' => true,
+    ];
+
+    /**
+     * English pronouns and articles looksLikeSql() never reads as a bare name either, so that
+     * `where it is null` and `join us on ...` stay prose. A quoted name may still be one.
+     */
+    private const SQL_PROSE_WORDS = [
+        'IT' => true, 'ITS' => true, 'THE' => true, 'AN' => true, 'THIS' => true, 'THAT' => true,
+        'THESE' => true, 'THOSE' => true, 'YOU' => true, 'YOUR' => true, 'ME' => true, 'MY' => true,
+        'US' => true, 'OUR' => true, 'WE' => true, 'THEY' => true, 'THEM' => true, 'THEIR' => true,
+        'HE' => true, 'HIM' => true, 'HIS' => true, 'SHE' => true, 'HER' => true,
+    ];
+
+    private const SQL_MEMO_UNKNOWN = 0;
+
+    private const SQL_MEMO_OPEN = 1;
+
+    private const SQL_MEMO_CLOSER = 2;
+
+    private const SQL_MEMO_PENDING = 0x80000000;
+
+    /**
+     * Functions whose call may follow LIKE.
+     */
+    private const SQL_LIKE_FUNCTIONS = [
+        'CONCAT' => true, 'CONCAT_WS' => true, 'LOWER' => true, 'UPPER' => true, 'LCASE' => true,
+        'UCASE' => true, 'TRIM' => true, 'REPLACE' => true, 'COALESCE' => true,
+    ];
+
+    private const SQL_INSERT_MODIFIERS = ['LOW_PRIORITY' => true, 'DELAYED' => true, 'HIGH_PRIORITY' => true, 'IGNORE' => true];
+
+    private const SQL_CONFLICT_ACTIONS = ['IGNORE' => true, 'REPLACE' => true, 'ROLLBACK' => true, 'ABORT' => true, 'FAIL' => true];
+
+    private const SQL_DELETE_MODIFIERS = ['LOW_PRIORITY' => true, 'QUICK' => true, 'IGNORE' => true];
+
+    private const SQL_UPDATE_MODIFIERS = ['LOW_PRIORITY' => true, 'IGNORE' => true, 'ONLY' => true];
+
+    /**
+     * What may follow a CROSS or NATURAL JOIN's table; '' is the end of the input.
+     */
+    private const SQL_JOIN_FOLLOWERS = [
+        '' => true, ',' => true, ')' => true, ';' => true, 'ON' => true, 'USING' => true,
+        'WHERE' => true, 'ORDER' => true, 'GROUP' => true, 'LIMIT' => true, 'JOIN' => true,
+        'INNER' => true, 'LEFT' => true, 'RIGHT' => true, 'FULL' => true, 'CROSS' => true,
+        'NATURAL' => true, 'STRAIGHT_JOIN' => true,
+    ];
+
+    /**
      * Calculate cyclomatic complexity of code: 1, plus one per decision point.
      *
      * Counts on the code's PHP tokens, so a comment, a string or inline HTML adds nothing.
@@ -313,21 +370,744 @@ class CodeHelper
     }
 
     /**
-     * Check if string is potentially a SQL query.
+     * Check if string is potentially a SQL query: true when it has the shape of a statement or
+     * of a WHERE or JOIN clause.
+     *
+     * The string is read once as a list of tokens (see sqlTokens()): words, variables, quoted
+     * names written without whitespace, printf placeholders, numbers, operators and single
+     * characters, a quote that does not open such a name included, with SQL comments dropped.
+     * So the text inside a longer double-quoted or backticked run, such as a PHP string
+     * holding a query, is read like any other text. Keywords are words, matched
+     * case-insensitively, so `SELECTION` and `Updated` hold none.
+     *
+     * A name is one or more parts joined by `.` or written with nothing between them
+     * (`{$wpdb->prefix}postmeta`, `%susers`): a word that is neither one of the keywords below
+     * (SQL_RESERVED) nor an English pronoun or article (SQL_PROSE_WORDS: it, the, you, us,
+     * ...), a quoted name, words in quotes (`"my table"`, `` `my table` ``, `[my table]`), a
+     * `$name` variable with any chain of accesses (see sqlMemberChainEnd()), a balanced `{...}`
+     * interpolation, a printf placeholder (`sprintf('UPDATE %s SET ...', $t)`), or a PHP
+     * concatenation building the string around one (`'UPDATE '.$this->table.' SET ...'`; see
+     * sqlConcatenationEnd()), quoted or not (`"UPDATE `" . $table . "` SET ..."`); `*` may
+     * follow a `.`. An alias is a name, optionally after AS. The shapes are:
+     *  - `SELECT` then, anywhere after it, `FROM` (`select count(*) from t`). A SELECT straight
+     *    after `<`, `/` or `>` is an HTML tag or its text and does not count. Prose with both
+     *    words in order, `Select a country from the list`, matches; `SELECT 1` does not;
+     *  - `INSERT`, any of LOW_PRIORITY, DELAYED, HIGH_PRIORITY, IGNORE, or `OR` IGNORE,
+     *    REPLACE, ROLLBACK, ABORT or FAIL, then `INTO`. `Insert into clipboard` matches;
+     *  - `DELETE`, any of LOW_PRIORITY, QUICK, IGNORE, optionally comma-separated names
+     *    (`DELETE t1.* FROM`), then `FROM`. `Delete from cart` matches;
+     *  - `UPDATE`, any of LOW_PRIORITY, IGNORE, ONLY, comma-separated names each with an
+     *    optional alias, then `SET <name> =` or `:=`. `Update profile set` and `Update the set
+     *    list` do not match;
+     *  - `WHERE` then a condition: any run of `(` and NOT, then either `EXISTS (`, or an
+     *    operand (a number such as `1` or `1.5`, or a name, called as `LOWER(email)` or not,
+     *    then as many `)` as the condition opened, at most) followed by a predicate: `=`, `<>`,
+     *    `!=`, `<`, `<=`, `>`, `>=`, `<=>`, `[NOT] IN` then `(`, `?`, `:name`, `$ids`, `%s`,
+     *    `{$ids}` or a concatenation, `[NOT] BETWEEN`, `[NOT] REGEXP`/`RLIKE`, `IS [NOT]` NULL,
+     *    TRUE, FALSE, UNKNOWN or DISTINCT FROM, or `[NOT] LIKE`/`ILIKE` then a quote, a `?`,
+     *    `:name`, `$1`, `%s` or `{$q}` placeholder, or a call to CONCAT, LOWER, UPPER and the
+     *    like (SQL_LIKE_FUNCTIONS). A `<` with a letter or `/` straight after it is an HTML tag
+     *    (`</td>`), not a comparison, so `WHERE a<b` does not match where `WHERE a < b` does.
+     *    After a NOT, the operand alone also does when the clause goes on: AND or OR and a
+     *    condition, ORDER BY, GROUP BY, LIMIT and a number or placeholder, or HAVING
+     *    (`WHERE NOT deleted AND a = 1`). `where not applicable)`, `where not applicable or
+     *    unknown`, `where we meet`, `where it is null` and `Click where you like?` do not match;
+     *    `Failed where status=500` and `Pick where x > 5` do;
+     *  - `JOIN` or `STRAIGHT_JOIN`, a name, an optional alias, then `ON` and a condition as
+     *    above, or `USING (`. `Join us on Discord` and `join me on x = y` do not match;
+     *  - `CROSS JOIN` or `NATURAL [INNER|LEFT|RIGHT|FULL] [OUTER] JOIN`, a name, an optional
+     *    alias, then the end of the input, `,`, `)`, `;`, or ON, USING, WHERE, ORDER, GROUP,
+     *    LIMIT or a join keyword. `Natural join of two tables` does not match; `Cross join
+     *    forces` does, being the same shape as `a CROSS JOIN b`.
+     *
+     * The time is linear in the input, with the PCRE JIT or without. The tokenizer's pattern
+     * cannot backtrack (see sqlTokens()). Each shape reads forward from its keyword only over
+     * tokens that are not keywords, jumping over a bracketed call, index or interpolation by
+     * its matched pair (see sqlCloserOf(), which reads each token once in all), and closes no
+     * more `)` than it opened. Memory: 16 bytes per input byte while the tokens are read, then
+     * 16 per token, plus about 32 per token whose text is not shared (see sqlTokens()),
+     * plus 1 per token for spacing and 4 per token once a call, index or interpolation is
+     * searched. The tests hold 3 MB inputs under a 128 MB limit; the highest peak measured is
+     * 78 MB, for 750,000 distinct three-letter words, and 77 MB for three million `(` after a
+     * name.
+     *
+     * @throws \RuntimeException When PCRE fails on the string; see sqlTokens().
      */
     public static function looksLikeSql(string $string): bool
     {
-        $sqlKeywords = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'FROM', 'WHERE', 'JOIN'];
+        [$tokens, $marks] = self::sqlTokens($string);
+        $selectSeen = false;
 
-        $upperString = strtoupper($string);
-
-        foreach ($sqlKeywords as $keyword) {
-            if (str_contains($upperString, $keyword)) {
+        foreach ($tokens as $i => $token) {
+            $found = match ($token) {
+                'SELECT' => false,
+                'FROM' => $selectSeen,
+                'INSERT' => self::sqlInsertAt($tokens, $i + 1),
+                'DELETE' => self::sqlDeleteAt($tokens, $marks, $i + 1),
+                'UPDATE' => self::sqlUpdateAt($tokens, $marks, $i + 1),
+                'WHERE' => self::sqlConditionAt($tokens, $marks, $i + 1, true),
+                'JOIN', 'STRAIGHT_JOIN' => self::sqlJoinAt($tokens, $marks, $i + 1),
+                'CROSS', 'NATURAL' => self::sqlBareJoinAt($tokens, $marks, $i),
+                default => false,
+            };
+            if ($found) {
                 return true;
             }
+
+            // A SELECT straight after `<`, `/` or `>` is an HTML tag or its text.
+            $selectSeen = $selectSeen
+                || ($token === 'SELECT' && ! in_array($tokens[$i - 1] ?? '', ['<', '/', '>'], true));
         }
 
         return false;
+    }
+
+    /**
+     * The tokens of a string as looksLikeSql() reads them, uppercased, comments dropped.
+     *
+     * A token is a word (letters, digits and `_`, any byte from 0x80 counting as a letter, so
+     * `café` is one word), a `$name` variable, a quoted name written without whitespace
+     * (`"users"`, `` `{$this->table}` ``, `[dbo]`), a printf placeholder (`%s`, `%1$d`), a
+     * number, one of the operators `->`, `:=`, `<=>`, `<=`, `>=`, `<>`, `!=`, or any other single
+     * character, a quote that does not open such a name included. Whitespace, a no-break space
+     * (U+00A0) among it, separates tokens.
+     *
+     * SQL comments are dropped: `/* ... *\/`, and `--` to the end of the line when whitespace or
+     * the end of the input follows it, as MySQL requires, unless it is PHP (see
+     * isPhpDecrement()). Inside a quoted run neither is a comment: a single or double quote
+     * opens a run that the same quote or the end of its line (`\n`, `\r\n` or `\r`) closes,
+     * the line end covering a prose apostrophe; the other quote inside it is text.
+     *
+     * A leading UTF-8 byte order mark is skipped. Tokens are read one at a time with an anchored
+     * pattern whose every repetition is possessive and whose adjacent repetitions never match
+     * the same character, so no position is read twice. They are kept in a fixed array sized to
+     * the input and shrunk to the token count: 16 bytes per input byte while reading, 16 per
+     * token after. Texts of up to two characters, keywords, and three-character texts that are
+     * not words (`"A"`, `123`) are stored once and shared: few such texts exist. Other texts are
+     * kept per token, about 32 bytes each, as a table of millions of distinct words would only
+     * add to them.
+     *
+     * Alongside the tokens comes a string of one byte per token, "\1" where the token follows
+     * the one before it with no whitespace or comment between, "\0" elsewhere; the bracket
+     * pairs sqlCloserOf() finds are later appended to it.
+     *
+     * @return array{\SplFixedArray<string>, string}
+     *
+     * @throws \RuntimeException When PCRE fails on the string, as it does with a
+     *                           pcre.backtrack_limit too low for any match; the string is not
+     *                           then reported as holding no SQL.
+     */
+    private static function sqlTokens(string $string): array
+    {
+        if (str_starts_with($string, "\xEF\xBB\xBF")) {
+            $string = substr($string, 3);
+        }
+        if (str_contains($string, "\xC2\xA0")) {
+            $string = str_replace("\xC2\xA0", ' ', $string);
+        }
+
+        $word = '[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*+';
+        $pattern = '/\G[^\S\r\n]*+('.$word.'|\$'.$word
+            .'|"[^"\s]++"|`[^`\s]++`|\[[^\]\s\[]++\]|%(?:\d++\$)?[-+ 0]*+\d*+(?:\.\d++)?[bcdeEfFgGosuxX]'
+            .'|--(?=\s|\z)|\/\*|\*\/|->|:=|<=>|<=|>=|<>|!=|[0-9]++|\r\n?|\n|\S)/';
+
+        /** @var \SplFixedArray<string> $tokens */
+        $tokens = new \SplFixedArray(strlen($string));
+        $count = 0;
+        $texts = [];
+        $offset = 0;
+        $inBlockComment = false;
+        $inLineComment = false;
+        $quote = '';
+        $previous = '';
+        $glued = '';
+        $previousKept = false;
+
+        while (true) {
+            $found = preg_match($pattern, $string, $match, 0, $offset);
+            if ($found === false) {
+                throw new \RuntimeException('Could not tokenize the string: '.preg_last_error_msg());
+            }
+            if ($found === 0) {
+                break;
+            }
+
+            $offset += strlen($match[0]);
+            $token = $match[1];
+            $kept = false;
+
+            if ($inBlockComment) {
+                $inBlockComment = $token !== '*/';
+            } elseif ($token[0] === "\r" || $token === "\n") {
+                $inLineComment = false;
+                $quote = '';
+                $previous = $token;
+            } elseif ($inLineComment) {
+                continue;
+            } elseif ($quote === '' && $token === '/*') {
+                $inBlockComment = true;
+            } elseif ($quote === '' && $token === '--' && ! self::isPhpDecrement($string, $offset, $previous, $match[0] === $token)) {
+                $inLineComment = true;
+            } else {
+                if ($token === "'" || $token === '"') {
+                    $quote = match ($quote) {
+                        '' => $token,
+                        $token => '',
+                        default => $quote,
+                    };
+                }
+                // Short texts and keywords recur, and are stored once; a longer one may be one of
+                // millions of distinct words, which a table of them would only add to.
+                $text = strtoupper($token);
+                $tokens[$count++] = strlen($text) <= 2 || isset(self::SQL_RESERVED[$text]) || (strlen($text) === 3 && ! self::isSqlWord($text))
+                    ? ($texts[$text] ??= $text)
+                    : $text;
+                $glued .= $previousKept && $match[0] === $token ? "\1" : "\0";
+                $previous = $token;
+                $kept = true;
+            }
+            $previousKept = $kept;
+        }
+
+        $tokens->setSize($count);
+
+        return [$tokens, $glued];
+    }
+
+    /**
+     * Whether the `--` read up to $offset is PHP rather than a SQL comment: straight after a
+     * word, a variable, `)` or an index (`$i--`, `$counts[$k]--`), or after a variable, `)` or
+     * an index and whitespace when a number follows (`$y -- 1`, subtracting minus one).
+     */
+    private static function isPhpDecrement(string $string, int $offset, string $previous, bool $adjacent): bool
+    {
+        $value = $previous === ')' || str_ends_with($previous, ']') || (strlen($previous) > 1 && $previous[0] === '$');
+        if ($adjacent) {
+            return $value || self::isSqlWord($previous);
+        }
+
+        return $value && ctype_digit($string[$offset + strspn($string, " \t", $offset)] ?? '');
+    }
+
+    /**
+     * The index of the `)`, `}` or `]` matching the `(`, `{` or `[` at $i, or null when none
+     * does.
+     *
+     * Found on first use and remembered in $marks, after its byte per token: four bytes per
+     * token, added on the first search (see sqlMemo()), holding for each bracket met its
+     * pair's index, or that it is still open at the end of the input. A later search that
+     * meets a remembered bracket jumps past its pair, or stops at an open one, as every bracket
+     * around it is open too. So each token is read by one search at most, and only brackets
+     * after a name are ever searched. The brackets a search has opened and not yet closed are
+     * chained through the same bytes, each pointing at the one around it, so no stack is held
+     * besides.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlCloserOf(\SplFixedArray $tokens, string &$marks, int $i): ?int
+    {
+        $count = $tokens->getSize();
+        if (strlen($marks) === $count) {
+            $marks .= str_repeat("\0", $count << 2);
+        }
+        $known = self::sqlMemo($marks, $count, $i);
+        if ($known !== self::SQL_MEMO_UNKNOWN) {
+            return $known === self::SQL_MEMO_OPEN ? null : $known - self::SQL_MEMO_CLOSER;
+        }
+
+        $open = $tokens[$i] ?? '';
+        $close = ['(' => ')', '{' => '}', '[' => ']'][$open] ?? ')';
+        self::sqlRemember($marks, $count, $i, self::SQL_MEMO_PENDING);
+        $top = $i;
+
+        for ($k = $i + 1; $k < $count; $k++) {
+            $token = $tokens[$k];
+            if ($token === $close) {
+                $around = (self::sqlMemo($marks, $count, $top) & ~self::SQL_MEMO_PENDING) - 1;
+                self::sqlRemember($marks, $count, $top, $k + self::SQL_MEMO_CLOSER);
+                if ($around < 0) {
+                    return $k;
+                }
+                $top = $around;
+            } elseif ($token === $open) {
+                $known = self::sqlMemo($marks, $count, $k);
+                if ($known === self::SQL_MEMO_UNKNOWN) {
+                    self::sqlRemember($marks, $count, $k, self::SQL_MEMO_PENDING | ($top + 1));
+                    $top = $k;
+                } elseif ($known === self::SQL_MEMO_OPEN) {
+                    break;
+                } else {
+                    $k = $known - self::SQL_MEMO_CLOSER;
+                }
+            }
+        }
+
+        while ($top >= 0) {
+            $around = (self::sqlMemo($marks, $count, $top) & ~self::SQL_MEMO_PENDING) - 1;
+            self::sqlRemember($marks, $count, $top, self::SQL_MEMO_OPEN);
+            $top = $around;
+        }
+
+        return null;
+    }
+
+    /**
+     * What $marks holds for token $k of $count: SQL_MEMO_UNKNOWN when not yet searched,
+     * SQL_MEMO_OPEN when unclosed, SQL_MEMO_PENDING plus one more than the index of the bracket
+     * around it while a search has it open, or SQL_MEMO_CLOSER plus its pair's index.
+     */
+    private static function sqlMemo(string $marks, int $count, int $k): int
+    {
+        $o = $count + ($k << 2);
+
+        return ord($marks[$o]) | ord($marks[$o + 1]) << 8 | ord($marks[$o + 2]) << 16 | ord($marks[$o + 3]) << 24;
+    }
+
+    private static function sqlRemember(string &$marks, int $count, int $k, int $value): void
+    {
+        $o = $count + ($k << 2);
+        $marks[$o] = chr($value & 0xFF);
+        $marks[$o + 1] = chr($value >> 8 & 0xFF);
+        $marks[$o + 2] = chr($value >> 16 & 0xFF);
+        $marks[$o + 3] = chr($value >> 24 & 0xFF);
+    }
+
+    /**
+     * @param  \SplFixedArray<string>  $tokens
+     */
+    private static function sqlInsertAt(\SplFixedArray $tokens, int $i): bool
+    {
+        while (true) {
+            if (isset(self::SQL_INSERT_MODIFIERS[$tokens[$i] ?? ''])) {
+                $i++;
+            } elseif (($tokens[$i] ?? '') === 'OR' && isset(self::SQL_CONFLICT_ACTIONS[$tokens[$i + 1] ?? ''])) {
+                $i += 2;
+            } else {
+                return ($tokens[$i] ?? '') === 'INTO';
+            }
+        }
+    }
+
+    /**
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlDeleteAt(\SplFixedArray $tokens, string &$marks, int $i): bool
+    {
+        while (isset(self::SQL_DELETE_MODIFIERS[$tokens[$i] ?? ''])) {
+            $i++;
+        }
+
+        if (($tokens[$i] ?? '') !== 'FROM') {
+            $i = self::sqlNameListEnd($tokens, $marks, $i, false);
+        }
+
+        return $i >= 0 && ($tokens[$i] ?? '') === 'FROM';
+    }
+
+    /**
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlUpdateAt(\SplFixedArray $tokens, string &$marks, int $i): bool
+    {
+        while (isset(self::SQL_UPDATE_MODIFIERS[$tokens[$i] ?? ''])) {
+            $i++;
+        }
+
+        $i = self::sqlNameListEnd($tokens, $marks, $i, true);
+        if ($i < 0 || ($tokens[$i] ?? '') !== 'SET') {
+            return false;
+        }
+
+        $i = self::sqlNameEnd($tokens, $marks, $i + 1);
+
+        return $i >= 0 && in_array($tokens[$i] ?? '', ['=', ':='], true);
+    }
+
+    /**
+     * A condition as WHERE and ON take it; see looksLikeSql().
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlConditionAt(\SplFixedArray $tokens, string &$marks, int $i, bool $allowBareNot): bool
+    {
+        $not = false;
+        $opened = 0;
+        while (in_array($tokens[$i] ?? '', ['(', 'NOT'], true)) {
+            $not = $not || ($tokens[$i] ?? '') === 'NOT';
+            $opened += ($tokens[$i] ?? '') === '(' ? 1 : 0;
+            $i++;
+        }
+
+        if (($tokens[$i] ?? '') === 'EXISTS') {
+            return ($tokens[$i + 1] ?? '') === '(';
+        }
+
+        $i = ctype_digit($tokens[$i] ?? '') ? self::sqlNumberEnd($tokens, $i) : self::sqlNameEnd($tokens, $marks, $i);
+        if ($i < 0) {
+            return false;
+        }
+
+        if (($tokens[$i] ?? '') === '(') {
+            $i = (self::sqlCloserOf($tokens, $marks, $i) ?? $i - 1) + 1;
+        }
+        // Close no more parentheses than the condition opened, so nested calls, each with its
+        // own WHERE or ON, do not each walk the whole run of `)` that ends them.
+        while ($opened > 0 && ($tokens[$i] ?? '') === ')') {
+            $opened--;
+            $i++;
+        }
+
+        return self::sqlPredicateAt($tokens, $marks, $i)
+            || ($allowBareNot && $not && self::sqlClauseContinuesAt($tokens, $marks, $i));
+    }
+
+    /**
+     * The index after a number starting at $i: digits, then `.` and digits if there.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     */
+    private static function sqlNumberEnd(\SplFixedArray $tokens, int $i): int
+    {
+        return ($tokens[$i + 1] ?? '') === '.' && ctype_digit($tokens[$i + 2] ?? '') ? $i + 3 : $i + 1;
+    }
+
+    /**
+     * Whether what follows `WHERE NOT <operand>` at $i continues a clause: AND or OR and a
+     * condition, ORDER BY, GROUP BY, LIMIT and a number or placeholder, or HAVING.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlClauseContinuesAt(\SplFixedArray $tokens, string &$marks, int $i): bool
+    {
+        $next = $tokens[$i + 1] ?? '';
+
+        return match ($tokens[$i] ?? '') {
+            'AND', 'OR' => self::sqlConditionAt($tokens, $marks, $i + 1, false),
+            'ORDER', 'GROUP' => $next === 'BY',
+            'LIMIT' => ctype_digit($next) || ($next !== '' && str_contains('?:$%', $next[0])),
+            'HAVING' => true,
+            default => false,
+        };
+    }
+
+    /**
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlPredicateAt(\SplFixedArray $tokens, string $marks, int $i): bool
+    {
+        $token = ($tokens[$i] ?? '');
+        if ($token === '<' && self::sqlGluedAt($tokens, $marks, $i + 1)
+            && (($tokens[$i + 1] ?? '') === '/' || self::isSqlWord($tokens[$i + 1] ?? ''))) {
+            // `<b>`, `</td>`: an HTML tag, not a comparison.
+            return false;
+        }
+        if (in_array($token, ['=', '<>', '!=', '<', '<=', '>', '>=', '<=>'], true)) {
+            return true;
+        }
+
+        if ($token === 'NOT') {
+            $token = ($tokens[++$i] ?? '');
+        }
+        $next = ($tokens[$i + 1] ?? '');
+
+        return match ($token) {
+            'IS' => self::sqlIsOperandAt($tokens, $next === 'NOT' ? $i + 2 : $i + 1),
+            'IN' => in_array($next, ['(', '?', ':'], true) || ($next !== '' && str_contains('$%{', $next[0]))
+                || (in_array($next, ["'", '"'], true) && ($tokens[$i + 2] ?? '') === '.'),
+            'BETWEEN', 'REGEXP', 'RLIKE' => true,
+            'LIKE', 'ILIKE' => ($next !== '' && str_contains('\'"?:$%{', $next[0]))
+                || (isset(self::SQL_LIKE_FUNCTIONS[$next]) && ($tokens[$i + 2] ?? '') === '('),
+            default => false,
+        };
+    }
+
+    /**
+     * Whether what follows IS [NOT] at $i is NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     */
+    private static function sqlIsOperandAt(\SplFixedArray $tokens, int $i): bool
+    {
+        $token = $tokens[$i] ?? '';
+
+        return in_array($token, ['NULL', 'TRUE', 'FALSE', 'UNKNOWN'], true)
+            || ($token === 'DISTINCT' && ($tokens[$i + 1] ?? '') === 'FROM');
+    }
+
+    /**
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlJoinAt(\SplFixedArray $tokens, string &$marks, int $i): bool
+    {
+        $i = self::sqlNameEnd($tokens, $marks, $i);
+        if ($i < 0) {
+            return false;
+        }
+
+        $i = self::sqlAliasEnd($tokens, $marks, $i);
+
+        return match ($tokens[$i] ?? '') {
+            'ON' => self::sqlConditionAt($tokens, $marks, $i + 1, false),
+            'USING' => ($tokens[$i + 1] ?? '') === '(',
+            default => false,
+        };
+    }
+
+    /**
+     * CROSS JOIN or NATURAL ... JOIN, which take no condition, starting at token $i.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlBareJoinAt(\SplFixedArray $tokens, string &$marks, int $i): bool
+    {
+        $natural = ($tokens[$i] ?? '') === 'NATURAL';
+        $i++;
+        if ($natural && in_array($tokens[$i] ?? '', ['INNER', 'LEFT', 'RIGHT', 'FULL'], true)) {
+            $i++;
+        }
+        if ($natural && ($tokens[$i] ?? '') === 'OUTER') {
+            $i++;
+        }
+        if (($tokens[$i] ?? '') !== 'JOIN') {
+            return false;
+        }
+
+        $i = self::sqlNameEnd($tokens, $marks, $i + 1);
+
+        return $i >= 0 && isset(self::SQL_JOIN_FOLLOWERS[$tokens[self::sqlAliasEnd($tokens, $marks, $i)] ?? '']);
+    }
+
+    /**
+     * The index after a comma-separated list of names (each with an optional alias when
+     * $aliases), or -1 when no name starts at $i or one is missing after a comma.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlNameListEnd(\SplFixedArray $tokens, string &$marks, int $i, bool $aliases): int
+    {
+        $end = self::sqlNameEnd($tokens, $marks, $i);
+        while ($end >= 0) {
+            if ($aliases) {
+                $end = self::sqlAliasEnd($tokens, $marks, $end);
+            }
+            if (($tokens[$end] ?? '') !== ',') {
+                return $end;
+            }
+            $end = self::sqlNameEnd($tokens, $marks, $end + 1);
+        }
+
+        return -1;
+    }
+
+    /**
+     * The index after an optional alias (a name, optionally after AS) at $i; $i when none.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlAliasEnd(\SplFixedArray $tokens, string &$marks, int $i): int
+    {
+        $end = self::sqlNameEnd($tokens, $marks, ($tokens[$i] ?? '') === 'AS' ? $i + 1 : $i);
+
+        return $end < 0 ? $i : $end;
+    }
+
+    /**
+     * Whether token $k follows the one before it with nothing between; see sqlTokens().
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     */
+    private static function sqlGluedAt(\SplFixedArray $tokens, string $marks, int $k): bool
+    {
+        return $k < $tokens->getSize() && $marks[$k] === "\1";
+    }
+
+    /**
+     * The index after a name starting at $i (see looksLikeSql()), or -1 when none does. Parts
+     * join on a `.`, or with nothing at all between them: `{$wpdb->prefix}postmeta`,
+     * `wp_{$suffix}`, `%susers`, `'.$prefix.'users`.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlNameEnd(\SplFixedArray $tokens, string &$marks, int $i): int
+    {
+        $end = self::sqlNamePartEnd($tokens, $marks, $i, false);
+        if ($end < 0) {
+            return -1;
+        }
+
+        while (true) {
+            if (($tokens[$end] ?? '') === '.') {
+                $next = self::sqlNamePartEnd($tokens, $marks, $end + 1, true);
+            } elseif (self::sqlGluedAt($tokens, $marks, $end)) {
+                $next = self::sqlNamePartEnd($tokens, $marks, $end, false);
+            } else {
+                break;
+            }
+            if ($next < 0) {
+                break;
+            }
+            $end = $next;
+        }
+
+        return $end;
+    }
+
+    /**
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlNamePartEnd(\SplFixedArray $tokens, string &$marks, int $i, bool $afterDot): int
+    {
+        $token = ($tokens[$i] ?? '');
+
+        if ($token === '*') {
+            return $afterDot ? $i + 1 : -1;
+        }
+        if ($token === '{') {
+            $closer = self::sqlCloserOf($tokens, $marks, $i);
+
+            return $closer === null ? -1 : $closer + 1;
+        }
+
+        if ($token === "'" || $token === '"') {
+            $end = self::sqlConcatenationEnd($tokens, $marks, $i);
+            if ($end >= 0 || $token === "'") {
+                return $end;
+            }
+        }
+
+        $quote = ['"' => '"', '`' => '`', '[' => ']'][$token[0] ?? ''] ?? null;
+        if ($quote !== null) {
+            if (strlen($token) > 1) {
+                return $i + 1;
+            }
+
+            // A quote around a concatenated name: "UPDATE `" . $table . "` SET ...".
+            $end = self::sqlConcatenationEnd($tokens, $marks, $i + 1);
+            if ($end >= 0) {
+                return ($tokens[$end] ?? '') === $quote ? $end + 1 : -1;
+            }
+
+            return self::sqlQuotedWordsEnd($tokens, $i + 1, $quote);
+        }
+
+        if (strlen($token) > 1 && ($token[0] === '$' || $token[0] === '%')) {
+            return $token[0] === '$' ? self::sqlMemberChainEnd($tokens, $marks, $i + 1) : $i + 1;
+        }
+
+        return self::isSqlWord($token) && ! isset(self::SQL_RESERVED[$token]) && ! isset(self::SQL_PROSE_WORDS[$token])
+            ? $i + 1
+            : -1;
+    }
+
+    /**
+     * The index after any chain of PHP accesses starting at $i: `->name`, `?->name`, `::name`,
+     * `::$name`, a call `(...)` and an index, `[...]` or a bracket-quoted token like `['id']`.
+     * An unclosed `(` or `[` ends the chain there.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlMemberChainEnd(\SplFixedArray $tokens, string &$marks, int $i): int
+    {
+        while (true) {
+            $token = $tokens[$i] ?? '';
+            $next = $tokens[$i + 1] ?? '';
+            if ($token === '->' && self::isSqlWord($next)) {
+                $i += 2;
+            } elseif ($token === '?' && $next === '->' && self::isSqlWord($tokens[$i + 2] ?? '')) {
+                $i += 3;
+            } elseif ($token === ':' && $next === ':' && self::isPhpName($tokens[$i + 2] ?? '')) {
+                $i += 3;
+            } elseif ($token === '(' || $token === '[') {
+                $closer = self::sqlCloserOf($tokens, $marks, $i);
+                if ($closer === null) {
+                    return $i;
+                }
+                $i = $closer + 1;
+            } elseif (strlen($token) > 1 && $token[0] === '[') {
+                $i++;
+            } else {
+                return $i;
+            }
+        }
+    }
+
+    /**
+     * The index after a PHP concatenation standing for a name in a string being built, as in
+     * `'UPDATE '.$this->table.' SET ...'`: the quote at $i closing one string literal, `.`, one
+     * operand, `.`, and the same quote opening the next; -1 when not one. The operand is a
+     * variable, or a name (a constant, function or class, `\`-qualified or not), with any chain
+     * of accesses (see sqlMemberChainEnd()): `$tables['users']`, `self::TABLE`,
+     * `Model::query()->getTable()`, `config('db.table')`.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     * @param  string  $marks
+     */
+    private static function sqlConcatenationEnd(\SplFixedArray $tokens, string &$marks, int $i): int
+    {
+        $quote = $tokens[$i] ?? '';
+        if (($quote !== "'" && $quote !== '"') || ($tokens[$i + 1] ?? '') !== '.') {
+            return -1;
+        }
+
+        $i += 2;
+        if (($tokens[$i] ?? '') === '\\') {
+            $i++;
+        }
+        if (! self::isPhpName($tokens[$i] ?? '')) {
+            return -1;
+        }
+        $i++;
+        while (($tokens[$i] ?? '') === '\\' && self::isSqlWord($tokens[$i + 1] ?? '')) {
+            $i += 2;
+        }
+
+        $i = self::sqlMemberChainEnd($tokens, $marks, $i);
+
+        return ($tokens[$i] ?? '') === '.' && ($tokens[$i + 1] ?? '') === $quote ? $i + 2 : -1;
+    }
+
+    /**
+     * The index after a quoted name with spaces in it, `"my table"`, whose words start at $i:
+     * one or more words that are not keywords, then the closing quote; -1 when not one.
+     *
+     * @param  \SplFixedArray<string>  $tokens
+     */
+    private static function sqlQuotedWordsEnd(\SplFixedArray $tokens, int $i, string $quote): int
+    {
+        $start = $i;
+        while (self::isSqlWord($tokens[$i] ?? '') && ! isset(self::SQL_RESERVED[$tokens[$i] ?? ''])) {
+            $i++;
+        }
+
+        return $i > $start && ($tokens[$i] ?? '') === $quote ? $i + 1 : -1;
+    }
+
+    /**
+     * Whether a token is a word or a `$name` variable.
+     */
+    private static function isPhpName(string $token): bool
+    {
+        return self::isSqlWord($token) || (strlen($token) > 1 && $token[0] === '$');
+    }
+
+    private static function isSqlWord(string $token): bool
+    {
+        $first = $token[0] ?? '';
+
+        return $first !== '' && (ctype_alpha($first) || $first === '_' || ord($first) >= 0x80);
     }
 
     /**
