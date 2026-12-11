@@ -45,7 +45,11 @@ class MessageHelper
      * - a CSI: ESC [, parameter bytes, intermediate bytes, one final byte (colours,
      *   cursor and erase codes); without parameter bytes, a letter final follows the
      *   rule below for letters, since "\e[password" is a stray ESC before "[password",
-     *   except m and K (reset, erase line), which grep --color emits bare before a word;
+     *   except m and K (reset, erase line), which grep --color and git --color-words emit
+     *   bare before a word; those two are a stray ESC only as the first sequence of a run
+     *   at the start of a line, before a word that closes a bracket ("\e[mysql] connection
+     *   refused" is "[mysql] ..."), and a reset everywhere else, whatever comes before it
+     *   ("forge\e[mSecret]", "list[\e[31m-\e[mword]", "[\e[mlocal]");
      * - a string: OSC (ESC ]), DCS (ESC P), SOS (ESC X), PM (ESC ^) or APC (ESC _), up
      *   to BEL or ST (ESC \) on the same line (hyperlinks, window titles);
      * - a charset designation, ESC ( ) * or + then B (ASCII), A (UK) or 0 (line
@@ -61,10 +65,25 @@ class MessageHelper
      * character, ESC included, so a scan from one ESC stops at the next: however long
      * a sequence is, the scan stays linear (also without JIT).
      */
-    private const ESCAPE_SEQUENCE = '/(?:\x1B(?:\[(?:[\x30-\x3F]++[\x20-\x2F]*+[\x40-\x7E]'
-        .'|[\x20-\x2F]*+(?:[\x40\x5B-\x60\x7B-\x7E]|[mK]|[A-Za-z](?![A-Za-z0-9_])))'
-        .'|[\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\)'
-        .'|[()*+](?:0|[AB](?![A-Za-z0-9_]))|[78=>\\\\]|[cDEHMNZ](?![A-Za-z0-9_])))++/';
+    private const ESCAPE_SEQUENCE = '/'.self::FIRST_ESCAPE.'(?:\x1B(?:'.self::ESCAPE_CSI_START.'[mK]'.self::ESCAPE_SEQUENCE_END.'))*+/';
+
+    /** The first sequence of an ESCAPE_SEQUENCE run, without the pattern's delimiters. */
+    private const FIRST_ESCAPE = '\x1B(?:'.self::ESCAPE_CSI_START.'[mK](?:(?<=[^\r\n]\x1B\[[mK])|(?![A-Za-z0-9_]*+\]))'.self::ESCAPE_SEQUENCE_END.')';
+
+    /**
+     * One escape sequence, as the first of an ESCAPE_SEQUENCE run: for a caller that only
+     * asks whether a sequence starts somewhere, which a run would answer by reading on
+     * through every sequence after it, possibly to the end of the message.
+     */
+    private const SINGLE_ESCAPE = '/'.self::FIRST_ESCAPE.'/';
+
+    /** ESCAPE_SEQUENCE's alternatives after the ESC, up to a bare m or K final. */
+    private const ESCAPE_CSI_START = '\[(?:[\x30-\x3F]++[\x20-\x2F]*+[\x40-\x7E]'
+        .'|[\x20-\x2F]*+(?:[\x40\x5B-\x60\x7B-\x7E]|[A-Za-z](?![A-Za-z0-9_])|';
+
+    /** ESCAPE_SEQUENCE's alternatives after a bare m or K final. */
+    private const ESCAPE_SEQUENCE_END = '))|[\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\)'
+        .'|[()*+](?:0|[AB](?![A-Za-z0-9_]))|[78=>\\\\]|[cDEHMNZ](?![A-Za-z0-9_])';
 
     /** What a removed escape run may sit before and still leave nothing: punctuation that ends a value. */
     private const ESCAPE_RUN_CLOSER = ':=,;.!?)]}';
@@ -92,15 +111,40 @@ class MessageHelper
      */
     private const VALUE_ESCAPE_TAIL = '/\A\x1B(?:\[[\x30-\x3F]*+|[\]PX^_]\d*+)?\z/';
 
+    /**
+     * A closing tag that ends a value, as Symfony's console tags write one ("</error>"):
+     * a named tag followed by the end of the text or whitespace, after any further
+     * closing tags and colour codes ("</error></>", "</b>\e[0m"). A tag with anything
+     * else after it ("</a>.v7Ux9", "</b>2xyz") and the bare "</>" may be part of the value.
+     * (*NO_START_OPT) changes no match; with JIT it stops PCRE2 from scanning to the end
+     * of the message for the required '>' from every offset it is tried at.
+     */
+    private const CLOSING_TAG = '/(*NO_START_OPT)\G<\/[A-Za-z][\w-]*+>(?:<\/[A-Za-z]?[\w-]*+>|\x1B\[[\x30-\x3F]*+[\x20-\x2F]*+[\x40-\x7E])*+(?=\s|\z)/';
+
     /** A run of escape sequences that holds a string sequence (OSC, DCS, SOS, PM, APC), whose text a guard must still see. */
     private const STRING_SEQUENCE = '/\x1B[\]PX^_]/';
 
     /**
-     * The most distinct values the floor scrubs. A message holding more fails closed:
-     * scrubbing is a pass over the message per distinct value length, so an unbounded
-     * count would let one message cost quadratic time.
+     * The most distinct values the floor scrubs, each counted once as read without its
+     * escape sequences, so a coloured value counts as the same value uncoloured. A
+     * message holding more fails closed: scrubbing is a pass over the message per
+     * distinct value length, so an unbounded count would let one message cost
+     * quadratic time. For the same reason the values as written, which hold one value
+     * in each of its colourings, may number at most four times as many.
      */
     private const FLOOR_VALUE_CAP = 1000;
+
+    /** The text of a string sequence: its introducer and what follows up to the first control character. */
+    private const STRING_SEQUENCE_TEXT = '/\x1B[\]PX^_][^\x00-\x1F\x7F]*+/';
+
+
+    /**
+     * The length from which a part of a value that escapes set apart is scrubbed
+     * elsewhere on its own even when it holds letters only (see credentialParts()):
+     * 16, since an English word or identifier that long is rare, where shorter ones
+     * ("database", "localhost", "production") are what grep highlights.
+     */
+    private const CREDENTIAL_PART_LENGTH = 16;
 
     /** Characters of a "word" value, matched only as a whole word by the scrub. */
     private const WORD_CHARACTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_';
@@ -164,9 +208,23 @@ class MessageHelper
 
     private const KEY_AFTER_ESCAPE = '/\G(?:'.self::KEY_AND_SEPARATOR.'|["\']?(?:proxy-)?authorization["\']?[ \t]*+(?:=>|=|:(?!:))|(?:set-)?cookie[ \t]*+:)/i';
 
-    private const DOUBLE_QUOTED = '"(?:[^"\\\\\r\n]++|\\\\.)*+"';
+    private const DOUBLE_QUOTED = '"'.self::DOUBLE_QUOTED_TEXT.'"';
 
-    private const SINGLE_QUOTED = '\'(?:[^\'\\\\\r\n]++|\\\\.)*+\'';
+    private const SINGLE_QUOTED = '\''.self::SINGLE_QUOTED_TEXT.'\'';
+
+    /**
+     * The text of a quoted string, up to its closing quote: a backslash escapes the
+     * character after it, except the backslash of the ST (ESC \) that ends a string
+     * sequence opened in the text, such as an OSC 8 hyperlink ("\e]8;;url\e\\"), which
+     * is read whole, so the quote after it still closes the string. A stray ST is an
+     * ESC and an escaping backslash, as before.
+     */
+    private const DOUBLE_QUOTED_TEXT = '(?:[^"\\\\\r\n\x1B]++|'.self::QUOTED_STRING_SEQUENCE.'|\x1B|\\\\.)*+';
+
+    private const SINGLE_QUOTED_TEXT = '(?:[^\'\\\\\r\n\x1B]++|'.self::QUOTED_STRING_SEQUENCE.'|\x1B|\\\\.)*+';
+
+    /** A string sequence (OSC, DCS, SOS, PM, APC) up to its BEL or ST, as ESCAPE_SEQUENCE reads one. */
+    private const QUOTED_STRING_SEQUENCE = '\x1B[\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\)';
 
     /** Laravel validation rules and casts. Not "password": Sail's real default DB_PASSWORD is "password". */
     private const LARAVEL_RULE = '(?:required|nullable|sometimes|string|confirmed|hashed|encrypted|bail|filled|present'
@@ -191,8 +249,9 @@ class MessageHelper
      * (string literals inside a call, except a hash algorithm's name as the first
      * argument of a hash function, HASH_ALGORITHM), dump (var_dump's string(N) "..."),
      * quoted (one quoted string, or a run of concatenated ones), escaped (a JSON-escaped
-     * string), list, object, plain. Longer dump values are kept only in a dump's own
-     * form (DUMP_VALUE).
+     * string), list (whose '[' after an ESC opens a colour code, not a nested list:
+     * "[\e[31mhunter2\e[0m]"), object, plain. Longer dump values are kept only in a
+     * dump's own form (DUMP_VALUE).
      */
     private const KEYED_VALUE = '/\G(?:(?<keep>(?:null|true|false|none|undefined|~|\?|:\w++'
         .'|bool\((?:true|false)\)|int\([01]\)|array\(\d++\)|float\(-?\d{1,3}+(?:\.\d{1,3}+)?\)'
@@ -201,11 +260,11 @@ class MessageHelper
         .'|[a-z_\\\\][\w\\\\]*+(?:::\w++)?[ \t]*+\([ \t]*+[$)]'
         .'|(?-i:[A-Z][A-Za-z]*+::[a-z][A-Za-z]*+)[ \t]*+\([ \t]*+\d{1,3}+[ \t]*+\))'
         .'|(?<call>[a-z_\\\\][\w\\\\]*+(?:::\w++)?[ \t]*+\([ \t]*+(?=["\'])[^)\r\n]*+\)?)'
-        .'|(?<dump>string\(\d++\)[ \t]*+)(?<dumped>"(?:[^"\\\\\r\n]++|\\\\.)*+"?)'
-        .'|(?<quoted>(?:"(?:[^"\\\\\r\n]++|\\\\.)*+"?|\'(?:[^\'\\\\\r\n]++|\\\\.)*+\'?)'
+        .'|(?<dump>string\(\d++\)[ \t]*+)(?<dumped>"'.self::DOUBLE_QUOTED_TEXT.'"?)'
+        .'|(?<quoted>(?:"'.self::DOUBLE_QUOTED_TEXT.'"?|\''.self::SINGLE_QUOTED_TEXT.'\'?)'
         .'(?:[ \t]*+\.[ \t]*+(?:'.self::DOUBLE_QUOTED.'|'.self::SINGLE_QUOTED.'))*+)'
         .'|(?<escaped>\\\\"(?:[^"\\\\\r\n]++|\\\\(?!")[^\r\n])*+(?:\\\\")?)'
-        .'|(?<list>[\[(][^\[\]()\r\n]*+[\])]?)'
+        .'|(?<list>[\[(](?:[^\[\]()\r\n\x1B]++|\x1B\[?+)*+[\])]?)'
         .'|(?<object>\{[^{}\r\n]*+\}?)'
         .'|(?<plain>[^\s&;,)\]]))/Ai';
 
@@ -243,8 +302,9 @@ class MessageHelper
      * expression is kept (see redactDefaultLiterals()), so "?? 'hunter2xyz'" does not
      * show the literal. It is kept only when it reads as code (see isCodeVariable()),
      * since a password may start with '$'. Names have no digits.
+     * (*NO_START_OPT) changes no match; see CLOSING_TAG.
      */
-    private const VARIABLE_VALUE = '/\G(?:[a-z_\\\\][\w\\\\]*+::)?\$[a-z_]++'
+    private const VARIABLE_VALUE = '/(*NO_START_OPT)\G(?:[a-z_\\\\][\w\\\\]*+::)?\$[a-z_]++'
         .'(?:\??->(?:(?:input|get|post|query|string|str|integer|boolean|float|date|header|cookie|old|json|session|server'
         .'|validated|safe|route)\((?:\'[a-z_.]++\'|"[a-z_.]++")(?:[ \t]*+,[ \t]*+'.self::VARIABLE_DEFAULT.')?+\)|[a-z_]++(?:\(\))?+)'
         .'|\[(?:\'[a-z_]++\'|"[a-z_]++"|\d++)\])*+'
@@ -267,8 +327,9 @@ class MessageHelper
      * (password_hash('md5', ...), crypt('sha512', ...)), which may be the password
      * itself. Read at a value's start, and by the floor at a value it captured
      * (isKeptFloorValue()), which ends at the ','.
+     * (*NO_START_OPT) changes no match; see CLOSING_TAG.
      */
-    private const HASH_ALGORITHM = '/\G\\\\?+(?:hash|hash_hmac|hash_file|hash_hmac_file|hash_init|hash_pbkdf2|hash_hkdf)[ \t]*+\([ \t]*+(["\'])(?:md5|sha1|sha(?:224|256|384|512)(?:\/(?:224|256))?+|sha3-(?:224|256|384|512)'
+    private const HASH_ALGORITHM = '/(*NO_START_OPT)\G\\\\?+(?:hash|hash_hmac|hash_file|hash_hmac_file|hash_init|hash_pbkdf2|hash_hkdf)[ \t]*+\([ \t]*+(["\'])(?:md5|sha1|sha(?:224|256|384|512)(?:\/(?:224|256))?+|sha3-(?:224|256|384|512)'
         .'|crc32[bc]?+|xxh(?:32|64|3|128)|ripemd(?:128|160|256|320)|whirlpool|fnv1a?(?:32|64)|bcrypt|argon2id?+)\1(?=[ \t]*+,)/Ai';
 
     /**
@@ -305,8 +366,9 @@ class MessageHelper
      * ending in _ACCESS_KEY, _API_KEY or _KEY_ID, as the whole value. Those are names
      * of a key, where a value made of words (CHANGE_ME_SECRET, MY_SECRET_PASSWORD,
      * SUPER_SECRET) may be the secret itself, so it is still redacted.
+     * (*NO_START_OPT) changes no match; see CLOSING_TAG.
      */
-    private const COLON_SYMBOL_NAME = '/\G(?-i:[A-Z]++(?:_[A-Z]++)++)(?<=_ACCESS_KEY|_API_KEY|_KEY_ID)(?=[\s,;)\]}"\']|\z)/A';
+    private const COLON_SYMBOL_NAME = '/(*NO_START_OPT)\G(?-i:[A-Z]++(?:_[A-Z]++)++)(?<=_ACCESS_KEY|_API_KEY|_KEY_ID)(?=[\s,;)\]}"\']|\z)/A';
 
     /**
      * A value that reads as a message ({"token":"The token has expired."}): a
@@ -338,8 +400,11 @@ class MessageHelper
 
     private const PHRASE_WORDS = '(?:[A-Z]?[a-z]++|[A-Z]{2,5}+)(?:[ \t]++(?:[A-Z]?[a-z]++|[A-Z]{2,5}+)){0,3}+';
 
-    /** var_dump's "string(N) " before a quoted value, which the status-phrase guard reads past. */
-    private const DUMP_STRING_PREFIX = '/\Gstring\(\d++\)[ \t]*+/A';
+    /**
+     * var_dump's "string(N) " before a quoted value, which the status-phrase guard reads
+     * past. (*NO_START_OPT) changes no match; see CLOSING_TAG.
+     */
+    private const DUMP_STRING_PREFIX = '/(*NO_START_OPT)\Gstring\(\d++\)[ \t]*+/A';
 
     /** A whole word that is a STATUS_WORD, in any case. */
     private const STATUS_WORD_WHOLE = '/\A'.self::STATUS_WORD.'\z/i';
@@ -361,8 +426,9 @@ class MessageHelper
      * login is hunter."), and any other value of more than one sentence is redacted, as
      * the previous release did, since a later sentence may give the password ("The
      * password has expired. Use sunshine instead.").
+     * (*NO_START_OPT) changes no match; see CLOSING_TAG.
      */
-    private const LARAVEL_AUTH_MESSAGE = '/\G(\\\\?["\'])(?:These credentials do not match our records\.'
+    private const LARAVEL_AUTH_MESSAGE = '/(*NO_START_OPT)\G(\\\\?["\'])(?:These credentials do not match our records\.'
         .'|Too many login attempts\. Please try again in \d{1,5}+ seconds\.'
         .'|The given password has appeared in a data leak\. Please choose a different password\.)\1(?![ \t]*+\.)/A';
 
@@ -390,8 +456,9 @@ class MessageHelper
      * A quoted value that is exactly one of Laravel's own translation keys for a
      * password or token ("validation.required", "auth.failed", "passwords.token"),
      * closed by the same quote and followed by the end of the value.
+     * (*NO_START_OPT) changes no match; see CLOSING_TAG.
      */
-    private const TRANSLATION_KEY_VALUE = '/\G(\\\\?["\'])(?:validation\.(?:required|confirmed|current_password|password|string|min|max'
+    private const TRANSLATION_KEY_VALUE = '/(*NO_START_OPT)\G(\\\\?["\'])(?:validation\.(?:required|confirmed|current_password|password|string|min|max'
         .'|size|between|regex|same|different|alpha|alpha_num|alpha_dash|ascii|email|filled|present|accepted|lowercase|uppercase)'
         .'(?:\.(?:string|numeric|array|file|letters|mixed|numbers|symbols|uncompromised))?+'
         .'|auth\.(?:failed|password|throttle)|passwords\.(?:reset|sent|throttled|token|user))\1(?=[ \t]*+(?:[,;)\]}]|\z))/A';
@@ -575,7 +642,7 @@ class MessageHelper
      * such as null. A value that starts with "***" is left out: it came from a marker
      * already in the original ("Bearer ***'"), and would eat the character after a
      * marker the first pass made. The list is deduplicated and not capped again: the
-     * cap applies to each capture, so it holds at most four times as many values.
+     * cap applies to each capture, so it holds a bounded multiple of the cap.
      * Returns null when the escape pattern fails to run.
      *
      * @param list<string> $values
@@ -658,9 +725,14 @@ class MessageHelper
 
             // Bearer tokens: "Bearer <token>", with master's stop set. A token already
             // redacted by the Authorization rule is left alone, so its quote survives.
-            // (*NO_START_OPT) changes no match; without JIT it keeps a long run of
-            // "bearer " linear (see PREVIOUS_RELEASE_PATTERNS).
-            '/(*NO_START_OPT)\b(bearer)[ \t]++(?!\*\*\*)[^\s&;,)\]]++/i' => static fn (array $match): string => $match[1].' ***',
+            // The token stops before a string sequence that ends it ("abc\e]8;;\e\\"),
+            // which is not part of it and would show its rest once cut; a string sequence
+            // or a CSI inside it is read whole, so its ';' does not end the token, and a
+            // stray ESC is part of it unless a complete string sequence starts there.
+            // (*NO_START_OPT) changes
+            // no match; without JIT it keeps a long run of "bearer " linear (see
+            // PREVIOUS_RELEASE_PATTERNS).
+            '/(*NO_START_OPT)\b(bearer)[ \t]++(?!\*\*\*)(?:[^\s&;,)\]\x1B]++|\x1B(?:\[[\x30-\x3F]*+[\x20-\x2F]*+[\x40-\x7E]|[\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\))(?=[^\s&;,)\]])|\x1B(?![\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\)))++/i' => static fn (array $match): string => $match[1].' ***',
 
             // Basic credentials: "Basic <base64>", when it decodes to "user:password".
             '~\b((?i:basic))[ \t]++([A-Za-z0-9+/]{8,}+={0,2}+)(?![\w+/=])~'
@@ -782,13 +854,19 @@ class MessageHelper
         $before = $offset === 0 ? '' : $message[$offset - 1];
         $after = substr($message, $offset + strlen($run), 1);
 
-        // A quote opens a string at the start, after whitespace, or after punctuation
-        // that comes before a value; after anything else it may close one ('x'\e[1mkey).
-        $opening = $before !== '' && str_contains(self::ESCAPE_RUN_OPENER, $before)
-            && ($offset === 1 || self::isEscapeRunEdge($message[$offset - 2]) || str_contains(':=>,[{(', $message[$offset - 2]));
+        return self::isEscapeRunEdge($before) || self::isEscapeRunEdge($after) || ($offset > 0 && self::opensString($message, $offset - 1))
+            || str_contains(':=>', $before) || str_contains(self::ESCAPE_RUN_CLOSER, $after) ? '' : "\x1B";
+    }
 
-        return self::isEscapeRunEdge($before) || self::isEscapeRunEdge($after) || $opening || str_contains(':=>', $before)
-            || str_contains(self::ESCAPE_RUN_CLOSER, $after) ? '' : "\x1B";
+    /**
+     * Whether the character at $at is a quote that opens a string: one at the start,
+     * after whitespace, or after punctuation that comes before a value; after anything
+     * else it may close one ('x'\e[1mkey).
+     */
+    private static function opensString(string $message, int $at): bool
+    {
+        return str_contains(self::ESCAPE_RUN_OPENER, $message[$at])
+            && ($at === 0 || self::isEscapeRunEdge($message[$at - 1]) || str_contains(':=>,[{(', $message[$at - 1]));
     }
 
     /**
@@ -812,13 +890,15 @@ class MessageHelper
      * the values isKeptFloorValue() reads, where they were captured, as prose or code.
      *
      * Returns null, so the message fails closed, when a pattern fails to run or when
-     * the message holds more than FLOOR_VALUE_CAP distinct values.
+     * the message holds more values than FLOOR_VALUE_CAP allows.
      *
      * @return list<string>|null
      */
     private static function previousReleaseValues(string $message): ?array
     {
         $values = [];
+        $distinct = [];
+        $sequences = self::stringSequences($message);
 
         foreach (self::PREVIOUS_RELEASE_PATTERNS as [$pattern, $group]) {
             if (preg_match_all($pattern, $message, $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE) === false) {
@@ -839,7 +919,7 @@ class MessageHelper
 
                 // A capture that runs on through an escape into the next key
                 // ("abc\e[39m\e[33mtoken=x") ends before it, as a plain value does.
-                $read = self::plainValueLength($message, $at, '');
+                $read = self::plainValueLength($message, $at, '', $sequences, strlen($value));
                 $value = $read < strlen($value) && $read >= 4 ? substr($value, 0, $read) : $value;
 
                 // A value that ends inside an escape sequence is taken without it
@@ -848,19 +928,22 @@ class MessageHelper
                 $text = substr($value, 0, self::valueEnd($message, $at, $at + strlen($value)) - $at);
                 $value = $text === $value || strlen($text) >= 4 ? $text : '';
 
-                $past = $skip === 0 ? '' : substr($message, $at + $skip, strcspn($message, "\x1B \t\n\r\v\f&;,)]", $at + $skip));
+                // Past them, the value is read as a plain value is, through the sequences
+                // inside it ("\e[01;31m\e[Kforge\e[m\e[K123": forge123, not forge).
+                $past = $skip === 0 ? '' : substr($message, $at + $skip, self::plainValueLength($message, $at + $skip, '', $sequences));
 
-                if (strlen($past) >= 4 && ! in_array(strtolower($past), self::FLOOR_KEEP_WORDS, true)) {
-                    $values[$past] = $past;
-                }
-
-                if (strlen($value) >= 4 && ! in_array(strtolower($value), self::FLOOR_KEEP_WORDS, true) && ! $kept) {
-                    $values[$value] = $value;
+                foreach ([$past, $kept ? '' : $value] as $taken) {
+                    if (strlen($taken) >= 4 && ! in_array(strtolower($taken), self::FLOOR_KEEP_WORDS, true)) {
+                        $values[$taken] = $taken;
+                        // The cap counts each value once, as read without its escapes,
+                        // so a coloured value counts as the same value uncoloured.
+                        $distinct[str_replace("\x1B", '', self::separatedValue($taken, true))] = true;
+                    }
                 }
             }
         }
 
-        return count($values) > self::FLOOR_VALUE_CAP ? null : array_values($values);
+        return count($distinct) > self::FLOOR_VALUE_CAP || count($values) > 4 * self::FLOOR_VALUE_CAP ? null : array_values($values);
     }
 
     /**
@@ -923,43 +1006,70 @@ class MessageHelper
     {
         $words = [];
         $splitValues = [];
+        $innerSplitValues = [];
         $others = [];
         $ordinary = [];
 
         foreach ($values as $value) {
-            // An ordinary word is judged as read, without escapes and the punctuation
-            // after it ("invalid\e[0m." is invalid).
-            $read = str_contains($value, "\x1B") ? rtrim(self::removeEscapes($value) ?? $value, ':.,!?') : $value;
+            // The value as a reader sees it: without its escape sequences, and without
+            // the ESCs left where they parted two words ("my\e[0m\e[1m\e[31mdatabase\e[0mpass"
+            // and "my\x1Bdatabase\x1Bpass" read mydatabasepass).
+            $escaped = str_contains($value, "\x1B");
+            $ownValue = $piecesOf === null || isset($piecesOf[$value]);
+            $separated = $escaped ? self::separatedValue($value, $piecesOf === null || ! $ownValue) : $value;
+            $read = str_replace("\x1B", '', $separated);
 
-            if (in_array($read, self::FLOOR_ORDINARY_WORDS, true)) {
-                $ordinary[$read] = true;
-            } elseif (strspn($value, self::WORD_CHARACTERS) === strlen($value)) {
+            // An ordinary word is judged as read, without the punctuation after it
+            // ("invalid\e[0m." and "invalid." are invalid). Its value is scrubbed after its
+            // key as captured, and as read.
+            if (in_array(rtrim($read, ':.,!?'), self::FLOOR_ORDINARY_WORDS, true)) {
+                $ordinary[$value] = true;
+                $ordinary[rtrim($read, ':.,!?')] = true;
+
+                continue;
+            }
+
+            // In the second pass a copy split by ESCs ("Zq\x1B8Wv7Ux", "my\x1Bdatabase") is
+            // scrubbed where it reads as one of the value's words (see scrubSplitCopies());
+            // for a value the first pass knew, only where an ESC splits a word or the run
+            // looks like a credential, not where a highlight of a word ends ("forge\x1B@host").
+            $split = $piecesOf !== null ? preg_split('/[^A-Za-z0-9_]++/', $read, -1, PREG_SPLIT_NO_EMPTY) ?: [] : [];
+            $splitValues = $ownValue ? [...$splitValues, ...$split] : $splitValues;
+            $innerSplitValues = $ownValue ? $innerSplitValues : [...$innerSplitValues, ...$split];
+
+            if (strspn($value, self::WORD_CHARACTERS) === strlen($value)) {
                 $words[$value] = true;
             } else {
                 $intact = str_contains($message, $value);
                 $others += $intact ? [$value => '***'] : [];
                 // An escape sequence splits a value into words a reader sees apart, and
-                // a copy elsewhere may hold only some of them, so those are scrubbed too.
-                // A value the second pass took from the message without its escapes has
-                // only separator ESCs left: its pieces are those of the value read whole
-                // ("my\e[01;31m\e[Kdatabase\e[m\e[Kpass" is mydatabasepass, not database),
-                // and a copy split by ESCs ("Zq\x1B8Wv7Ux") where it reads as that value, not
-                // where the same word is highlighted elsewhere (see scrubSplitCopies()).
-                $withPieces = ($piecesOf === null || isset($piecesOf[$value])) && (! $intact || str_contains($value, "\x1B"));
-                $words += $withPieces ? self::wordPieces($piecesOf === null ? $value : str_replace("\x1B", '', $value)) : [];
-                $splitValues = $withPieces && $piecesOf !== null && str_contains($value, "\x1B")
-                    ? [...$splitValues, ...(preg_split('/[^A-Za-z0-9_]++/', str_replace("\x1B", '', $value), -1, PREG_SPLIT_NO_EMPTY) ?: [])] : $splitValues;
+                // a copy elsewhere may hold only some of them. Its pieces are those of
+                // the value as read, not the parameters of its sequences ("31mdatabase"),
+                // and those of each part an escape parts off that looks like a credential
+                // (credentialParts()), not a highlighted word alone (database, forge),
+                // which other lines may show. The second pass scrubs the pieces of a value
+                // with escapes the first pass knew again: there, a copy glued to an escape
+                // sequence's final letter ("\e[KQKtvqK5zc") was not a word of its own.
+                // The parts are scrubbed only in the second pass, which every value with an
+                // escape gets, after its split copies: scrubbed in the first, a part would
+                // break a copy split elsewhere ("QNkidJ6T\x1BevhDbL") into what no longer
+                // reads as the value.
+                $words += ($ownValue && ! $intact) || $escaped ? self::wordPieces($read) + ($piecesOf === null ? [] : self::wordPieces(self::credentialParts($separated))) : [];
             }
         }
 
         $message = strtr($message, $others);
 
-        $message = $words === [] ? $message : preg_replace_callback(
+        // Split copies first, so that a word piece scrubbed inside one ("QcnBdFaCA\x1BL798r")
+        // does not leave the rest of the copy no longer reading as the value.
+        $message = $splitValues === [] ? $message : self::scrubSplitCopies($message, array_values(array_unique($splitValues)), false);
+        $message = $message === null || $innerSplitValues === [] ? $message : self::scrubSplitCopies($message, array_values(array_unique($innerSplitValues)), true);
+
+        $message = $message === null || $words === [] ? $message : preg_replace_callback(
             '/[A-Za-z0-9_]++/',
             static fn (array $match): string => isset($words[$match[0]]) ? '***' : $match[0],
             $message
         );
-        $message = $message === null || $splitValues === [] ? $message : self::scrubSplitCopies($message, array_values(array_unique($splitValues)));
 
         return $message === null || $ordinary === [] ? $message : self::scrubAfterPreviousReleaseKeys($message, $ordinary);
     }
@@ -971,49 +1081,86 @@ class MessageHelper
      * its end. A word highlighted elsewhere
      * ("laravel_\x1Bdatabase\x1B") is not such a run, so it is kept. A run starts only
      * where a word does, so a long word is not scanned again from each of its bytes; the
-     * values are looked up by their whole text and by their first and last 4 bytes, so
-     * a run is compared only with the values that share them. Returns null when the
-     * pattern fails to run.
+     * values are looked up by their whole text, and in a sorted list of them and one of
+     * them reversed by a binary search, so a run is compared with a few values only,
+     * however many share its first or last bytes. Returns null when the pattern fails
+     * to run. With $inside, only a run whose ESCs split a word counts, or one that
+     * looks like a credential (looksLikeCredential()), not a word that only starts or
+     * ends with an ESC ("forge\x1B@host").
      *
      * @param list<string> $values
      */
-    private static function scrubSplitCopies(string $message, array $values): ?string
+    private static function scrubSplitCopies(string $message, array $values, bool $inside): ?string
     {
-        $whole = [];
-        $starts = [];
-        $ends = [];
-
-        foreach ($values as $value) {
-            $whole[$value] = true;
-            $starts[substr($value, 0, 4)][] = $value;
-            $ends[substr($value, -4)][] = $value;
-        }
+        $whole = array_fill_keys($values, true);
+        $starts = $values;
+        $ends = array_map('strrev', $values);
+        sort($starts, SORT_STRING);
+        sort($ends, SORT_STRING);
 
         return preg_replace_callback(
             '/(?<![A-Za-z0-9_])[A-Za-z0-9_]*+(?:\x1B[A-Za-z0-9_]*+)++/',
-            static function (array $match) use ($whole, $starts, $ends): string {
+            static function (array $match) use ($whole, $starts, $ends, $inside): string {
                 $read = str_replace("\x1B", '', $match[0]);
+                $split = ! $inside || preg_match('/[A-Za-z0-9_]\x1B++[A-Za-z0-9_]/', $match[0]) === 1 || self::looksLikeCredential($read);
 
-                if (isset($whole[$read])) {
-                    return '***';
-                }
-
-                foreach (strlen($read) >= 4 ? $starts[substr($read, 0, 4)] ?? [] : [] as $value) {
-                    if (str_starts_with($value, $read)) {
-                        return '***';
-                    }
-                }
-
-                foreach (strlen($read) >= 4 ? $ends[substr($read, -4)] ?? [] : [] as $value) {
-                    if (str_ends_with($value, $read)) {
-                        return '***';
-                    }
-                }
-
-                return $match[0];
+                return $split && (isset($whole[$read]) || (strlen($read) >= 4 && (self::startsAny($starts, $read) || self::startsAny($ends, strrev($read)))))
+                    ? '***' : $match[0];
             },
             $message
         );
+    }
+
+    /**
+     * A value with each run of escape sequences replaced by a single ESC, so that
+     * removing the ESCs then gives the value as a reader sees it, and splitting at them
+     * gives the parts the escapes set apart. Only a value captured on the message as
+     * given ($raw) holds sequences: one the second pass took from the message without
+     * its escapes holds only the ESCs left between words, and an ESC there and the
+     * character after it ("Zq8Wv\x1B7Ux") are no sequence.
+     */
+    private static function separatedValue(string $value, bool $raw): string
+    {
+        return $raw ? preg_replace(self::ESCAPE_SEQUENCE, "\x1B", $value) ?? $value : $value;
+    }
+
+    /**
+     * The parts of a separated value (separatedValue()) that look like a credential
+     * (looksLikeCredential()), joined by spaces. A highlighted word alone ("forge" of
+     * "forge\e[1m123", "database") is not one: grep highlights such words in other
+     * lines too, which must stay readable.
+     */
+    private static function credentialParts(string $separated): string
+    {
+        return implode(' ', array_filter(explode("\x1B", $separated), self::looksLikeCredential(...)));
+    }
+
+    /**
+     * Whether a part of a value looks like a credential: it mixes letters and digits
+     * ("abcd1234", "abcd-1234"), or it runs to CREDENTIAL_PART_LENGTH characters.
+     */
+    private static function looksLikeCredential(string $part): bool
+    {
+        return strlen($part) >= self::CREDENTIAL_PART_LENGTH || (strpbrk($part, '0123456789') !== false && preg_match('/[A-Za-z]/', $part) === 1);
+    }
+
+    /**
+     * Whether a value in $sorted (sorted as strings) starts with $prefix. Those values
+     * sort together, from the first value not below $prefix, so one binary search finds
+     * whether there is any.
+     *
+     * @param list<string> $sorted
+     */
+    private static function startsAny(array $sorted, string $prefix): bool
+    {
+        [$low, $high] = [0, count($sorted)];
+
+        while ($low < $high) {
+            $middle = intdiv($low + $high, 2);
+            [$low, $high] = strcmp($sorted[$middle], $prefix) < 0 ? [$middle + 1, $high] : [$low, $middle];
+        }
+
+        return isset($sorted[$low]) && str_starts_with($sorted[$low], $prefix);
     }
 
     /**
@@ -1094,6 +1241,7 @@ class MessageHelper
         [$view, $runs] = $guarded ?? ['', []];
         $failed = $guarded === null;
         $found = 0;
+        $sequences = self::stringSequences($message);
 
         // One candidate at a time: the search resumes after the separator, or after a
         // redacted value, so the text inside a redacted value is never searched again.
@@ -1103,7 +1251,13 @@ class MessageHelper
             [$open, $key, $close, $sep] = [$candidate['open'][0], $candidate['key'][0], $candidate['close'][0], $candidate['sep'][0]];
             $names = self::namesSecret($message, $start, $open, $key, $close, $sep);
             $viewStart = self::viewOffset($runs, $nextRun, $valueStart);
-            $redaction = $names === true ? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart) : null;
+            // A key that an escape run parts from the quote opening its string
+            // ({"message":"\e[1mtoken=x"}, where the key starts in the run's "1m") is
+            // read as inside that string, so its value stops at the closing quote.
+            $run = $runs[$nextRun - 1] ?? null;
+            $open = $open === '' && $close === '' && $run !== null && $run[0] > 0 && $run[0] < $start && $run[1] >= $start
+                && self::opensString($message, $run[0] - 1) ? $message[$run[0] - 1] : $open;
+            $redaction = $names === true ? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart, $sequences) : null;
             $failed = $names === null || $redaction === false;
 
             if (is_array($redaction)) {
@@ -1170,9 +1324,11 @@ class MessageHelper
      * guardView() gives it, at $viewOffset, so an escape sequence in a sentence does
      * not make it a value; the value itself is matched in the message.
      *
+     * @param array{list<int>, list<int>} $sequences stringSequences() of the message
+     *
      * @return array{int, string}|false|null
      */
-    private static function redactKeyedValue(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start, string $view, int $viewOffset): array|false|null
+    private static function redactKeyedValue(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start, string $view, int $viewOffset, array $sequences): array|false|null
     {
         // Each check below fails closed: a pattern that fails to run reads as "not
         // prose" or "not a rule", so the value goes on to be redacted.
@@ -1212,7 +1368,7 @@ class MessageHelper
         // "=>\e[39m \e[32m'x'") are passed over, so the value is read, not their first
         // bytes; they are kept in front of the replacement and removed later.
         $skip = self::escapePrefixLength($message, $offset);
-        $redaction = self::redactValueAt($message, $offset + $skip, $open, $key, $close, $sep, $start);
+        $redaction = self::redactValueAt($message, $offset + $skip, $open, $key, $close, $sep, $start, $sequences);
 
         return is_array($redaction) ? [$skip + $redaction[0], substr($message, $offset, $skip).$redaction[1]] : $redaction;
     }
@@ -1237,9 +1393,11 @@ class MessageHelper
      * Redact the value itself, at $offset, once redactKeyedValue() has found it is not
      * prose: the same return as redactKeyedValue().
      *
+     * @param array{list<int>, list<int>} $sequences stringSequences() of the message
+     *
      * @return array{int, string}|false|null
      */
-    private static function redactValueAt(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start): array|false|null
+    private static function redactValueAt(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start, array $sequences): array|false|null
     {
         // A variable expression that reads as code ($this->apiKey, $token), with any
         // quoted default or fallback in it redacted.
@@ -1309,7 +1467,7 @@ class MessageHelper
         // JSON-escaped one (\"token: abc\"), or a brace ({password: x}) it stops at what
         // closes that structure.
         $stop = $open !== '' && $close === '' ? (str_starts_with($open, '\\') ? $open : substr($open, -1)) : (substr($message, max(0, $start - 1), min(1, $start)) === '{' ? '}' : '');
-        $length = self::plainValueLength($message, $offset, $stop);
+        $length = self::plainValueLength($message, $offset, $stop, $sequences);
 
         return $length === 0 ? null : [$length, '***'];
     }
@@ -1324,17 +1482,41 @@ class MessageHelper
      * separator can read as one), and before a sequence that
      * holds such a character and ends the value ("abc\e]8;;\e\\" at the end) or that a key
      * word follows, separator or not ("abc\e[1;31m\"token\"\e[22m: x"), as the value once
-     * stopped inside it. A sequence at the end then stays whole to be removed later. A stray ESC is part of the value. Each byte is read
-     * once, so a run of many values stays linear.
+     * stopped inside it. It also stops before a BEL or an ST that ends the string
+     * sequence a value in a hyperlink's URL sits in, and before a whole closing tag
+     * ("</error>", CLOSING_TAG), also after a sequence or a stray ESC. A sequence at the end then stays whole to be removed later. A stray ESC is part of the value. Each byte is read
+     * once, so a run of many values stays linear. With $limit, it reads at most that
+     * many bytes and answers $limit when the value runs on: a caller that only asks
+     * whether the value ends within a capture then never reads past it.
+     *
+     * @param array{list<int>, list<int>} $sequences stringSequences() of the message
      */
-    private static function plainValueLength(string $message, int $offset, string $stop): int
+    private static function plainValueLength(string $message, int $offset, string $stop, array $sequences, int $limit = PHP_INT_MAX): int
     {
         // A two-byte $stop (an escaped quote, \") stops the value only whole.
         $stops = " \t\n\r\v\f&;,)]".substr($stop, 0, 1);
         $at = $offset;
+        $end = min(strlen($message), $offset + min($limit, strlen($message)));
 
         while (true) {
-            $at += strcspn($message, "\x1B".$stops, $at);
+            $at += strcspn($message, "\x1B\x07<".$stops, $at, max(0, $end - $at));
+
+            if ($at >= $end) {
+                return min($at, $end) - $offset;
+            }
+
+            // A BEL ends the string sequence the value sits in ("\e]8;;https://x/?token=abc\x07"),
+            // and a closing tag a value that a console tag opened ("<error>pass=x</error>");
+            // anywhere else either is part of the value.
+            if (in_array($message[$at], ["\x07", '<'], true)) {
+                if ($at > $offset && ($message[$at] === '<' ? preg_match(self::CLOSING_TAG, $message, $unused, 0, $at) === 1 : self::insideStringSequence($sequences, $offset, $at))) {
+                    return $at - $offset;
+                }
+
+                $at++;
+
+                continue;
+            }
 
             if (strlen($stop) > 1 && substr($message, $at, 1) === $stop[0] && substr($message, $at, strlen($stop)) !== $stop) {
                 $at++;
@@ -1346,6 +1528,13 @@ class MessageHelper
                 return $at - $offset;
             }
 
+            // An ST ends the string sequence the value sits in ("\e]8;;https://x/?token=abc\e\\").
+            // Checked before the run is matched: from an ST the run may chain through every
+            // sequence after it ("\ePtoken=ab\e\\\ePtoken=ab\e\\..."), to the end of the message.
+            if ($at > $offset && substr($message, $at, 2) === "\x1B\\" && self::insideStringSequence($sequences, $offset, $at)) {
+                return $at - $offset;
+            }
+
             $length = preg_match(self::ESCAPE_SEQUENCE.'A', $message, $run, 0, $at) === 1 ? strlen($run[0]) : 1;
             $after = substr($message, $at + $length, 1);
             $keyWord = preg_match(self::KEY_WORD_AFTER_ESCAPE, $message, $word, 0, $at + $length) === 1;
@@ -1354,13 +1543,63 @@ class MessageHelper
             $holdsStop = strpbrk($run[0] ?? '', $stops) !== false;
             $endsValue = $holdsStop && ($after === '' || ($after !== "\x1B" && self::isEscapeRunEdge($after)) || strpbrk($after, $stops) !== false
                 || $keyWord);
+            // A whole closing tag after a sequence or a lone ESC ("abc\e[39;49m</error>")
+            // ends a value that a console tag opened. Not after a two-byte sequence, which
+            // in text without its escapes may be an ESC left between two words and the
+            // letter after it ("vzD\x1BE</error>").
+            $closes = $length !== 2 && preg_match(self::CLOSING_TAG, $message, $unused, 0, $at + $length) === 1;
 
-            if ($length > 1 && $at > $offset && ($keyFollows || $endsValue)) {
+            if ($at > $offset && ($closes || ($length > 1 && ($keyFollows || $endsValue)))) {
                 return $at - $offset;
             }
 
             $at += $length;
         }
+    }
+
+    /**
+     * Where each string sequence (OSC, DCS, SOS, PM, APC) of $message starts, and where
+     * its text, which runs from its introducer to the first control character, ends.
+     * Found once per message by the caller and handed to insideStringSequence(), so
+     * every value read in the message is looked up in the same list. None when the
+     * message holds no ESC, or when the pattern fails to run (then no value is cut at
+     * a BEL or an ST, and it is redacted the longer for it).
+     *
+     * @return array{list<int>, list<int>}
+     */
+    private static function stringSequences(string $message): array
+    {
+        $sequences = [[], []];
+
+        if (str_contains($message, "\x1B") && preg_match_all(self::STRING_SEQUENCE_TEXT, $message, $matches, PREG_OFFSET_CAPTURE) > 0) {
+            foreach ($matches[0] as [$text, $start]) {
+                $sequences[0][] = $start;
+                $sequences[1][] = $start + strlen($text);
+            }
+        }
+
+        return $sequences;
+    }
+
+    /**
+     * Whether $offset lies inside a string sequence opened before it whose text ends at
+     * $end, the BEL or ST a value reached, looked up by a binary search in $sequences
+     * (stringSequences() of the message), so many values stay linear.
+     *
+     * @param array{list<int>, list<int>} $sequences
+     */
+    private static function insideStringSequence(array $sequences, int $offset, int $end): bool
+    {
+        [$starts, $ends] = $sequences;
+        [$low, $high] = [0, count($starts)];
+
+        // The last string sequence whose introducer (ESC and one byte) ends at $offset or before.
+        while ($low < $high) {
+            $middle = intdiv($low + $high, 2);
+            [$low, $high] = $starts[$middle] + 2 <= $offset ? [$middle + 1, $high] : [$low, $middle];
+        }
+
+        return $low > 0 && $ends[$low - 1] === $end;
     }
 
     /**
@@ -1377,7 +1616,7 @@ class MessageHelper
         $at = strrpos(substr($message, $start, $end - $start), "\x1B");
 
         return $at !== false && preg_match(self::VALUE_ESCAPE_TAIL, substr($message, $start + $at, $end - $start - $at)) === 1
-            && preg_match(self::ESCAPE_SEQUENCE.'A', $message, $unused, 0, $start + $at) === 1 ? $start + $at : $end;
+            && preg_match(self::SINGLE_ESCAPE.'A', $message, $unused, 0, $start + $at) === 1 ? $start + $at : $end;
     }
 
     /**
@@ -1574,7 +1813,7 @@ class MessageHelper
         // closing quote and read '":"' as a string.
         return preg_replace_callback(
             '/(?:'.self::DOUBLE_QUOTED.'|'.self::SINGLE_QUOTED.')[ \t]*+:(*SKIP)(*FAIL)'
-                .'|"(?:[^"\\\\\r\n]++|\\\\.)*+("?)|\'(?:[^\'\\\\\r\n]++|\\\\.)*+(\'?)/',
+                .'|"'.self::DOUBLE_QUOTED_TEXT.'("?)|\''.self::SINGLE_QUOTED_TEXT.'(\'?)/',
             static fn (array $match): string => $match[0][0].'***'.($match[1] ?? '').($match[2] ?? ''),
             $value
         ) ?? '***'; // Fail closed: drop the whole value.
@@ -1653,10 +1892,12 @@ class MessageHelper
      */
     private static function redactAuthorizationCredential(string $header): string
     {
+        // A credential stops at a backslash (a JSON-escaped quote), except the backslash of
+        // an ST right after its ESC ("Qs\e\\enf..."), which is no escape.
         return preg_replace(
-            '/\A(?|((?:basic|bearer|token|negotiate|ntlm|dpop)[ \t]++)[^\s"\'\\\\]++'
+            '/\A(?|((?:basic|bearer|token|negotiate|ntlm|dpop)[ \t]++)(?:[^\s"\'\\\\]++|(?<=\x1B)\\\\)++'
                 .'|((?:digest|(?-i:[A-Z][\w-]*+)|[\w-]*?\d[\w-]*+)[ \t]++)(?=\S).*+'
-                .'|()(?!(?-i:[A-Z]?[a-z]++)(?![^\s"\'\\\\]))[^\s"\'\\\\]++)/is',
+                .'|()(?!(?-i:[A-Z]?[a-z]++)(?![^\s"\'\\\\]))(?:[^\s"\'\\\\]++|(?<=\x1B)\\\\)++)/is',
             '$1***',
             $header
         ) ?? '***'; // Fail closed: drop the whole header value.
