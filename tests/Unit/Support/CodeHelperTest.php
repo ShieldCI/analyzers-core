@@ -371,12 +371,81 @@ class CodeHelperTest extends TestCase
         $this->assertTrue(CodeHelper::looksLikeSql('INSERT INTO table'));
     }
 
-    public function testLooksLikeSqlWithPartialMatch(): void
+    public function testLooksLikeSqlNeedsWholeKeywords(): void
     {
-        // SELECT is contained in SELECTION, so it should match
-        $this->assertTrue(CodeHelper::looksLikeSql('SELECTION process'));
-        // This is the same string, so it should also match
-        $this->assertTrue(CodeHelper::looksLikeSql('SELECTION process'));
+        // SELECT inside SELECTION is not the keyword.
+        $this->assertFalse(CodeHelper::looksLikeSql('SELECTION process'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Updated profile from settings'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Deleted items'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Inserted into the queue'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Rejoined the team'));
+    }
+
+    public function testLooksLikeSqlNeedsAStatementOrClauseShape(): void
+    {
+        // A lone keyword, or one not followed by the rest of its statement, is prose.
+        $this->assertFalse(CodeHelper::looksLikeSql('Please join us where we meet'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Join us on Discord'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Delete the old ones'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Update your settings'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Insert coin'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Select one'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Tell me where it is'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Where people like cats'));
+        $this->assertFalse(CodeHelper::looksLikeSql('Join the club using your email'));
+        $this->assertFalse(CodeHelper::looksLikeSql(''));
+    }
+
+    public function testLooksLikeSqlAcceptsSelectFromInProse(): void
+    {
+        // SELECT ... FROM is matched however far apart the two words are; this is accepted.
+        $this->assertTrue(CodeHelper::looksLikeSql('Select a country from the list'));
+    }
+
+    public function testLooksLikeSqlDetectsEachStatementShape(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql('select count(*) from t'));
+        $this->assertTrue(CodeHelper::looksLikeSql('SELECT*FROM t'));
+        $this->assertTrue(CodeHelper::looksLikeSql('UPDATE users SET a = 1'));
+        $this->assertTrue(CodeHelper::looksLikeSql('update `users` u set u.a = 1'));
+        $this->assertTrue(CodeHelper::looksLikeSql('UPDATE users AS u SET a = 1'));
+        $this->assertTrue(CodeHelper::looksLikeSql('DELETE FROM users'));
+        $this->assertTrue(CodeHelper::looksLikeSql('delete from users where id = ?'));
+    }
+
+    public function testLooksLikeSqlDetectsAWhereClauseFragment(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE id = ?'));
+        $this->assertTrue(CodeHelper::looksLikeSql('where users.id=:id'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE `status` <> 1'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE age >= 18'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE deleted_at IS NULL'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE deleted_at is not null'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE id IN (1, 2)'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE id NOT IN (?)'));
+        $this->assertTrue(CodeHelper::looksLikeSql("WHERE name LIKE '%a%'"));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE name not like ?'));
+    }
+
+    public function testLooksLikeSqlDetectsAJoinClauseFragment(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql('LEFT JOIN posts ON posts.user_id = users.id'));
+        $this->assertTrue(CodeHelper::looksLikeSql('join posts p on p.user_id = u.id'));
+        $this->assertTrue(CodeHelper::looksLikeSql('INNER JOIN posts AS p ON p.id=c.post_id'));
+        $this->assertTrue(CodeHelper::looksLikeSql('LEFT OUTER JOIN posts USING (user_id)'));
+        $this->assertTrue(CodeHelper::looksLikeSql('RIGHT JOIN posts USING(user_id)'));
+        $this->assertTrue(CodeHelper::looksLikeSql('FULL OUTER JOIN posts ON posts.id = x.id'));
+        $this->assertTrue(CodeHelper::looksLikeSql('CROSS JOIN sizes'));
+        $this->assertTrue(CodeHelper::looksLikeSql('natural join `sizes`'));
+    }
+
+    public function testLooksLikeSqlDetectsMultiLineSql(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql("SELECT id,\n       name\nFROM users\nWHERE id = ?"));
+        $this->assertTrue(CodeHelper::looksLikeSql("UPDATE users\n   SET name = ?"));
+        $this->assertTrue(CodeHelper::looksLikeSql("DELETE\nFROM users"));
+        $this->assertTrue(CodeHelper::looksLikeSql("INSERT\n  INTO users (id) VALUES (?)"));
+        $this->assertTrue(CodeHelper::looksLikeSql("LEFT JOIN posts\n  ON posts.user_id = users.id"));
     }
 
     public function testExtractStringLiteralsWithEscapedQuotes(): void
@@ -1617,5 +1686,654 @@ class CodeHelperTest extends TestCase
         $this->assertFalse(CodeHelper::isValidVariableName("camelCase\n", 'camelCase'));
         $this->assertFalse(CodeHelper::isValidVariableName("snake_case\n", 'snake_case'));
         $this->assertFalse(CodeHelper::isValidVariableName("PascalCase\n", 'PascalCase'));
+    }
+
+    /**
+     * Inputs looksLikeSql() must answer false on in linear time. Public so that the subprocess
+     * in runLooksLikeSqlInASubprocess() can read the same list.
+     *
+     * @return list<string>
+     */
+    public static function adversarialSqlInputs(): array
+    {
+        return [
+            // About 300 KB each: unclosed quotes, brackets and comments.
+            str_repeat('where [', 43000),
+            str_repeat('cross join [', 27000),
+            str_repeat('join t on [', 27000),
+            str_repeat('update "a', 36000),
+            str_repeat('update `a', 36000),
+            str_repeat('where "a b', 30000),
+            str_repeat('/* where ', 33000),
+            'where '.str_repeat('a', 1000000),
+            // About 100,000 tokens each, keyword-dense or keyword-free.
+            str_repeat('select ', 100000).'m',
+            str_repeat('update ', 100000).'m',
+            str_repeat('update t ', 50000).'m',
+            str_repeat('where ', 100000).'m',
+            str_repeat('where a ', 50000).'m',
+            str_repeat('xwhere ', 100000),
+            str_repeat('join ', 100000).'m',
+            str_repeat('join t ', 50000).'m',
+            str_repeat('join t on ', 35000),
+            str_repeat('cross join ', 35000),
+            str_repeat('cross join, ', 35000).'m',
+            str_repeat('delete ', 100000).'m',
+            str_repeat('delete t, ', 35000).'m',
+            str_repeat('insert ', 100000).'m',
+            str_repeat('where (', 50000),
+            str_repeat('update {', 50000),
+            str_repeat('lorem ipsum dolor ', 35000),
+            'update '.str_repeat('a, ', 50000),
+            'where '.str_repeat('(', 100000).'a',
+            str_repeat('(', 100000),
+            str_repeat("it's -- a\n", 50000),
+            // Nested calls, each closing run walked once rather than once per nesting level.
+            str_repeat('where a(', 50000).str_repeat(')', 50000),
+            str_repeat('join t on a(', 50000).str_repeat(')', 50000),
+            str_repeat('join t on t.a(', 50000).str_repeat(')', 50000),
+            str_repeat('where (a(', 50000).str_repeat(')', 100000),
+            str_repeat('join t on (a(', 50000).str_repeat(')', 100000),
+            // Runs of `[`, each of which once searched on past the next for its `]`.
+            str_repeat('[', 300000),
+            str_repeat('a[', 150000),
+            'where '.str_repeat('[', 300000),
+            str_repeat('`[', 150000),
+            str_repeat('"[', 150000),
+            // A printf placeholder's flags and width, once read twice over on each `0`.
+            '%'.str_repeat('0', 300000).'z',
+            '%'.str_repeat(' ', 600000).'z',
+        ];
+    }
+
+    private const LARGE_SQL_INPUT_COUNT = 10;
+
+    /**
+     * About 3 MB each, answered false within a 128 MB memory limit. Made one at a time, so
+     * that only one is held.
+     *
+     * @return \Generator<int, string>
+     */
+    public static function largeSqlInputs(): \Generator
+    {
+        $inputs = [
+            static fn (): string => str_repeat('lorem (ipsum) dolor, sit amet; ', 100000),
+            static fn (): string => str_repeat('$a->b()', 430000),
+            static fn (): string => 'where '.str_repeat('$a->b(', 500000),
+            static fn (): string => str_repeat('where a((', 330000),
+            static fn (): string => str_repeat('a.', 1500000),
+            // Brackets after a name, every one of them searched for its pair.
+            static fn (): string => 'where a'.str_repeat('(', 2999993),
+            static fn (): string => 'update '.str_repeat('{', 2999993),
+            // A byte order mark and a no-break space ahead of a million quoted names.
+            static fn (): string => chr(0xEF).chr(0xBB).chr(0xBF).chr(0xC2).chr(0xA0).str_repeat('"A"', 999998),
+            // About 750,000 distinct three-character words.
+            static function (): string {
+                $c = array_merge(range('a', 'z'), range('0', '9'), ['_'], array_map('chr', range(0x80, 0xFF)));
+                $f = array_merge(range('a', 'z'), ['_'], array_map('chr', range(0x80, 0xFF)));
+                $s = '';
+                foreach ($f as $a) {
+                    foreach ($c as $b) {
+                        foreach ($c as $d) {
+                            $s .= $a.$b.$d.' ';
+                            if (strlen($s) >= 3000000) {
+                                return $s;
+                            }
+                        }
+                    }
+                }
+
+                return $s;
+            },
+            static function (): string {
+                $distinct = '';
+                for ($i = 1; $i <= 400000; $i++) {
+                    $distinct .= "w{$i} ";
+                }
+
+                return $distinct;
+            },
+        ];
+
+        foreach ($inputs as $input) {
+            yield $input();
+        }
+    }
+
+    public function testLooksLikeSqlStaysLinearWithTheJit(): void
+    {
+        $this->assertLinearRun($this->runLooksLikeSqlInASubprocess(['pcre.jit=1'], 'adversarial'), '1');
+    }
+
+    /**
+     * In a fresh PHP: setting pcre.jit in this process would not affect a pattern it has
+     * already compiled.
+     */
+    public function testLooksLikeSqlStaysLinearWithoutTheJit(): void
+    {
+        $this->assertLinearRun($this->runLooksLikeSqlInASubprocess(['pcre.jit=0'], 'adversarial'), '0');
+    }
+
+    /**
+     * @param  array{jit: string, results: list<array{string, bool, float}>}  $run
+     */
+    private function assertLinearRun(array $run, string $jit): void
+    {
+        $this->assertSame($jit, $run['jit']);
+        $this->assertCount(count(self::adversarialSqlInputs()), $run['results']);
+
+        // Each took at most about 550 ms on a machine under a load of 12; a scan that restarted
+        // per keyword, per quote or per nesting level took from 13 seconds to minutes on these.
+        foreach ($run['results'] as [$label, $result, $seconds]) {
+            $this->assertFalse($result, $label);
+            $this->assertLessThan(8.0, $seconds, $label);
+        }
+    }
+
+    public function testLooksLikeSqlReadsThreeMegabytesWithinA128MegabyteLimit(): void
+    {
+        $run = $this->runLooksLikeSqlInASubprocess(['memory_limit=128M'], 'large');
+
+        $this->assertCount(self::LARGE_SQL_INPUT_COUNT, $run['results']);
+        foreach ($run['results'] as [$label, $result]) {
+            $this->assertFalse($result, $label);
+        }
+    }
+
+    /**
+     * @param  list<string>  $ini
+     * @return array{jit: string, results: list<array{string, bool, float}>}
+     */
+    private function runLooksLikeSqlInASubprocess(array $ini, string $inputs): array
+    {
+        $script = <<<'PHP'
+            require $argv[1];
+            $inputs = $argv[2] === 'large'
+                ? ShieldCI\AnalyzersCore\Tests\Unit\Support\CodeHelperTest::largeSqlInputs()
+                : ShieldCI\AnalyzersCore\Tests\Unit\Support\CodeHelperTest::adversarialSqlInputs();
+            $results = [];
+            foreach ($inputs as $input) {
+                $start = microtime(true);
+                $result = ShieldCI\AnalyzersCore\Support\CodeHelper::looksLikeSql($input);
+                $results[] = [substr($input, 0, 20), $result, microtime(true) - $start];
+            }
+            echo "\nRESULT> ", json_encode(['jit' => (string) ini_get('pcre.jit'), 'results' => $results], JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+            PHP;
+
+        $command = [PHP_BINARY];
+        foreach ([...$ini, 'xdebug.mode=off', 'display_errors=stderr'] as $setting) {
+            $command[] = '-d';
+            $command[] = $setting;
+        }
+        array_push($command, '-r', $script, dirname(__DIR__, 3).'/vendor/autoload.php', $inputs);
+
+        $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $this->assertIsResource($process);
+        stream_set_blocking($pipes[1], false);
+        stream_set_blocking($pipes[2], false);
+
+        $deadline = microtime(true) + 120;
+        $output = '';
+        while (proc_get_status($process)['running']) {
+            $output .= stream_get_contents($pipes[1]).stream_get_contents($pipes[2]);
+            if (microtime(true) > $deadline) {
+                proc_terminate($process, 9);
+                proc_close($process);
+                $this->fail("The subprocess did not finish within 120 s:\n".$output);
+            }
+            usleep(50_000);
+        }
+        $output .= stream_get_contents($pipes[1]).stream_get_contents($pipes[2]);
+        proc_close($process);
+
+        $lines = array_values(preg_grep('/^RESULT> /', explode("\n", $output)) ?: []);
+        $this->assertCount(1, $lines, $output);
+
+        /** @var array{jit: string, results: list<array{string, bool, float}>} $run */
+        $run = json_decode(substr($lines[0], strlen('RESULT> ')), true, 512, JSON_THROW_ON_ERROR);
+
+        return $run;
+    }
+
+    public function testLooksLikeSqlReadsConcatenatedAndSprintfNames(): void
+    {
+        $sql = [
+            "'UPDATE '.\$this->table.' SET a = ?'",
+            '$sql = "UPDATE " . $table . " SET a = ?";',
+            "' WHERE '.\$col.' = ?'",
+            "'JOIN '.\$t.' ON a = b'",
+            "'UPDATE '.self::TABLE.' SET a = ?'",
+            "'UPDATE '.static::\$table.' SET a = ?'",
+            "'UPDATE '.\$this->table().' SET a = ?'",
+            "'DELETE FROM '.\$t",
+            "'UPDATE '.table().' SET a = ?'",
+            "'UPDATE ' . \$tables['users'] . ' SET a = 1'",
+            '"UPDATE " . $tables[\'users\'] . " SET a = 1"',
+            "'UPDATE ' . \$this->tables[0] . ' SET a = 1'",
+            "'UPDATE ' . \$tables[ 'users' ] . ' SET a = 1'",
+            "'UPDATE ' . \$rows[\$i]['table'] . ' SET a = 1'",
+            "'UPDATE ' . Model::query()->getModel()->getTable() . ' SET a = 1'",
+            "'UPDATE ' . \$this->model::TABLE . ' SET a = 1'",
+            "'UPDATE ' . \$this?->table . ' SET a = 1'",
+            "'UPDATE ' . \\App\\Models\\User::TABLE . ' SET a = 1'",
+            "'UPDATE ' . App\\Models\\User::\$table . ' SET a = 1'",
+            "'UPDATE ' . config('db.table') . ' SET a = 1'",
+            // Quoted around the concatenation.
+            '"UPDATE `" . $table . "` SET a = 1"',
+            "'UPDATE `' . \$table . '` SET a = 1'",
+            '"WHERE `" . $col . "` = ?"',
+            '"JOIN `" . $t . "` ON a = b"',
+            "'UPDATE [' . \$table . '] SET a = 1'",
+            "'UPDATE \"' . \$table . '\" SET a = 1'",
+            // Glued to a word, so an alias can follow.
+            '"LEFT JOIN {$wpdb->prefix}postmeta pm ON pm.post_id = p.ID"',
+            '"UPDATE {$wpdb->prefix}users AS u SET u.a = 1"',
+            "'UPDATE ' . \$prefix . 'users u SET u.a = 1'",
+            "sprintf('JOIN %susers u ON u.id = p.uid', \$prefix)",
+            '"UPDATE wp_{$suffix} SET a = 1"',
+            '"UPDATE {$a}{$b} t SET a = 1"',
+            "sprintf('UPDATE %s SET a = 1', \$t)",
+            "sprintf('WHERE %s = ?', \$c)",
+            "sprintf('JOIN %s ON a = b', \$t)",
+            "sprintf('UPDATE %1\$s SET a = %2\$d', \$t, 1)",
+            "sprintf('DELETE %s FROM %s', \$a, \$t)",
+        ];
+
+        foreach ($sql as $string) {
+            $this->assertTrue(CodeHelper::looksLikeSql($string), $string);
+        }
+
+        $notSql = [
+            "'UPDATE '.\$t.' now'",
+            "'UPDATE '. ' SET a = 1'",
+            "'UPDATE '.\$t.\" SET a = 1\"",
+            "'UPDATE '.\$t",
+            "'UPDATE '.\$t->(",
+            "'UPDATE '.f(.' SET a = 1'",
+            "'UPDATE '.X::.' SET a = 1'",
+            'It is 100% sure',
+            "UPDATE 'x' SET a = 1",
+            "'UPDATE `' . \$table . '\" SET a = 1'",
+            "'UPDATE `' . \$table SET a = 1'",
+            '"UPDATE {$p} users x y SET a = 1"',
+            "'UPDATE ' . \$tables[ 'users' . ' SET a = 1'",
+            "'UPDATE ' . \$this? . ' SET a = 1'",
+            "'UPDATE ' . \\ . ' SET a = 1'",
+            "'UPDATE ' . A\\ . ' SET a = 1'",
+            "'UPDATE ' . \$a-> . ' SET a = 1'",
+            "'UPDATE ' . \$a:: . ' SET a = 1'",
+        ];
+
+        foreach ($notSql as $string) {
+            $this->assertFalse(CodeHelper::looksLikeSql($string), $string);
+        }
+    }
+
+    public function testLooksLikeSqlReadsALongPrintfFlagRunOnce(): void
+    {
+        $start = microtime(true);
+        $this->assertFalse(CodeHelper::looksLikeSql('%'.str_repeat('0', 512000).'z'));
+        $this->assertFalse(CodeHelper::looksLikeSql('%'.str_repeat(' ', 600000).'z'));
+        // Microseconds now; it took seconds, then failed on the backtrack limit.
+        $this->assertLessThan(2.0, microtime(true) - $start);
+
+        foreach (['%05d', '%-010.2f', '%1$s', '%2$05d', '%0d', '% d', '%+d', '%x'] as $placeholder) {
+            $this->assertTrue(CodeHelper::looksLikeSql("UPDATE {$placeholder} SET a = 1"), $placeholder);
+        }
+        $this->assertFalse(CodeHelper::looksLikeSql('UPDATE %% SET a = 1'));
+    }
+
+    public function testLooksLikeSqlReadsADoubleDashAsACommentOnlyWhenSqlWould(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql("\$counts[\$k]-- ; DB::select('SELECT * FROM t');"));
+        $this->assertTrue(CodeHelper::looksLikeSql("\$counts[ \$k ]-- ; DB::select('SELECT * FROM t');"));
+        $this->assertTrue(CodeHelper::looksLikeSql("for (\$i = 9; \$i > 0; \$i--) { DB::select('SELECT * FROM t'); }"));
+        $this->assertTrue(CodeHelper::looksLikeSql("\$i-- ; DB::select('SELECT * FROM t');"));
+        $this->assertTrue(CodeHelper::looksLikeSql("f(x)-- SELECT * FROM t"));
+        $this->assertTrue(CodeHelper::looksLikeSql("a --b SELECT * FROM t"));
+        $this->assertFalse(CodeHelper::looksLikeSql("a -- SELECT * FROM t"));
+        $this->assertFalse(CodeHelper::looksLikeSql("--\tSELECT * FROM t"));
+        $this->assertFalse(CodeHelper::looksLikeSql("x --"));
+        $this->assertFalse(CodeHelper::looksLikeSql('--'));
+    }
+
+    public function testLooksLikeSqlEndsALineCommentAtACarriageReturn(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql("-- note\rSELECT * FROM t"));
+        $this->assertTrue(CodeHelper::looksLikeSql("-- note\r\nSELECT * FROM t"));
+        $this->assertFalse(CodeHelper::looksLikeSql("It's done\r-- SELECT * FROM t"));
+    }
+
+    public function testLooksLikeSqlReadsANoBreakSpaceAsWhitespace(): void
+    {
+        $nbsp = chr(0xC2).chr(0xA0);
+
+        $this->assertTrue(CodeHelper::looksLikeSql("WHERE{$nbsp}id = 1"));
+        $this->assertTrue(CodeHelper::looksLikeSql("SELECT{$nbsp}*{$nbsp}FROM{$nbsp}t"));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE café = 1'));
+    }
+
+    public function testLooksLikeSqlReadsAClauseAfterWhereNotOnlyWithItsContinuation(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE NOT deleted AND a = 1'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE NOT deleted OR a IS NULL'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE NOT deleted ORDER BY id'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE NOT deleted GROUP BY a'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE NOT deleted LIMIT 10'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE NOT deleted LIMIT ?'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE NOT deleted HAVING x'));
+        $this->assertFalse(CodeHelper::looksLikeSql('WHERE NOT deleted AND'));
+    }
+
+    public function testLooksLikeSqlReadsAGluedLessThanAsAnHtmlTag(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE a < b'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE a<5'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE a <= b'));
+        $this->assertTrue(CodeHelper::looksLikeSql('JOIN t ON a < b'));
+        // A `<` with a letter or `/` straight after it opens a tag.
+        $this->assertFalse(CodeHelper::looksLikeSql('WHERE a<b'));
+        $this->assertFalse(CodeHelper::looksLikeSql('JOIN t ON a</b>'));
+    }
+
+    public function testLooksLikeSqlReadsPhpAroundCommentMarkers(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql("\$x = \$y -- 1; \$q = 'SELECT * FROM t';"));
+        $this->assertTrue(CodeHelper::looksLikeSql("\$x = f(\$y) -- 2; \$q = 'SELECT * FROM t';"));
+        $this->assertTrue(CodeHelper::looksLikeSql("\$msg = \"Use /* for all\";\n\$q = 'SELECT * FROM t';"));
+        $this->assertTrue(CodeHelper::looksLikeSql('SELECT "a /* b" FROM t'));
+        $this->assertTrue(CodeHelper::looksLikeSql('SELECT "it\'s -- here" FROM t'));
+        $this->assertTrue(CodeHelper::looksLikeSql("SELECT 'say \"hi' FROM t"));
+        // Still comments: a word before `--`, or no digit after it.
+        $this->assertFalse(CodeHelper::looksLikeSql("a -- 1 SELECT * FROM t"));
+        $this->assertFalse(CodeHelper::looksLikeSql("\$y -- SELECT * FROM t"));
+        $this->assertFalse(CodeHelper::looksLikeSql("\$y --"));
+        // A double quote that never closes is closed by the end of its line.
+        $this->assertFalse(CodeHelper::looksLikeSql("He said \"stop\n/* SELECT * FROM t */"));
+    }
+
+    public function testLooksLikeSqlSkipsAByteOrderMark(): void
+    {
+        $bom = chr(0xEF).chr(0xBB).chr(0xBF);
+
+        $this->assertTrue(CodeHelper::looksLikeSql($bom.'SELECT * FROM t'));
+        $this->assertTrue(CodeHelper::looksLikeSql($bom.'WHERE id = 1'));
+    }
+
+    public function testLooksLikeSqlReportsATokenizerFailureInsteadOfAnsweringFalse(): void
+    {
+        $limit = ini_get('pcre.backtrack_limit');
+        ini_set('pcre.backtrack_limit', '1');
+
+        try {
+            $this->expectException(\RuntimeException::class);
+            CodeHelper::looksLikeSql('SELECT * FROM t');
+        } finally {
+            ini_set('pcre.backtrack_limit', (string) $limit);
+        }
+    }
+
+    /**
+     * A bracket pair is found once and remembered: a later search from an earlier `(` jumps
+     * over a remembered pair, or stops at a remembered unclosed one, as the WHERE inside the
+     * interpolation searches after the outer WHERE's call has already been read.
+     */
+    public function testLooksLikeSqlReusesBracketPairsFoundEarlier(): void
+    {
+        $this->assertFalse(CodeHelper::looksLikeSql('WHERE {x where a(} (b) c'));
+        $this->assertFalse(CodeHelper::looksLikeSql('WHERE {x where a(} (b = 1'));
+        // The inner WHERE's call was read as part of the outer one's.
+        $this->assertFalse(CodeHelper::looksLikeSql('WHERE a(WHERE b(c)) x'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE a(WHERE b(c) = 1) x'));
+        // The first brace's search records the second brace as unclosed; the inner WHERE then looks it up.
+        $this->assertFalse(CodeHelper::looksLikeSql('WHERE {a WHERE {b'));
+    }
+
+    public function testLooksLikeSqlFindsSqlInsideDoubleQuotedStrings(): void
+    {
+        $sql = [
+            '$sql = "SELECT * FROM users WHERE id = $id";',
+            'DB::select("select * from users where id = ?", [$id]);',
+            'sprintf("DELETE FROM %s", $t)',
+            '$q = "UPDATE users SET a = 1";',
+            'query: "select * from t"',
+            '{"sql":"select * from t"}',
+            '" WHERE id = 1',
+            '$rows = [\'sql\' => \'SELECT * FROM t WHERE a = 1\'];',
+            'Run `select * from t` first',
+            'UPDATE "my table" SET a=1',
+            'UPDATE `my table` SET a=1',
+            'UPDATE [my table] SET a=1',
+            'UPDATE "users" SET a=1',
+        ];
+
+        foreach ($sql as $string) {
+            $this->assertTrue(CodeHelper::looksLikeSql($string), $string);
+        }
+    }
+
+    public function testLooksLikeSqlRejectsProseAroundWhereAndJoin(): void
+    {
+        $prose = [
+            'Leave blank where not applicable',
+            'Hidden where not supported',
+            'Only shown where not empty',
+            'where not now',
+            'WHERE NOT deleted',
+            'Show where it is null',
+            'the case where it is true',
+            'Click where you like?',
+            'Go where you like "most"',
+            'join me on x = y',
+            'Join us on 1 = 1',
+            'Join them using (email)',
+            'Shown where each is distinct',
+            'Shown where each is not distinct',
+            'Enter N/A (where not applicable)',
+            'Leave blank where not applicable or unknown',
+            'Leave blank where not applicable; thanks',
+            'Shown where not sure order online',
+            'Shown where not set limit reached',
+            '<td>Where applicable</td>',
+            'Leave blank where applicable</p>',
+            '<li>Join us on <b>Friday</b></li>',
+            '<a href="/select">Select</a> from',
+            '<option value="1">Select from</option>',
+        ];
+
+        foreach ($prose as $string) {
+            $this->assertFalse(CodeHelper::looksLikeSql($string), $string);
+        }
+    }
+
+    public function testLooksLikeSqlAcceptsAWhereClauseOnAShortName(): void
+    {
+        // WHERE, a name, a comparison and a value is the clause shape, in prose or not.
+        $this->assertTrue(CodeHelper::looksLikeSql('Pick where x > 5'));
+    }
+
+    public function testLooksLikeSqlReadsCommentMarkersInsideSingleQuotesAsText(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql("SELECT CONCAT(a, ' -- ', b) FROM t"));
+        $this->assertTrue(CodeHelper::looksLikeSql("SELECT REPLACE(p, '/*', '') FROM t"));
+        $this->assertTrue(CodeHelper::looksLikeSql("SELECT '--' AS x FROM t"));
+        $this->assertTrue(CodeHelper::looksLikeSql("UPDATE t SET a = '--' WHERE b = 1"));
+        // A single quote is closed by the end of its line, as a prose apostrophe never closes.
+        $this->assertFalse(CodeHelper::looksLikeSql("It's done\n-- SELECT * FROM t"));
+        $this->assertFalse(CodeHelper::looksLikeSql("-- it's\nSELECT 1"));
+    }
+
+    public function testLooksLikeSqlAcceptsMoreLikeAndInOperands(): void
+    {
+        $sql = [
+            "WHERE name LIKE CONCAT('%', ?, '%')",
+            'WHERE name LIKE LOWER(?)',
+            'WHERE name LIKE {$q}',
+            'WHERE name LIKE %s',
+            'WHERE id IN :ids',
+            'WHERE id IN ?',
+            "sprintf('WHERE id IN %s', \$list)",
+            'WHERE id IN $ids',
+            "'WHERE id IN ' . \$list",
+            'WHERE id IN {$ids}',
+            'WHERE 1.5 = x',
+        ];
+
+        foreach ($sql as $string) {
+            $this->assertTrue(CodeHelper::looksLikeSql($string), $string);
+        }
+
+        $this->assertFalse(CodeHelper::looksLikeSql('Where people like cats'));
+        $this->assertFalse(CodeHelper::looksLikeSql('where people like cats (a lot)'));
+        $this->assertFalse(CodeHelper::looksLikeSql('The cats where in it'));
+    }
+
+    public function testLooksLikeSqlFindsSqlAroundLongParts(): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE '.str_repeat('a', 10000).' = 1'));
+        $this->assertTrue(CodeHelper::looksLikeSql('WHERE '.str_repeat('a', 100000).' = 1'));
+        $this->assertTrue(CodeHelper::looksLikeSql('UPDATE '.str_repeat('a', 100000).' SET b = 1'));
+        $this->assertTrue(CodeHelper::looksLikeSql('DELETE '.implode(', ', array_fill(0, 3000, 'tbl_name')).' FROM t'));
+        $this->assertTrue(CodeHelper::looksLikeSql('SELECT '.str_repeat('x ', 500000).'FROM t'));
+        $this->assertTrue(CodeHelper::looksLikeSql('UPDATE `'.str_repeat('a', 100000).'` SET b = 1'));
+    }
+
+    public function testLooksLikeSqlIgnoresAnHtmlSelect(): void
+    {
+        $this->assertFalse(CodeHelper::looksLikeSql('<select name="c"><option>Pick from list</option></select>'));
+        $this->assertFalse(CodeHelper::looksLikeSql('</select> from'));
+    }
+
+    public function testLooksLikeSqlDetectsFurtherForms(): void
+    {
+        $sql = [
+            'UPDATE {$this->getTable()} SET a = 1',
+            'UPDATE $this->table SET a = 1',
+            'UPDATE $this->table() SET a = 1',
+            'JOIN {$this->posts()} p ON p.id = 1',
+            'INSERT OR IGNORE INTO t',
+            'INSERT OR REPLACE INTO t',
+            'INSERT /* x */ INTO t',
+            "INSERT -- x\nINTO t",
+            'DELETE /* x */ FROM t',
+            'DELETE t1.* FROM t1',
+            'DELETE QUICK FROM t',
+            'WHERE café = 1',
+            'WHERE NOT (a = 1)',
+            'WHERE (id) = 1',
+            'JOIN t ON t.id IN (1)',
+            'JOIN t ON t.id IS NULL',
+            'WHERE name LIKE $1',
+            'WHERE name LIKE :name',
+            'WHERE name LIKE "x%"',
+            'WHERE a IS TRUE',
+            'WHERE a IS NOT FALSE',
+            'WHERE a IS DISTINCT FROM b',
+            'WHERE a REGEXP ?',
+            'WHERE a <=> ?',
+            'STRAIGHT_JOIN t ON a = b',
+            'UPDATE t SET a := ?',
+            'UPDATE [dbo].[t] SET a = 1',
+            'NATURAL LEFT OUTER JOIN t',
+            'WHERE 1 = 1',
+            'WHERE 1=1 AND a = ?',
+        ];
+
+        foreach ($sql as $string) {
+            $this->assertTrue(CodeHelper::looksLikeSql($string), $string);
+        }
+    }
+
+    public function testLooksLikeSqlRejectsIncompleteForms(): void
+    {
+        $notSql = [
+            'UPDATE $table SET ',
+            'UPDATE t SET a',
+            'UPDATE [t SET a = 1',
+            'UPDATE {$t SET a = 1',
+            'JOIN t ON',
+            'JOIN t USING',
+            'WHERE',
+            'WHERE a',
+            'WHERE NOT',
+            'WHERE a LIKE',
+            'WHERE a IS',
+            'WHERE a IN',
+            'INSERT',
+            'INSERT OR',
+            'DELETE',
+            'DELETE t,',
+            'DELETE t.',
+            'CROSS JOIN',
+            'NATURAL INNER',
+            'Join "us on a = 1',
+            'where `a = 1',
+            '/* SELECT * FROM t */',
+            '-- SELECT * FROM t',
+            'DELETE * FROM t',
+        ];
+
+        foreach ($notSql as $string) {
+            $this->assertFalse(CodeHelper::looksLikeSql($string), $string);
+        }
+    }
+
+    public function testLooksLikeSqlAcceptsInterpolatedNamesAndRicherClauses(): void
+    {
+        $sql = [
+            'UPDATE $table SET a = 1',
+            'UPDATE {$table} SET a = 1',
+            'UPDATE `{$this->table}` SET a = 1',
+            'WHERE {$col} = ?',
+            'JOIN {$t} ON a = b',
+            'UPDATE t1, t2 SET t1.a = t2.a',
+            'UPDATE "my table" SET a=1',
+            'UPDATE LOW_PRIORITY IGNORE t SET a=1',
+            'DELETE t1 FROM t1',
+            'DELETE t1, t2 FROM t1 INNER JOIN t2',
+            'WHERE LOWER(email) = ?',
+            'WHERE (a = 1 OR b = 2)',
+            'WHERE x BETWEEN 1 AND 2',
+            'WHERE NOT deleted AND a = 1',
+            'WHERE EXISTS (select 1)',
+            'WHERE NOT EXISTS (select 1)',
+            'WHERE name ILIKE ?',
+            'LEFT JOIN t ON (t.id = u.id)',
+            'JOIN `t` `x` ON x.id = 1',
+            'INSERT IGNORE INTO t',
+            'Failed where status=500',
+            'Delete from cart',
+            'Insert into clipboard',
+        ];
+
+        foreach ($sql as $string) {
+            $this->assertTrue(CodeHelper::looksLikeSql($string), $string);
+        }
+    }
+
+    public function testLooksLikeSqlRejectsProseNearTheClauseShapes(): void
+    {
+        $prose = [
+            'Update profile set',
+            'Update the set list',
+            'Natural join of two tables',
+            'Cross join forces with them',
+            'Go where not many have gone',
+            'SELECT 1',
+            'select now()',
+        ];
+
+        foreach ($prose as $string) {
+            $this->assertFalse(CodeHelper::looksLikeSql($string), $string);
+        }
+    }
+
+    public function testLooksLikeSqlCannotTellACrossJoinAtTheEndFromProse(): void
+    {
+        // `a CROSS JOIN b` and `Cross join forces` have the same shape.
+        $this->assertTrue(CodeHelper::looksLikeSql('Cross join forces'));
+        $this->assertTrue(CodeHelper::looksLikeSql('SELECT * FROM a CROSS JOIN b'));
+        $this->assertTrue(CodeHelper::looksLikeSql('CROSS JOIN sizes s WHERE'));
+        $this->assertTrue(CodeHelper::looksLikeSql('NATURAL LEFT JOIN t, u'));
     }
 }
