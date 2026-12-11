@@ -1511,7 +1511,6 @@ class MessageHelperTest extends TestCase
             'F7 var_dump int' => ['["password"]=> int(12345)', '["password"]=> ***)'],
             'F7 no then word' => ['password: no thanks', 'password: *** thanks'],
             'F7 env placeholder with a literal' => ['password: %env(hunter2)%', 'password: ***)%'],
-            'F7 short var_dump int' => ['["token"]=> int(3)', '["token"]=> ***)'],
         ];
     }
 
@@ -2638,6 +2637,301 @@ class MessageHelperTest extends TestCase
 
     #[DataProvider('proseAndCodeGuardLeaks')]
     public function testRedactsProseAndCodeGuardLeaks(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    // ---------------------------------------------------------------------
+    // #215-#218: short messages, outcome phrases, more PHP forms, decimal items
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function shortMessagesAndCodeForms(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // #215: a short or multi-sentence message under a secret key
+            '#215 status word alone' => ['{"token":"Unauthenticated."}'],
+            '#215 key then status' => ['{"token":"Token expired"}'],
+            '#215 status then key' => ['{"token":"Invalid token"}'],
+            '#215 password mismatch' => ['{"password":"Password mismatch"}'],
+            '#215 api key' => ['{"api_key":"Invalid API key."}'],
+            '#215 uncompromised' => ['{"password":"The given password has appeared in a data leak. Please choose a different password."}'],
+            '#215 auth failed' => ['{"password":"These credentials do not match our records."}'],
+            '#215 auth throttle' => ['{"password":"Too many login attempts. Please try again in 60 seconds."}'],
+            // #216: a short outcome phrase after an Authorization label
+            '#216 invalid token' => ['Authorization: Invalid token.'],
+            '#216 not authorized' => ['Authorization: Not authorized'],
+            '#216 jwt expired' => ['Authorization: JWT expired'],
+            '#216 jwt has expired' => ['Authorization: JWT has expired'],
+            // #217: PHP expressions and dump values
+            '#217 no-argument call in the chain' => ["'password' => \$request->string('password')->toString(),"],
+            '#217 validated' => ["'password' => \$request->validated('password'),"],
+            '#217 empty string fallback' => ["'password' => \$request['password'] ?? '',"],
+            '#217 empty string default argument' => ["'password' => \$request->input('password', ''),"],
+            '#217 hash algorithm' => ["'token' => hash('sha256', \$token),"],
+            '#217 self constant' => ["'password' => self::DEFAULT_PASSWORD,"],
+            '#217 static constant' => ["'token' => static::TOKEN,"],
+            '#217 global constant' => ["'password' => ".$bs.'PASSWORD_DEFAULT,'],
+            '#217 var_dump int' => ['["token"]=> int(42)'],
+            '#217 var_dump float' => ['["token"]=> float(1234.5)'],
+            '#217 var_dump object' => ['["token"]=> object(stdClass)#1 (0) {}'],
+            '#217 print_r array' => ["[token] => Array\n(\n)"],
+            '#217 print_r object' => ["[token] => stdClass Object\n(\n)"],
+            // #218: an empty key before a decimal item or double-escaped text
+            '#218 negative decimal item' => ['["token: ", -1.5]'],
+            '#218 decimal item' => ['["token: ", 42.0]'],
+            '#218 double-escaped backslash n' => ['{'.$bs.'"message'.$bs.'":'.$bs.'"Password:'.$bs.$bs.'n'.$bs.'"}'],
+        ];
+    }
+
+    #[DataProvider('shortMessagesAndCodeForms')]
+    public function testLeavesShortMessagesAndCodeFormsUnchanged(string $message): void
+    {
+        $this->assertSame(str_replace("\n", ' ', $message), MessageHelper::sanitizeErrorMessage($message, 1000));
+    }
+
+    /**
+     * Secrets of the same shape as the values the #215-#218 guards keep.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function shortMessagesAndCodeControls(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // #215: a status phrase holds only status words, the key's word and a few fillers
+            'json token' => ['{"token":"abc123def456"}', '{"token":"***"}'],
+            'json capitalised word' => ['{"token":"Sunshine"}', '{"token":"***"}'],
+            'json lower-case status word' => ['{"token":"invalid"}', '{"token":"***"}'],
+            'json word with a digit' => ['{"password":"Password1"}', '{"password":"***"}'],
+            'json status phrase not naming the key' => ['{"password":"Sunshine expired"}', '{"password":"***"}'],
+            'json status phrase with another word' => ['{"token":"Invalid hunter token"}', '{"token":"***"}'],
+            'json status phrase then a credential' => ['{"token":"Invalid token abc123def456"}', '{"token":"***"}'],
+            'json passphrase' => ['{"password":"My dog has fleas."}', '{"password":"***"}'],
+            'json passphrase with full stop' => ['{"password":"Correct horse battery staple."}', '{"password":"***"}'],
+            'json two sentences not naming the key' => ['{"password":"My dog has fleas. My cat has none."}', '{"password":"***"}'],
+            'json two stops, one not a sentence' => ['{"password":"Correct horse battery. Staple password."}', '{"password":"***"}'],
+            'json credentials under a token key' => ['{"token":"These credentials do not match our records."}', '{"token":"***"}'],
+            // #216: credentials after an Authorization label
+            'bearer' => ['Authorization: Bearer abc123def456', 'Authorization: Bearer ***'],
+            'jwt scheme' => ['Authorization: JWT eyJhbGciOiJIUzI1NiJ9.e30.abc', 'Authorization: JWT ***'],
+            'jwt word' => ['Authorization: JWT hunterxyz', 'Authorization: JWT ***'],
+            'token scheme' => ['Authorization: Token hunter2xyz', 'Authorization: Token ***'],
+            'status word then a credential' => ['Authorization: Invalid abc123def456', 'Authorization: Invalid ***'],
+            'negation then a word' => ['Authorization: Not hunterxyz', 'Authorization: Not ***'],
+            'status phrase then a credential' => ['Authorization: Invalid token abc123def456', 'Authorization: Invalid ***'],
+            'acronym, verb and a word' => ['Authorization: ABCDE is hunterpassword', 'Authorization: ABCDE ***'],
+            'status prefix then bearer' => ['Authorization: Unauthenticated. Bearer abc123def456', 'Authorization: Unauthenticated. Bearer ***'],
+            'status prefix then token' => ['Authorization: Unauthenticated. Token hunter2xyz', 'Authorization: Unauthenticated. Token ***'],
+            'status prefix then a lone credential' => ['Authorization: Unauthenticated. abc123def456', 'Authorization: Unauthenticated. ***'],
+            'status prefix with a colon' => ['Authorization: Expired: Bearer abc123def456', 'Authorization: Expired: Bearer ***'],
+            // #217: literals and values that only look like code
+            'hash with a non-algorithm literal' => ["'token' => hash('abc123def456', \$x),", "'token' => hash('***', \$x),"],
+            'algorithm name as the only argument' => ["'password' => Hash::make('bcrypt'),", "'password' => Hash::make('***'),"],
+            'algorithm then a literal' => ["'token' => hash('sha256', 'hunter2xyz'),", "'token' => hash('sha256', '***'),"],
+            'hmac key literal' => ["'token' => hash_hmac('sha256', \$data, 'hunter2xyz'),", "'token' => hash_hmac('sha256', \$data, '***'),"],
+            'lookup default literal' => ["'password' => \$request->input('password', 'hunter2xyz'),", "'password' => \$request->input('password', '***'),"],
+            'fallback literal' => ["'password' => \$request['password'] ?? 'hunter2xyz',", "'password' => \$request['password'] ?? '***',"],
+            'call with a digit in its name' => ["'password' => \$request->hunter2xyz(),", "'password' => ***),"],
+            'lower-case class constant' => ["'password' => self::hunter2xyz,", "'password' => ***,"],
+            'long var_dump int' => ['["password"]=> int(12345678)', '["password"]=> ***)'],
+            'six-digit var_dump float' => ['["token"]=> float(123456.5)', '["token"]=> ***)'],
+            'object without a handle' => ['["token"]=> object(hunter2xyz)', '["token"]=> ***)'],
+            // #218: a value in the item, a long decimal, a value after the escaped newline
+            'value in the item' => ['["token: abc123def456", 1]', '["token: ***", 1]'],
+            'six-digit decimal item' => ['["token: ", 123456.5]', '["token: "***'],
+            'double-escaped value' => [
+                '{'.$bs.'"message'.$bs.'":'.$bs.'"Password: hunter2xyz'.$bs.'"}',
+                '{'.$bs.'"message'.$bs.'":'.$bs.'"Password: ***'.$bs.'"}',
+            ],
+            'value after a double-escaped backslash n' => [
+                '{'.$bs.'"message'.$bs.'":'.$bs.'"Password:'.$bs.$bs.'nhunter2xyz'.$bs.'"}',
+                '{'.$bs.'"message'.$bs.'":'.$bs.'"Password:***'.$bs.'"}',
+            ],
+        ];
+    }
+
+    #[DataProvider('shortMessagesAndCodeControls')]
+    public function testStillRedactsShortMessagesAndCodeControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Values the #215-#218 guards keep after review: var_dump ints of up to three
+     * digits (user decision, which also keeps #199's int(3)), the #215 phrases in dump
+     * forms, and hash calls after an '=' key.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function shortMessagesReviewUnchanged(): array
+    {
+        return [
+            'F7 short var_dump int' => ['["token"]=> int(3)'],
+            'negative three-digit var_dump int' => ['["token"]=> int(-999)'],
+            'var_dump string phrase' => ['["token"]=> string(13) "Invalid token"'],
+            'print_r status then key' => ['[token] => Invalid token'],
+            'print_r key then status' => ['[token] => Token expired'],
+            'equals hash call' => ["token=hash('sha256', \$token)"],
+            'spaced equals hash call' => ["password = hash('sha256', \$x)"],
+            'api key hash call' => ["api_key=hash('sha256', \$x)"],
+            'upper-case key hash call' => ["PASSWORD=hash('sha256', \$x)"],
+        ];
+    }
+
+    #[DataProvider('shortMessagesReviewUnchanged')]
+    public function testLeavesShortMessagesReviewNeighboursUnchanged(string $message): void
+    {
+        $this->assertSame($message, MessageHelper::sanitizeErrorMessage($message, 1000));
+    }
+
+    /**
+     * Secrets the first cut of the #215-#218 guards let through, each with master's
+     * output or a better one.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function shortMessagesReviewLeaks(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // var_dump ints of four digits or more stay redacted
+            'four-digit var_dump int' => ['["token"]=> int(1234)', '["token"]=> ***)'],
+            // 1: two sentences that state the secret
+            'sentences stating a number' => ['{"password":"Your new password is 482 913. Please change it."}', '{"password":"***"}'],
+            'sentences stating a word' => ['{"password":"Your new password is sunshine. Please change it."}', '{"password":"***"}'],
+            'sentences stating a token' => ['{"token":"Your token is qwertyuiopasdfgh. Keep it secret."}', '{"token":"***"}'],
+            'sentences stating a key' => ['{"api_key":"Your key is abcdefghijklmnop. Keep it safe."}', '{"api_key":"***"}'],
+            // 2: "login" and "credentials" name a password only in Laravel's own texts
+            'login sentence' => ['{"password":"Admin login is hunter."}', '{"password":"***"}'],
+            'login under pwd' => ['{"pwd":"Login code is 482 913."}', '{"pwd":"***"}'],
+            'credentials sentences' => ['{"password":"Credentials sunshine rainbow. Credentials horse battery."}', '{"password":"***"}'],
+            'login in a second sentence' => ['{"password":"My dog has fleas. My cat has login."}', '{"password":"***"}'],
+            'print_r login sentence' => ['[password] => My login is sunshine.', '[password] => *** login is sunshine.'],
+            // 3: a fallback is not a name of the variable
+            'fallback naming a key word' => ["'password' => \$hunterxyz ?? 'token',", "'password' => *** ?? 'token',"],
+            'fallback with a secret word' => ["'password' => \$hunterxyz ?? 'my-secret',", "'password' => *** ?? 'my-secret',"],
+            'fallback with an arrow' => ["'password' => \$hunterxyz ?? '->',", "'password' => *** ?? '->',"],
+            'colon fallback' => ["password: \$hunterxyz ?? 'key'", "password: *** ?? 'key'"],
+            'json fallback' => ['{"password": $hunterxyz ?? "session"}', '{"password": *** ?? "session"}'],
+            // 4: dump keeps only in dump forms and for class-name shapes
+            'colon print_r object' => ["password: hunter2xyz Object\n(", 'password: *** Object ('],
+            'print_r credential-like class' => ["[password] => Zq8Wv7Ux3k Object\n(", '[password] => *** Object ('],
+            'arrow print_r object' => ["'password' => Zq8Wv7Ux3k Object\n(", "'password' => *** Object ("],
+            'colon namespaced print_r object' => ['password: Zq8Wv7Ux3k'.$bs."Foo Object\n(", 'password: *** Object ('],
+            'colon var_dump object' => ['password: object(hunter2xyz)#1 (0) {', 'password: ***)#1 (0) {'],
+            'colon float' => ['token: float(12345.6789)', 'token: ***)'],
+            // 5: a class constant's class is a class-name shape
+            'credential-like class constant' => ["'password' => Zq8Wv7Ux3k::A,", "'password' => ***,"],
+            'class with digits' => ["'password' => Hunter2xyz::A,", "'password' => ***,"],
+            'namespace with digits' => ["'password' => Hunter2xyz".$bs.'Abc::X,', "'password' => ***,"],
+            // 6: an algorithm is kept only as the first argument of a hash function
+            'password_hash literal' => ["'password' => password_hash('md5', PASSWORD_DEFAULT),", "'password' => password_hash('***', PASSWORD_DEFAULT),"],
+            'crypt literal' => ["'password' => crypt('sha512', \$x),", "'password' => crypt('***', \$x),"],
+            'spaced equals hash literal' => ["token = hash('sha256', 'hunter2xyz')", "token = hash('sha256', '***')"],
+            // 7: the dump forms of #215's phrases stay narrow
+            'var_dump string credential' => ['["token"]=> string(12) "abc123def456"', '["token"]=> string(12) "***"'],
+            'print_r phrase with another word' => ['[token] => Invalid hunter token', '[token] => *** hunter token'],
+            'print_r phrase then a word' => ['[token] => Token expired abc', '[token] => *** expired abc'],
+        ];
+    }
+
+    /**
+     * Credentials inside multi-sentence values, which are redacted as master did unless
+     * the value is one of Laravel's stock texts, and PIN-length whole floats in a dump.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function shortMessagesFinalReviewLeaks(): array
+    {
+        $rows = [
+            'use instead' => '{"password":"The password has expired. Use sunshine instead."}',
+            'token use instead' => '{"token":"The token has expired. Use qwertyuiopasdfgh instead."}',
+            'key revoked, new one' => '{"api_key":"The key was revoked. New one qwertyuiopasdfgh."}',
+            'new one is' => '{"password":"The password has expired. The new one is sunshine."}',
+            'reset to' => '{"password":"Your password has been reset to sunshine. Please change it after login."}',
+            'is now' => '{"password":"Your new password is now sunshine. Please change it."}',
+            'being set to' => '{"password":"Your password is being set to sunshine. Please change it."}',
+            'will be' => '{"password":"Your temporary password will be sunshine. Please change it."}',
+            'for admin is' => '{"password":"The password for admin is sunshine. Please change it."}',
+            'apposition' => '{"password":"Your password, sunshine, has expired. Please reset it."}',
+            'changed to a number' => '{"password":"Your password has been changed to 482 913. Please log in."}',
+        ];
+        $cases = [];
+
+        foreach ($rows as $name => $input) {
+            $cases[$name] = [$input, (string) preg_replace('/:"[^"]*+"\}\z/', ':"***"}', $input)];
+        }
+
+        return $cases + [
+            'var_dump string' => [
+                '["password"]=> string(41) "Your password has been reset to sunshine. Please log in."',
+                '["password"]=> string(41) "***"',
+            ],
+            'php array literal' => ["'password' => 'The password has expired. Use sunshine instead.',", "'password' => '***',"],
+            'four-digit whole float' => ['["password"]=> float(1234)', '["password"]=> ***)'],
+            'five-digit whole float' => ['["password"]=> float(12345)', '["password"]=> ***)'],
+        ];
+    }
+
+    /**
+     * A lookup call whose quoted name is not a key word is not kept as code; only the
+     * secret's absence is asserted, since the redaction leaves the call unbalanced.
+     */
+    public function testLookupOfANonKeyNameHidesTheName(): void
+    {
+        $this->assertStringNotContainsString('hunterxyz', MessageHelper::sanitizeErrorMessage("'password' => \$request->input('hunterxyz', ''),", 1000));
+    }
+
+    /**
+     * Narrow round: var_dump's string(N) is read past only by the status-phrase guard,
+     * and a double-escaped newline is skipped only after a ':' key. Each expected
+     * output is master's.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function shortMessagesNarrowRoundLeaks(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'var_dump sentence stating the password' => ['["password"]=> string(25) "The password is sunshine."', '["password"]=> string(25) "***"'],
+            'var_dump sentence with a token inside' => ['["token"]=> string(33) "Token qwertyuiopasdfgh is invalid"', '["token"]=> string(33) "***"'],
+            'var_dump sentence with a word inside' => ['["token"]=> string(28) "Your token hunter was revoked"', '["token"]=> string(28) "***"'],
+            'multi-line var_dump sentence' => [
+                "array(1) {\n  [\"password\"]=>\n  string(25) \"The password is sunshine.\"\n}",
+                'array(1) {   ["password"]=>   string(25) "***" }',
+            ],
+            'escaped equals key before a double-escaped newline' => [
+                '{'.$bs.'"message'.$bs.'":'.$bs.'"password='.$bs.$bs.'n'.$bs.'"}',
+                '{'.$bs.'"message'.$bs.'":'.$bs.'"password=***'.$bs.'"}',
+            ],
+            'equals key before a double-escaped newline' => ['{"message":"password='.$bs.$bs.'n"}', '{"message":"password=***"}'],
+            'equals key before a double-escaped newline and more' => ['{"message":"token='.$bs.$bs.'n","code":401}', '{"message":"token=***","code":401}'],
+            'equals key in a list before a double-escaped newline' => ['["password='.$bs.$bs.'n", "x"]', '["password=***", "x"]'],
+        ];
+    }
+
+    #[DataProvider('shortMessagesNarrowRoundLeaks')]
+    public function testRedactsShortMessagesNarrowRoundLeaks(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    #[DataProvider('shortMessagesFinalReviewLeaks')]
+    public function testRedactsShortMessagesFinalReviewLeaks(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    #[DataProvider('shortMessagesReviewLeaks')]
+    public function testRedactsShortMessagesReviewLeaks(string $input, string $expected): void
     {
         $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
     }
