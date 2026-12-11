@@ -12,9 +12,11 @@ use PhpParser\Node\Expr\ConstFetch;
 use PhpParser\Node\Expr\FuncCall;
 use PhpParser\Node\Expr\UnaryMinus;
 use PhpParser\Node\Expr\UnaryPlus;
+use PhpParser\Node\FunctionLike;
 use PhpParser\Node\Name;
+use PhpParser\Node\Stmt;
+use PhpParser\Node\Stmt\ClassLike;
 use PhpParser\Node\Stmt\Return_;
-use PhpParser\NodeFinder;
 use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
 
 /**
@@ -46,11 +48,8 @@ use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
  */
 final class ConfigFileParser
 {
-    private readonly NodeFinder $nodeFinder;
-
     public function __construct(private readonly RecordingParserInterface $parser)
     {
-        $this->nodeFinder = new NodeFinder();
     }
 
     /**
@@ -152,6 +151,9 @@ final class ConfigFileParser
      * Example: findNestedArrayKeyLine('config/logging.php', 'channels', 'single') returns the
      * line of `'single' => [` within `'channels' => [...]`.
      *
+     * A key written twice keeps its last value in PHP, as it does in parseArray(), so for a
+     * duplicated parent or child key the last copy is the one read.
+     *
      * Null means both "no such authored key" and "would not parse". Ask the parser you
      * constructed this with which one happened.
      *
@@ -174,61 +176,202 @@ final class ConfigFileParser
             return null;
         }
 
-        foreach ($parentArray->items as $item) {
-            if (! $item->key instanceof Node\Scalar\String_) {
-                continue;
-            }
+        $line = null;
 
-            if ($item->key->value === $childKey) {
-                return $item->getStartLine();
+        foreach ($parentArray->items as $item) {
+            if ($item->key instanceof Node\Scalar\String_ && $item->key->value === $childKey) {
+                $line = $item->getStartLine();
             }
         }
 
-        return null;
+        return $line;
     }
 
     /**
      * The array literal a config file returns, or null when there is not one to read.
      *
+     * Read in two stages, both confined to the file's own scope. A return inside a closure,
+     * arrow function, function, method or class body belongs to that code, not to the file, so
+     * neither stage ever looks inside one -- `$fallback = function () { return [...]; };` above
+     * the real `return [...]` is not the config.
+     *
+     * First, the path the file always takes: its top-level statements, in order, and the bodies
+     * on that path that always run -- a namespace, a `declare(...) { }` block, a bare `{ }`
+     * block, a `do { } while` body no `break` or `continue` can leave, and a `try` body with its
+     * `finally` block, where a return in the `finally` replaces one in the `try`. A `catch`
+     * runs only on a throw, so it is not on the path. The first return on that path decides,
+     * array or not, so a guarded override above the default -- `if (file_exists($local)) {
+     * return require $local; } return [...];` -- reads the default.
+     *
+     * Failing that, the first array return inside the file's top-level control flow -- an
+     * `if`/`else`, `try`/`catch`, `switch` or loop -- because PHP returns from the file from
+     * there too, and that is the config `require` would give on the path through it.
+     *
+     * A `throw` is not modelled: both stages treat it as an ordinary statement, so a return
+     * after an unconditional throw can still be read.
+     *
+     * Only an array literal returned in the file's own scope is read. A config built and
+     * returned by a call -- `function cfg() { return [...]; } return cfg();`, or
+     * `return $build();` -- reads as nothing, because the array is in the function, not in
+     * the file.
+     *
      * Null covers three different situations on purpose -- the file did not parse, it has no
-     * return statement, or it returns something other than an array -- because no caller here
-     * can act differently on any of them. The one distinction that does matter, "did not
-     * parse" versus "parsed and had nothing", is not made here: it is on the parser's failure
-     * log, which outlives this call.
+     * return statement of its own, or its return gives something other than an array --
+     * because no caller here can act differently on any of them. The one distinction that does
+     * matter, "did not parse" versus "parsed and had nothing", is not made here: it is on the
+     * parser's failure log, which outlives this call.
      */
     private function returnedArray(string $filePath): ?Array_
     {
         $ast = $this->parser->parseFile($filePath);
 
-        if ($ast === []) {
-            return null;
+        /** @var \SplObjectStorage<Node\Stmt, int> $escapes */
+        $escapes = new \SplObjectStorage();
+        $returnNode = self::pathEnd($ast, $escapes);
+
+        if ($returnNode !== null) {
+            return $returnNode->expr instanceof Array_ ? $returnNode->expr : null;
         }
 
-        $returnNode = $this->nodeFinder->findFirstInstanceOf($ast, Return_::class);
-
-        if (! $returnNode instanceof Return_ || ! $returnNode->expr instanceof Array_) {
-            return null;
-        }
-
-        return $returnNode->expr;
+        return self::firstArrayReturn($ast);
     }
 
     /**
-     * Return the value node of the array item with the given string key, or null.
+     * The first return on the path these statements always take, or null when it runs off the
+     * end without one.
+     *
+     * @param  array<Node>  $stmts
+     * @param  \SplObjectStorage<Node\Stmt, int>  $escapes  escapeDepth()'s memo
      */
-    private static function findArrayItemValue(Array_ $array, string $key): ?Node
+    private static function pathEnd(array $stmts, \SplObjectStorage $escapes): ?Return_
     {
-        foreach ($array->items as $item) {
-            if (! $item->key instanceof Node\Scalar\String_) {
-                continue;
-            }
+        foreach ($stmts as $stmt) {
+            $returnNode = match (true) {
+                $stmt instanceof Return_ => $stmt,
+                $stmt instanceof Stmt\Namespace_, $stmt instanceof Stmt\Declare_ => self::pathEnd($stmt->stmts ?? [], $escapes),
+                $stmt instanceof Stmt\Block => self::pathEnd($stmt->stmts, $escapes),
+                // A break or continue that can leave the do body may skip its return, so such
+                // a body is not on the path. One that belongs to a nested loop cannot.
+                $stmt instanceof Stmt\Do_ => self::escapeDepth($stmt->stmts, $escapes) === 0 ? self::pathEnd($stmt->stmts, $escapes) : null,
+                // The finally block runs last, so a return there replaces one in the try body.
+                // The catch blocks run only on a throw and are left to stage 2.
+                $stmt instanceof Stmt\TryCatch => self::pathEnd($stmt->finally->stmts ?? [], $escapes)
+                    ?? self::pathEnd($stmt->stmts, $escapes),
+                default => null,
+            };
 
-            if ($item->key->value === $key) {
-                return $item->value;
+            if ($returnNode !== null) {
+                return $returnNode;
             }
         }
 
         return null;
+    }
+
+    /**
+     * How many enclosing loops a break or continue among these statements can leave: 0 when
+     * none can leave the list they are in.
+     *
+     * `break` is `break 1`; a loop or switch it sits in takes one level off. A level that is not
+     * a literal number could be anything, so it counts as leaving everything. A closure,
+     * function or class is code of its own and is not looked into.
+     *
+     * Each statement is worked out once and kept in $memo, so nested do bodies -- each asked
+     * about by pathEnd() -- cost one pass over the file, not one per level of nesting.
+     *
+     * @param  array<mixed>  $nodes
+     * @param  \SplObjectStorage<Node\Stmt, int>  $memo
+     */
+    private static function escapeDepth(array $nodes, \SplObjectStorage $memo): int
+    {
+        $depth = 0;
+
+        foreach ($nodes as $node) {
+            if (! $node instanceof Node\Stmt || $node instanceof FunctionLike || $node instanceof ClassLike) {
+                continue;
+            }
+
+            if (! $memo->contains($node)) {
+                $memo[$node] = $node instanceof Stmt\Break_ || $node instanceof Stmt\Continue_
+                    ? ($node->num === null ? 1 : ($node->num instanceof Node\Scalar\Int_ ? $node->num->value : PHP_INT_MAX))
+                    : self::innerEscapeDepth($node, $memo);
+            }
+
+            $depth = max($depth, $memo[$node]);
+        }
+
+        return $depth;
+    }
+
+    /**
+     * escapeDepth() of a statement's own children, less the level a loop or switch takes up.
+     *
+     * @param  \SplObjectStorage<Node\Stmt, int>  $memo
+     */
+    private static function innerEscapeDepth(Node\Stmt $stmt, \SplObjectStorage $memo): int
+    {
+        $depth = 0;
+
+        foreach ($stmt->getSubNodeNames() as $name) {
+            $depth = max($depth, self::escapeDepth(is_array($stmt->{$name}) ? $stmt->{$name} : [$stmt->{$name}], $memo));
+        }
+
+        $takesALevel = $stmt instanceof Stmt\For_ || $stmt instanceof Stmt\Foreach_ || $stmt instanceof Stmt\While_
+            || $stmt instanceof Stmt\Do_ || $stmt instanceof Stmt\Switch_;
+
+        return $takesALevel ? max(0, $depth - 1) : $depth;
+    }
+
+    /**
+     * The array of the first `return [...]` among these nodes, in source order, that the file
+     * itself runs.
+     *
+     * Only statements are walked: a return is a statement, and the only way an expression holds
+     * one is a closure or an anonymous class, which is not the file's code. A function, method
+     * or class declared as a statement is skipped for the same reason.
+     *
+     * @param  array<mixed>  $nodes
+     */
+    private static function firstArrayReturn(array $nodes): ?Array_
+    {
+        foreach ($nodes as $node) {
+            if (! $node instanceof Node\Stmt || $node instanceof FunctionLike || $node instanceof ClassLike) {
+                continue;
+            }
+
+            if ($node instanceof Return_ && $node->expr instanceof Array_) {
+                return $node->expr;
+            }
+
+            foreach ($node->getSubNodeNames() as $name) {
+                $array = self::firstArrayReturn(is_array($node->{$name}) ? $node->{$name} : [$node->{$name}]);
+
+                if ($array !== null) {
+                    return $array;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Return the value node of the array item with the given string key, or null.
+     *
+     * A key written twice keeps its last value in PHP, as it does in parseArray(), so the last
+     * copy is the one returned.
+     */
+    private static function findArrayItemValue(Array_ $array, string $key): ?Node
+    {
+        $value = null;
+
+        foreach ($array->items as $item) {
+            if ($item->key instanceof Node\Scalar\String_ && $item->key->value === $key) {
+                $value = $item->value;
+            }
+        }
+
+        return $value;
     }
 
     /**

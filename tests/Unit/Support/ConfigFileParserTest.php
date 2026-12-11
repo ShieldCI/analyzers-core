@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Enums\ParseFailureCause;
 use ShieldCI\AnalyzersCore\Support\AstParser;
@@ -638,4 +639,590 @@ PHP);
         $this->assertSame([$file], $parser->parsedPaths);
     }
 
+    /**
+     * The config a file returns is the return at its top level. A return inside a closure,
+     * function or `if` above it belongs to that code and must not replace the config (#240).
+     */
+    public function test_a_closure_return_above_the_config_does_not_replace_it(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+$fallback = function () {
+    return ['unrelated' => 1];
+};
+
+return [
+    'server' => 'swoole',
+    'max_execution_time' => 30,
+];
+PHP);
+
+        $this->assertSame(['server', 'max_execution_time'], array_keys($result));
+        $this->assertSame('swoole', $result['server']['value']);
+        $this->assertSame(8, $result['server']['line']);
+    }
+
+    public function test_a_function_return_above_the_config_does_not_replace_it(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+function helper() {
+    return 'x';
+}
+
+return ['server' => 'swoole'];
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+        $this->assertSame('swoole', $result['server']['value']);
+    }
+
+    public function test_a_return_inside_an_if_guarded_function_does_not_replace_the_config(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+if (! function_exists('cfg_default')) {
+    function cfg_default() {
+        return 'x';
+    }
+}
+
+return ['server' => 'swoole'];
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_find_nested_array_key_line_skips_a_closure_return_above_the_config(): void
+    {
+        $file = $this->tempDir.'/config/logging.php';
+        file_put_contents($file, <<<'PHP'
+<?php
+
+$fallback = function () {
+    return ['channels' => ['decoy' => []]];
+};
+
+return [
+    'channels' => [
+        'single' => [],
+    ],
+];
+PHP);
+
+        $parser = new ConfigFileParser(new AstParser());
+
+        $this->assertSame(9, $parser->findNestedArrayKeyLine($file, 'channels', 'single'));
+        $this->assertNull($parser->findNestedArrayKeyLine($file, 'channels', 'decoy'));
+    }
+
+    public function test_a_closure_inside_the_returned_array_is_still_read_as_part_of_it(): void
+    {
+        $file = $this->tempDir.'/config/app.php';
+        file_put_contents($file, <<<'PHP'
+<?php
+
+return [
+    'server' => 'swoole',
+    'nested' => [
+        'child' => 1,
+        'cb' => function () {
+            return ['x' => 1];
+        },
+    ],
+];
+PHP);
+
+        $parser = new ConfigFileParser(new AstParser());
+
+        $this->assertSame(['server', 'nested'], array_keys($parser->parseArray($file)));
+        $this->assertSame(6, $parser->findNestedArrayKeyLine($file, 'nested', 'child'));
+    }
+
+    public function test_the_return_under_a_namespace_statement_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+namespace App;
+
+$fallback = function () {
+    return ['unrelated' => 1];
+};
+
+return ['server' => 'swoole'];
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_the_return_inside_a_braced_namespace_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+namespace App {
+    function helper() {
+        return 'x';
+    }
+
+    return ['server' => 'swoole'];
+}
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_a_braced_namespace_without_a_return_is_passed_over(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+namespace Helpers {
+    function helper() {
+        return ['unrelated' => 1];
+    }
+}
+
+namespace {
+    return ['server' => 'swoole'];
+}
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_the_return_after_a_strict_types_declare_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+declare(strict_types=1);
+
+return ['server' => 'swoole'];
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_the_return_inside_a_declare_block_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+declare(ticks=1) {
+    $fallback = function () {
+        return ['unrelated' => 1];
+    };
+
+    return ['server' => 'swoole'];
+}
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_the_return_inside_a_bare_block_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+{
+    $fallback = function () {
+        return ['unrelated' => 1];
+    };
+
+    return ['server' => 'swoole'];
+}
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_a_top_level_return_that_is_not_an_array_reads_nothing_even_after_a_nested_array_return(): void
+    {
+        $file = $this->tempDir.'/config/app.php';
+        file_put_contents($file, <<<'PHP'
+<?php
+
+$fallback = function () {
+    return ['channels' => ['single' => []]];
+};
+
+return $fallback();
+PHP);
+
+        $parser = new ConfigFileParser(new AstParser());
+
+        $this->assertSame([], $parser->parseArray($file));
+        $this->assertNull($parser->findNestedArrayKeyLine($file, 'channels', 'single'));
+    }
+
+    public function test_a_return_only_inside_a_closure_means_the_file_returns_nothing(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+$fallback = function () {
+    return ['unrelated' => 1];
+};
+PHP);
+
+        $this->assertSame([], $result);
+    }
+
+    /**
+     * PHP returns from the file from inside top-level control flow too, so with no
+     * unconditional top-level return the first array return in the file's own scope is the
+     * config -- what `require` would give on the path through it.
+     */
+    public function test_a_return_inside_a_top_level_try_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+try {
+    return ['server' => 'x'];
+} catch (\Throwable $e) {
+    return [];
+}
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_a_return_inside_a_top_level_switch_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+switch (1) {
+    case 1:
+        return ['server' => 'x'];
+}
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_a_return_inside_a_top_level_if_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+if (true) {
+    return ['server' => 'x'];
+}
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_the_first_branch_of_a_top_level_if_else_is_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+if ($a) {
+    return ['server' => 'x'];
+} else {
+    return ['server' => 'y'];
+}
+PHP);
+
+        $this->assertSame('x', $result['server']['value']);
+    }
+
+    public function test_a_return_in_the_else_branch_is_read_when_the_if_branch_returns_none(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+if ($a) {
+    $b = 1;
+} elseif ($c) {
+    return 'not-an-array';
+} else {
+    return ['server' => 'y'];
+}
+PHP);
+
+        $this->assertSame('y', $result['server']['value']);
+    }
+
+    public function test_a_guarded_require_above_the_default_reads_the_default(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+if (file_exists($local = __DIR__.'/local.php')) {
+    return require $local;
+}
+
+return ['server' => 'default'];
+PHP);
+
+        $this->assertSame('default', $result['server']['value']);
+    }
+
+    public function test_an_unconditional_default_wins_over_an_array_return_inside_an_if(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+if (getenv('APP_ENV') === 'testing') {
+    return ['a' => 1];
+}
+
+return ['b' => 2];
+PHP);
+
+        $this->assertSame(['b'], array_keys($result));
+    }
+
+    /**
+     * The fallback still stops at a scope boundary: a closure, arrow function, anonymous
+     * class, named class or function inside a top-level `if` is not the file's code.
+     */
+    public function test_function_and_class_bodies_inside_a_top_level_if_are_not_read(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+if (true) {
+    $closure = function () {
+        return ['closure' => 1];
+    };
+    $arrow = fn () => ['arrow' => 1];
+    $anonymous = new class {
+        public function config(): array
+        {
+            return ['anonymous' => 1];
+        }
+    };
+
+    if (! class_exists('CfgHolder')) {
+        class CfgHolder
+        {
+            public function config(): array
+            {
+                return ['named' => 1];
+            }
+        }
+    }
+
+    if (! function_exists('cfg_helper')) {
+        function cfg_helper(): array
+        {
+            return ['function' => 1];
+        }
+    }
+
+    return ['server' => 'x'];
+}
+PHP);
+
+        $this->assertSame(['server'], array_keys($result));
+    }
+
+    public function test_a_file_whose_only_array_returns_are_inside_scopes_in_an_if_reads_nothing(): void
+    {
+        $result = $this->parseSource(<<<'PHP'
+<?php
+
+if (true) {
+    $closure = function () {
+        return ['closure' => 1];
+    };
+}
+PHP);
+
+        $this->assertSame([], $result);
+    }
+
+    /**
+     * A duplicated key keeps its last value in PHP, and parseArray() already lets the last
+     * one win; findNestedArrayKeyLine() must read the same copy.
+     */
+    public function test_find_nested_array_key_line_reads_the_last_copy_of_a_duplicated_parent_key(): void
+    {
+        $file = $this->tempDir.'/config/logging.php';
+        file_put_contents($file, "<?php\n\nreturn [\n    'channels' => [\n        'old' => [],\n    ],\n    'channels' => [\n        'single' => [],\n    ],\n];\n");
+
+        $parser = new ConfigFileParser(new AstParser());
+
+        $this->assertSame(8, $parser->findNestedArrayKeyLine($file, 'channels', 'single'));
+        $this->assertNull($parser->findNestedArrayKeyLine($file, 'channels', 'old'));
+    }
+
+    public function test_find_nested_array_key_line_reads_the_last_copy_of_a_duplicated_child_key(): void
+    {
+        // channels has 'single' twice; PHP keeps the second
+        $file = $this->tempDir.'/config/logging.php';
+        file_put_contents($file, "<?php\nreturn [\n    'channels' => [\n        'single' => ['driver' => 'single'],\n        'single' => ['driver' => 'daily'],\n    ],\n];\n");
+
+        $this->assertSame(5, (new ConfigFileParser(new AstParser()))->findNestedArrayKeyLine($file, 'channels', 'single'));
+    }
+
+    /**
+     * A try body, a finally block and a do-while body always run, so a return in one beats a
+     * fallback return after it, as it does under `require`.
+     */
+    public function test_a_return_in_a_try_body_beats_a_later_top_level_return(): void
+    {
+        $result = $this->parseSource("<?php\ntry {\n    return ['driver' => 'redis'];\n} catch (\\Throwable \$e) {\n}\n\nreturn ['driver' => 'file'];\n");
+
+        $this->assertSame('redis', $result['driver']['value']);
+    }
+
+    public function test_a_return_in_a_finally_block_beats_a_later_top_level_return(): void
+    {
+        $result = $this->parseSource("<?php try { \$x = 1; } finally { return ['fin' => 1]; } return ['after' => 1];");
+
+        $this->assertSame(['fin'], array_keys($result));
+    }
+
+    public function test_a_return_in_a_do_while_body_beats_a_later_top_level_return(): void
+    {
+        $result = $this->parseSource("<?php do { return ['inside' => 1]; } while (false); return ['after' => 1];");
+
+        $this->assertSame(['inside'], array_keys($result));
+    }
+
+    public function test_a_return_in_a_finally_block_overrides_one_in_the_try_body(): void
+    {
+        $result = $this->parseSource("<?php try { return ['a' => 1]; } finally { return ['b' => 2]; }");
+
+        $this->assertSame(['b'], array_keys($result));
+    }
+
+    public function test_a_return_in_a_catch_block_does_not_beat_a_later_top_level_return(): void
+    {
+        $result = $this->parseSource("<?php try { \$x = 1; } catch (\\Throwable \$e) { return ['c' => 1]; } return ['d' => 1];");
+
+        $this->assertSame(['d'], array_keys($result));
+    }
+
+    /**
+     * A break or continue can leave a do body before its return, so a body holding one is not
+     * always run and a later top-level return is the config.
+     */
+    public function test_a_do_body_guarded_by_a_break_does_not_beat_the_default(): void
+    {
+        $result = $this->parseSource("<?php\ndo {\n    if (! file_exists(__DIR__.'/local.php')) {\n        break;\n    }\n    return require __DIR__.'/local.php';\n} while (false);\n\nreturn ['default' => 1];\n");
+
+        $this->assertSame(['default'], array_keys($result));
+    }
+
+    public function test_a_do_body_with_a_break_before_its_array_return_does_not_beat_a_later_return(): void
+    {
+        $result = $this->parseSource("<?php do { if (true) { break; } return ['a' => 1]; } while (false); return ['b' => 2];");
+
+        $this->assertSame(['b'], array_keys($result));
+    }
+
+    public function test_a_do_body_with_a_continue_before_its_return_does_not_beat_a_later_return(): void
+    {
+        $result = $this->parseSource("<?php do { if (true) { continue; } return ['a' => 1]; } while (false); return ['b' => 2];");
+
+        $this->assertSame(['b'], array_keys($result));
+    }
+
+    public function test_a_do_body_with_a_break_in_a_bare_block_does_not_beat_a_later_return(): void
+    {
+        $result = $this->parseSource("<?php do { { break; } return ['a' => 1]; } while (false); return ['b' => 2];");
+
+        $this->assertSame(['b'], array_keys($result));
+    }
+
+    public function test_a_do_body_with_a_break_in_a_finally_block_does_not_replace_the_try_return(): void
+    {
+        $result = $this->parseSource("<?php\ntry { return ['a' => 1]; } finally { do { break; return ['f' => 1]; } while (false); }\nreturn ['b' => 2];\n");
+
+        $this->assertSame(['a'], array_keys($result));
+    }
+
+    /**
+     * A catch runs only on a throw, so it is never on the always-taken path, but stage 2 still
+     * reads an array it returns: that is the config require gives when the try body throws.
+     */
+    public function test_an_array_returned_from_a_catch_is_read_when_nothing_else_returns(): void
+    {
+        $result = $this->parseSource("<?php\ntry {\n    \$x = load();\n} catch (\\Throwable \$e) {\n    return ['k' => 'C'];\n}\n");
+
+        $this->assertSame('C', $result['k']['value']);
+    }
+
+    /**
+     * Only a break or continue that can leave the do body stops it being read: one that
+     * belongs to a nested loop or switch, or to a closure or function, cannot.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function doBodyBreakShapes(): array
+    {
+        return [
+            'a break in a foreach' => ['foreach ([1] as $i) { break; }', 'A'],
+            'a break in a switch' => ['switch (1) { case 1: break; }', 'A'],
+            'a break in a loop in a closure' => ['$f = function () { while (true) { break; } };', 'A'],
+            'a break in an alternative-syntax for' => ['for (;;): break; endfor;', 'A'],
+            'a break in a loop in a function' => ['function cfg_loop() { while (true) { break; } }', 'A'],
+            'a break in a loop in a class method' => ['class CfgLoop { public function f() { while (true) { break; } } }', 'A'],
+            'a break 2 from a foreach' => ['foreach ([1] as $i) { break 2; }', 'B'],
+            'a continue 2 from a switch in a while' => ['while (true) { switch (1) { case 1: continue 3; } }', 'B'],
+            'a break 2 from an inner do' => ['do { break 2; } while (0);', 'B'],
+            'a break with a variable level' => ['foreach ([1] as $i) { break $n; }', 'B'],
+        ];
+    }
+
+    #[DataProvider('doBodyBreakShapes')]
+    public function test_a_do_body_is_read_unless_a_break_or_continue_can_leave_it(string $statement, string $expected): void
+    {
+        $result = $this->parseSource("<?php\ndo {\n    ".$statement."\n    return ['k' => 'A'];\n} while (0);\nreturn ['k' => 'B'];\n");
+
+        $this->assertSame($expected, $result['k']['value']);
+    }
+
+    /**
+     * Each do body is scanned for an escaping break once, not once per enclosing do. Nested
+     * do bodies took 0.49 s at 1000 deep and 13.5 s at 4000, against 0.05 s to parse.
+     */
+    public function test_nested_do_bodies_are_read_in_linear_time(): void
+    {
+        $file = $this->tempDir.'/config/app.php';
+        $time = function (int $depth) use ($file): float {
+            file_put_contents($file, "<?php\n".str_repeat("do {\n", $depth)."return ['k' => 'A'];\n".str_repeat("} while (0);\n", $depth)."return ['k' => 'B'];\n");
+            $fastest = INF;
+
+            for ($run = 0; $run < 2; $run++) {
+                $start = microtime(true);
+                $result = (new ConfigFileParser(new AstParser()))->parseArray($file);
+                $fastest = min($fastest, microtime(true) - $start);
+
+                $this->assertSame('A', $result['k']['value']);
+            }
+
+            return $fastest;
+        };
+
+        $small = $time(1000);
+        $large = $time(4000);
+
+        // 4x the depth: about 4x the time when linear, about 16x when quadratic.
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('1000 deep: %.3fs, 4000 deep: %.3fs', $small, $large));
+    }
+
+    /**
+     * @return array<string, array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool, isLiteral: bool, envDefaultIsLiteral: bool}>
+     */
+    private function parseSource(string $source): array
+    {
+        $file = $this->tempDir.'/config/app.php';
+        file_put_contents($file, $source);
+
+        return (new ConfigFileParser(new AstParser()))->parseArray($file);
+    }
 }

@@ -987,6 +987,19 @@ PHP;
     }
 
     /**
+     * The delegates share ConfigFileParser's lookup, so a closure return above the config must
+     * not replace it through them either (#240).
+     */
+    public function test_the_deprecated_delegates_read_the_top_level_return_not_a_closure_above_it(): void
+    {
+        $file = $this->tempDir.'/config/logging.php';
+        file_put_contents($file, "<?php\n\n\$fallback = function () {\n    return ['unrelated' => 1];\n};\n\nreturn [\n    'channels' => [\n        'single' => [],\n    ],\n];\n");
+
+        $this->assertSame(['channels'], array_keys(ConfigFileHelper::parseConfigArray($file)));
+        $this->assertSame(9, ConfigFileHelper::findNestedArrayKeyLine($file, 'channels', 'single'));
+    }
+
+    /**
      * The reason the delegate is deprecated rather than simply kept: it builds its own parser,
      * so there is nowhere for a caller to read the failure from, and a config that would not
      * parse is reported identically to one that defines no keys.
