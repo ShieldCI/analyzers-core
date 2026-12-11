@@ -37,6 +37,19 @@ class FileParserTest extends TestCase
         }
     }
 
+    /**
+     * getCodeSnippet() answers null for a path with a NUL byte, as for any path it cannot
+     * read, instead of the ValueError LineIndexedFile::open() once threw for it (#259).
+     */
+    public function testGetCodeSnippetReturnsNullForAPathContainingANulByte(): void
+    {
+        $file = $this->testDir . '/a.php';
+        file_put_contents($file, "<?php");
+
+        $this->assertNull(FileParser::getCodeSnippet($this->testDir . "/a\0b", 1));
+        $this->assertSame("<?php\n", FileParser::getCodeSnippet($file, 1));
+    }
+
     public function testExtractNamespaceReturnsNamespace(): void
     {
         $file = $this->testDir . '/test.php';
