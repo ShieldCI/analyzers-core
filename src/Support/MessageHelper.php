@@ -188,9 +188,11 @@ class MessageHelper
      * placeholder naming an environment variable, each as the whole value; a config
      * lookup by key name; a call on a variable or no arguments; a static call of a
      * capitalised class with one short number, as in Str::random(60)), call
-     * (string literals inside a call), dump (var_dump's string(N) "..."), quoted (one
-     * quoted string, or a run of concatenated ones), escaped (a JSON-escaped string),
-     * list, object, plain.
+     * (string literals inside a call, except a hash algorithm's name as the first
+     * argument of a hash function, HASH_ALGORITHM), dump (var_dump's string(N) "..."),
+     * quoted (one quoted string, or a run of concatenated ones), escaped (a JSON-escaped
+     * string), list, object, plain. Longer dump values are kept only in a dump's own
+     * form (DUMP_VALUE).
      */
     private const KEYED_VALUE = '/\G(?:(?<keep>(?:null|true|false|none|undefined|~|\?|:\w++'
         .'|bool\((?:true|false)\)|int\([01]\)|array\(\d++\)|float\(-?\d{1,3}+(?:\.\d{1,3}+)?\)'
@@ -208,16 +210,66 @@ class MessageHelper
         .'|(?<plain>[^\s&;,)\]]))/Ai';
 
     /**
+     * A value under a bracketed key and '=>', the form var_dump (["token"]=>) and
+     * print_r ([token] =>) print, that is a dump holding no secret: an int(...) of up to
+     * three digits (int(1234) may be a PIN and stays redacted), a float(...) of up to
+     * three digits, or of four or five with a fraction (float(1234.5); a whole
+     * float(1234) may be a PIN too), with up to five digits after the point, an
+     * object(Class)#N (M) before its '{', or
+     * print_r's Array or "Class Object" before the line break and '(' that open its
+     * entries. The class must have a class name's shape (PHP_CLASS_NAME), so a
+     * credential-like word ("Zq8Wv7Ux3k Object", "object(hunter2xyz)") is redacted, and
+     * after a ':' or '=' key none of these is kept ("token: float(12345.6789)").
+     */
+    private const DUMP_VALUE = '/\G(?:(?:int\(-?\d{1,3}+\)|float\(-?(?:\d{1,3}+(?:\.\d{1,5}+)?|\d{4,5}+\.\d{1,5}+)\))(?=[\s"\',)\]}]|\z)'
+        .'|object\('.self::PHP_CLASS_NAME.'\)\#\d++[ \t]++\(\d++\)(?=[ \t]*+\{)'
+        .'|(?:Array|'.self::PHP_CLASS_NAME.'[ \t]++Object)(?=[ \t]*+\r?+\n[ \t]*+\())/A';
+
+    /**
+     * A PHP class name that does not look like a credential: stdClass, or StudlyCase
+     * parts of letters only (User, OrderItem), optionally namespaced (App\Models\User).
+     * A part with a digit or two capitals in a row (Zq8Wv7Ux3k, Hunter2xyz) is not one.
+     * Case-sensitive.
+     */
+    private const PHP_CLASS_NAME = '(?:\\\\?+(?:stdClass|(?:[A-Z][a-z]++)++)(?:\\\\(?:[A-Z][a-z]++)++)*+)';
+
+    /**
      * A PHP variable expression that ends the value: $name or Class::$name, then any
-     * ->name, ?->name, ['name'] or [N], or a call of a request or config lookup method
-     * with one quoted name (->input('password')), optionally followed by "?? null"
-     * (or true/false). It is kept only when it reads as code (see isCodeVariable()),
+     * ->name, ?->name, ->name() without arguments, ['name'] or [N], or a call of a
+     * request or config lookup method with one quoted name (->input('password'),
+     * ->validated('password')) and an optional default, optionally followed by "??" and
+     * a fallback. A default or fallback is null, true, false, a number of up to five
+     * digits or a quoted string; a quoted one that is not empty is redacted where the
+     * expression is kept (see redactDefaultLiterals()), so "?? 'hunter2xyz'" does not
+     * show the literal. It is kept only when it reads as code (see isCodeVariable()),
      * since a password may start with '$'. Names have no digits.
      */
     private const VARIABLE_VALUE = '/\G(?:[a-z_\\\\][\w\\\\]*+::)?\$[a-z_]++'
-        .'(?:\??->(?:(?:input|get|post|query|string|header|cookie|old|json|session|server)\((?:\'[a-z_.]++\'|"[a-z_.]++")\)|[a-z_]++)'
+        .'(?:\??->(?:(?:input|get|post|query|string|str|integer|boolean|float|date|header|cookie|old|json|session|server'
+        .'|validated|safe|route)\((?:\'[a-z_.]++\'|"[a-z_.]++")(?:[ \t]*+,[ \t]*+'.self::VARIABLE_DEFAULT.')?+\)|[a-z_]++(?:\(\))?+)'
         .'|\[(?:\'[a-z_]++\'|"[a-z_]++"|\d++)\])*+'
-        .'(?=[ \t]*+(?:\?\?[ \t]*+(?:null|true|false)(?!\w)[ \t]*+)?(?:[,;)\]}"\'\r\n]|\z))/Ai';
+        .'(?:[ \t]*+\?\?[ \t]*+'.self::VARIABLE_DEFAULT.')?+'
+        .'(?=[ \t]*+(?:[,;)\]}"\'\r\n]|\z))/Ai';
+
+    /** A default argument or "??" fallback in VARIABLE_VALUE: a literal, a short number or one quoted string. */
+    private const VARIABLE_DEFAULT = '(?:(?:null|true|false|-?\d{1,5}+)(?![\w.])|'.self::SINGLE_QUOTED.'|'.self::DOUBLE_QUOTED.')';
+
+    /** A quoted default or fallback in a kept VARIABLE_VALUE, after its ',' or "??". */
+    private const VARIABLE_DEFAULT_LITERAL = '/(?:,|\?\?)[ \t]*+\K(?:'.self::SINGLE_QUOTED.'|'.self::DOUBLE_QUOTED.')/';
+
+    /**
+     * A call of one of PHP's hash functions, whose first argument is the algorithm, up
+     * to that argument when it is a quoted string that is exactly the name of a hash
+     * algorithm followed by another argument (hash('sha256', $token)), which holds no
+     * secret. Any other literal is still redacted: hash('abc123def456', $x), the key of
+     * hash_hmac('sha256', $data, 'key'), an algorithm's name as the only argument
+     * (Hash::make('bcrypt')), and the first argument of any other function
+     * (password_hash('md5', ...), crypt('sha512', ...)), which may be the password
+     * itself. Read at a value's start, and by the floor at a value it captured
+     * (isKeptFloorValue()), which ends at the ','.
+     */
+    private const HASH_ALGORITHM = '/\G\\\\?+(?:hash|hash_hmac|hash_file|hash_hmac_file|hash_init|hash_pbkdf2|hash_hkdf)[ \t]*+\([ \t]*+(["\'])(?:md5|sha1|sha(?:224|256|384|512)(?:\/(?:224|256))?+|sha3-(?:224|256|384|512)'
+        .'|crc32[bc]?+|xxh(?:32|64|3|128)|ripemd(?:128|160|256|320)|whirlpool|fnv1a?(?:32|64)|bcrypt|argon2id?+)\1(?=[ \t]*+,)/Ai';
 
     /**
      * A secret word as a whole name or a whole word part of one ($token, $api_key,
@@ -276,6 +328,48 @@ class MessageHelper
     private const SENTENCE = '(?:[A-Z][a-z]*+|[A-Z]{2,5}+)(?:[ \t]++(?:[a-z][a-z-]*+(?:\'[a-z]++)?|\d{1,3}+),?){2,}+\.?';
 
     /**
+     * A quoted value of one to four words of letters, each capitalised, lower-case or
+     * an acronym of up to five capitals, with an optional '.' or '!' ("Invalid token",
+     * "Invalid API key.", "Unauthenticated."), or the same words running to the end of
+     * the line (print_r's "[token] => Invalid token"). isStatusPhrase() decides whether
+     * its words make it an outcome message.
+     */
+    private const QUOTED_PHRASE = '/\G(?:(\\\\?["\'])('.self::PHRASE_WORDS.')[.!]?\1(?![ \t]*+\.)|('.self::PHRASE_WORDS.')[.!]?(?=[ \t]*+(?:[\r\n]|\z)))/A';
+
+    private const PHRASE_WORDS = '(?:[A-Z]?[a-z]++|[A-Z]{2,5}+)(?:[ \t]++(?:[A-Z]?[a-z]++|[A-Z]{2,5}+)){0,3}+';
+
+    /** var_dump's "string(N) " before a quoted value, which the status-phrase guard reads past. */
+    private const DUMP_STRING_PREFIX = '/\Gstring\(\d++\)[ \t]*+/A';
+
+    /** A whole word that is a STATUS_WORD, in any case. */
+    private const STATUS_WORD_WHOLE = '/\A'.self::STATUS_WORD.'\z/i';
+
+    /**
+     * The words, other than status words and the key's own word, that an outcome
+     * phrase may hold ("Invalid API key.", "Your token expired"). Any other word
+     * ("Invalid hunter token") may be a secret, so the phrase is redacted.
+     */
+    private const STATUS_PHRASE_WORD = '/\A(?:the|your|is|has|been|not|api|access|refresh|csrf|jwt|reset)\z/i';
+
+    /**
+     * Laravel's own password messages that no other guard reads, as the whole quoted
+     * value under a password key: auth.failed and auth.throttle, which name the password
+     * as "credentials" or "login", and the Password::uncompromised() rule's message
+     * (validation.password.uncompromised, "The given :attribute has appeared in a data
+     * leak. Please choose a different :attribute.", rendered for a password). Only these
+     * exact texts: "login" and "credentials" name a password in no other message ("Admin
+     * login is hunter."), and any other value of more than one sentence is redacted, as
+     * the previous release did, since a later sentence may give the password ("The
+     * password has expired. Use sunshine instead.").
+     */
+    private const LARAVEL_AUTH_MESSAGE = '/\G(\\\\?["\'])(?:These credentials do not match our records\.'
+        .'|Too many login attempts\. Please try again in \d{1,5}+ seconds\.'
+        .'|The given password has appeared in a data leak\. Please choose a different password\.)\1(?![ \t]*+\.)/A';
+
+    /** A key word of the password family (KEY_WORD), under which LARAVEL_AUTH_MESSAGE is kept. */
+    private const PASSWORD_KEY_WORD = '/\A(?:passw(?:or)?d|passphrase|pwd|pass)\z/i';
+
+    /**
      * How a message sentence ends: on a status word ("CSRF token mismatch.", "Your
      * token has expired"), or with a full stop after four or more words ("The password
      * field is required."). Matched against the sentence without its closing quote.
@@ -319,10 +413,16 @@ class MessageHelper
      *   capitalised or status words ("403 Forbidden", "HTTP 403 forbidden");
      * - a status word alone or before a bracketed code ("Unauthenticated.",
      *   "Forbidden (403)");
+     * - a negation, status word, "bad" or "malformed" followed only by what it is said
+     *   of, an authentication term ("Invalid token.", "Not authorized", "Invalid API
+     *   key"); "Invalid abc123def456" is a status word before a credential;
      * - a plain word (lower-case, or capitalised once, up to 16 letters) followed
      *   directly by a verb or status word, then plain words ("Token has expired",
      *   "Access denied for user admin@example.com"); a mixed-case token
-     *   ("qWeRtYuIoP is invalid") is a credential.
+     *   ("qWeRtYuIoP is invalid") is a credential;
+     * - an acronym of two to five capitals, up to two verbs and a status word, and
+     *   nothing else ("JWT expired", "JWT has expired"), so "JWT hunterxyz" and
+     *   "ABCDE is hunterpassword" are a scheme and a credential.
      * Any other first word is a scheme, so "Custom abcdefghijkl was not accepted" is a
      * credential followed by prose, and so is "Correct horse battery staple".
      */
@@ -330,17 +430,33 @@ class MessageHelper
         .'|missing|no|not|unable|cannot|could|access|permission|request)[.,;:!?)]*+(?:[ \t]++'.self::AUTHORIZATION_WORD.'){3,}+'
         .'|(?:http(?:\/\d(?:\.\d)?+)?+[ \t]++)?+[1-5]\d\d(?:[ \t]++(?:(?-i:[A-Z][a-z]++)|'.self::STATUS_WORD.'))*+'
         .'|'.self::STATUS_WORD.'[.!]*+(?:[ \t]++\([1-5]\d\d\))?+'
+        .'|(?:not|no|bad|malformed|'.self::STATUS_WORD.')[ \t]++(?:api[ \t]++)?+(?:token|credentials?|key|signature|session|header'
+        .'|authori[sz]ed|authenticated|permitted|allowed)[.!]*+'
+        .'|(?-i:[A-Z]{2,5}+)(?:[ \t]++'.self::VERB_WORD.'(?![a-z])){0,2}+[ \t]++'.self::STATUS_WORD.'[.!]*+'
         .'|(?-i:[A-Z]?[a-z]{1,15}+)[ \t]++(?:'.self::VERB_WORD.'|'.self::STATUS_WORD.')[.,;:!?)]*+(?:[ \t]++'.self::AUTHORIZATION_WORD.')*+'
         .')[ \t]*+\z/i';
+
+    /**
+     * A status word and a '.', '!' or ':' that open an Authorization value before
+     * something else ("Unauthenticated. Bearer abc"): kept, and the rest is redacted as
+     * a header value of its own.
+     */
+    private const AUTHORIZATION_STATUS_PREFIX = '/\A'.self::STATUS_WORD.'[.!:][ \t]++(?=\S)/i';
 
     private const AUTHORIZATION_WORD = '(?:[\w.+-]++@[\w-]++(?:\.[\w-]++)++|(?-i:[A-Z]?[a-z]++)|\d{1,3}+)[.,;:!?)]*+';
 
     /**
      * A PHP constant as the value in a PHP array ('password' => PASSWORD_DEFAULT):
-     * upper-case parts joined by '_', before the end of the entry. print_r prints a
-     * string value bare, so only a quoted key (not [password]) takes this.
+     * upper-case parts joined by '_', optionally after a '\' (\PASSWORD_DEFAULT), or a
+     * class constant, whose name may be a single upper-case word, after self::,
+     * static::, parent:: or a class name of PHP_CLASS_NAME's shape (self::DEFAULT_PASSWORD,
+     * static::TOKEN, Foo\Bar::SECRET), before the end of the entry. print_r prints a
+     * string value bare, so only a quoted key (not [password]) takes this. A lower-case or
+     * mixed-case name (self::hunter2xyz) and a credential-like class (Hunter2xyz::A,
+     * Zq8Wv7Ux3k::A) are still redacted.
      */
-    private const PHP_CONSTANT = '/\G(?-i:[A-Z][A-Z0-9]*+(?:_[A-Z0-9]++)++)(?=[ \t]*+(?:[,;)\]\r\n]|\z))/A';
+    private const PHP_CONSTANT = '/\G(?-i:(?:self|static|parent|'.self::PHP_CLASS_NAME.')::[A-Z][A-Z0-9_]*+'
+        .'|\\\\?[A-Z][A-Z0-9]*+(?:_[A-Z0-9]++)++)(?=[ \t]*+(?:[,;)\]\r\n]|\z))/A';
 
     /**
      * What follows print_r's "[token] => " when the value is empty: the separator has
@@ -355,8 +471,12 @@ class MessageHelper
     /** A whole value that is a ${NAME} placeholder. */
     private const ENV_PLACEHOLDER_VALUE = '/\A'.self::ENV_PLACEHOLDER.'\z/';
 
-    /** A list item that holds no secret: a literal or a short number. */
-    private const LIST_LITERAL = '/\G(?:null|true|false|-?\d{1,5}+)(?![\w.])/Ai';
+    /**
+     * A list item that holds no secret: a literal or a short number, with up to five
+     * digits on each side of an optional decimal point (-1.5, 42.0). A longer number
+     * (123456.5) may be a secret and is taken as the value.
+     */
+    private const LIST_LITERAL = '/\G(?:null|true|false|-?\d{1,5}+(?:\.\d{1,5}+)?)(?![\w.])/Ai';
 
     /** A bare single-word key followed by a number of up to five digits is prose ("Token: 3 of 4"). */
     private const BARE_WORD_NUMBER = '/\G\d{1,5}+(?![\w.-])/A';
@@ -749,6 +869,8 @@ class MessageHelper
      * - the first word of a sentence after a spaced '=' ("password = This is wrong",
      *   SPACED_EQUALS_PROSE), an article or demonstrative;
      * - a ${NAME} placeholder ("password = ${DB_PASSWORD}"), upper-case and nothing else;
+     * - a hash function's call up to its algorithm ("token=hash('sha256', $token)",
+     *   HASH_ALGORITHM), whose literals the keyed rule redacts;
      * - in the colon form only, a variable or $this property whose name starts lower-case
      *   and is the key itself, in camelCase or snake_case ("api_key: $this->apiKey",
      *   "Foo::make(api_key: $apiKey)"), so "password = $uperSecret", "token=$Token" and
@@ -762,6 +884,12 @@ class MessageHelper
         }
 
         if (preg_match(self::ENV_PLACEHOLDER_VALUE, $value) === 1) {
+            return true;
+        }
+
+        // A hash call up to its algorithm ("token=hash('sha256', $token)" captures
+        // "hash('sha256'"): the keyed rule redacts any literal after it.
+        if (preg_match(self::HASH_ALGORITHM, $message, $call, 0, $at) === 1 && $call[0] === $value) {
             return true;
         }
 
@@ -1048,7 +1176,7 @@ class MessageHelper
     {
         // Each check below fails closed: a pattern that fails to run reads as "not
         // prose" or "not a rule", so the value goes on to be redacted.
-        if (self::isEmptyInEnclosingString($view, max(0, $viewOffset - ($offset - $start)), $viewOffset, $open, $close)) {
+        if (self::isEmptyInEnclosingString($view, max(0, $viewOffset - ($offset - $start)), $viewOffset, $open, $close, ! str_contains($sep, '='))) {
             return null;
         }
 
@@ -1075,10 +1203,8 @@ class MessageHelper
             return null;
         }
 
-        // A message sentence under a quoted or bracketed key ({"token":"CSRF token mismatch."}).
-        if ($close !== '' && ! str_contains(str_replace('=>', '', $sep), '=') && preg_match(self::QUOTED_SENTENCE, $view, $sentence, 0, $viewOffset) === 1
-            && preg_match(self::SENTENCE_ENDING, rtrim($sentence[0], '"\'\\')) === 1
-            && preg_match(self::SENTENCE_VERB, $sentence[0]) === 1 && self::sentenceNamesKey($sentence[0], $key)) {
+        // A message under a quoted or bracketed key ({"token":"CSRF token mismatch."}).
+        if ($close !== '' && ! str_contains(str_replace('=>', '', $sep), '=') && self::isMessageValue($view, $viewOffset, $key)) {
             return null;
         }
 
@@ -1115,9 +1241,12 @@ class MessageHelper
      */
     private static function redactValueAt(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start): array|false|null
     {
-        // A variable expression that reads as code ($this->apiKey, $token).
-        if (preg_match(self::VARIABLE_VALUE, $message, $variable, 0, $offset) === 1 && self::isCodeVariable($variable[0])) {
-            return null;
+        // A variable expression that reads as code ($this->apiKey, $token), with any
+        // quoted default or fallback in it redacted.
+        if (preg_match(self::VARIABLE_VALUE, $message, $variable, 0, $offset) === 1 && self::isCodeVariable(self::withoutDefaults($variable[0]))) {
+            $kept = self::redactDefaultLiterals($variable[0]);
+
+            return $kept === $variable[0] ? null : [strlen($variable[0]), $kept];
         }
 
         // An "auth" key naming its driver ({"auth":"none"}) holds no secret.
@@ -1137,6 +1266,11 @@ class MessageHelper
             return null;
         }
 
+        // A dump value in a dump's own form (["token"]=> int(42), [token] => Array).
+        if (str_starts_with($open, '[') && str_ends_with($close, ']') && str_contains($sep, '=>') && preg_match(self::DUMP_VALUE, $message, $unused, 0, $offset) === 1) {
+            return null;
+        }
+
         $matched = preg_match(self::KEYED_VALUE, $message, $value, PREG_UNMATCHED_AS_NULL, $offset);
 
         if ($matched !== 1 || $value['keep'] !== null) {
@@ -1144,7 +1278,10 @@ class MessageHelper
         }
 
         if ($value['call'] !== null) {
-            return [strlen($value['call']), self::redactQuotedStrings($value['call'])];
+            // A hash algorithm's name as the first argument is kept (hash('sha256', $token)).
+            $algorithm = preg_match(self::HASH_ALGORITHM, $value['call'], $first) === 1 ? $first[0] : '';
+
+            return [strlen($value['call']), $algorithm.self::redactQuotedStrings(substr($value['call'], strlen($algorithm)))];
         }
 
         // An empty string holds no secret ({"password":""}, string(0) "").
@@ -1247,19 +1384,27 @@ class MessageHelper
      * Whether a key that sits inside an enclosing quoted string ("token: " in
      * {"message":"token: "}) has no value: what follows its separator is that string's
      * closing quote (after any escaped line break or tab written out, as in
-     * "Password:\n"), then (after any whitespace, as in pretty-printed JSON) the end, a
-     * closing ) ] or }, or a , ; or : that is followed by another quoted string (also a
-     * JSON-escaped one), an opening bracket or the end. In a list (the string follows
-     * '[' or ','), the next item may also be a literal or a short number
-     * (["token: ", 42]). A quote followed by anything else (PGPASSWORD="hunter2",
+     * "Password:\n", also double-escaped inside a JSON string after a ':' key,
+     * \"Password:\\n\", but not after '=', where the previous release took it), then
+     * (after any whitespace, as in pretty-printed JSON) the end, a closing ) ] or }, or
+     * a , ; or : that is followed by another quoted string (also a JSON-escaped one), an
+     * opening bracket or the end. In a list (the string follows '[' or ','), the next
+     * item may also be a literal or a short number, LIST_LITERAL (["token: ", 42],
+     * ["token: ", -1.5]). A quote followed by anything else (PGPASSWORD="hunter2",
      * "PGPASSWORD=" hunter2, 'password=';hunter2) may open a value.
      */
-    private static function isEmptyInEnclosingString(string $message, int $start, int $offset, string $open, string $close): bool
+    private static function isEmptyInEnclosingString(string $message, int $start, int $offset, string $open, string $close, bool $colon): bool
     {
         $quote = ltrim($open, '[');
 
-        while (in_array(substr($message, $offset, 2), ['\\n', '\\r', '\\t'], true)) {
-            $offset += 2;
+        while (true) {
+            if (in_array(substr($message, $offset, 2), ['\\n', '\\r', '\\t'], true)) {
+                $offset += 2;
+            } elseif ($colon && in_array(substr($message, $offset, 3), ["\x5C\x5Cn", "\x5C\x5Cr", "\x5C\x5Ct"], true)) {
+                $offset += 3;
+            } else {
+                break;
+            }
         }
 
         if ($close !== '' || $quote === '' || substr($message, $offset, strlen($quote)) !== $quote) {
@@ -1308,13 +1453,86 @@ class MessageHelper
     }
 
     /**
+     * Whether the value at $offset of $view is a message rather than a secret: a
+     * sentence (QUOTED_SENTENCE) that ends as a message does, holds a verb or status
+     * word and names the key; one of Laravel's stock password messages under a password
+     * key (LARAVEL_AUTH_MESSAGE); or a short outcome phrase (QUOTED_PHRASE,
+     * isStatusPhrase()), also after var_dump's "string(N) ". Any other value of two or
+     * more sentences is redacted.
+     */
+    private static function isMessageValue(string $view, int $offset, string $key): bool
+    {
+        if (preg_match(self::QUOTED_SENTENCE, $view, $sentence, 0, $offset) === 1 && self::isMessageSentence(rtrim($sentence[0], '"\'\\'), $key)) {
+            return true;
+        }
+
+        if (preg_match(self::PASSWORD_KEY_WORD, self::keyWord($key)) === 1 && preg_match(self::LARAVEL_AUTH_MESSAGE, $view, $unused, 0, $offset) === 1) {
+            return true;
+        }
+
+        // Only the phrase guard reads past var_dump's "string(N) ": a sentence there stays
+        // redacted, as in the previous release ("string(25) \"The password is sunshine.\"").
+        $offset += preg_match(self::DUMP_STRING_PREFIX, $view, $prefix, 0, $offset) === 1 ? strlen($prefix[0]) : 0;
+
+        return preg_match(self::QUOTED_PHRASE, $view, $phrase, 0, $offset) === 1
+            && self::isStatusPhrase($phrase[2] !== '' ? $phrase[2] : $phrase[3] ?? '', $key);
+    }
+
+    /**
+     * Whether one sentence reads as a message for its key: it ends as a message does
+     * (SENTENCE_ENDING), holds a verb or status word (SENTENCE_VERB) and names the key's
+     * secret word.
+     */
+    private static function isMessageSentence(string $sentence, string $key): bool
+    {
+        return preg_match(self::SENTENCE_ENDING, $sentence) === 1 && preg_match(self::SENTENCE_VERB, $sentence) === 1
+            && self::sentenceNamesKey($sentence, $key);
+    }
+
+    /** The secret word a key name ends in (KEY_WORD), or '' when it ends in none. */
+    private static function keyWord(string $key): string
+    {
+        return preg_match(self::KEY_WORD, self::keyTail($key), $word) === 1 ? $word[0] : '';
+    }
+
+    /**
+     * Whether a phrase of one to four words states an outcome for its key: a single
+     * capitalised status word ("Unauthenticated", "Forbidden"), or a status word, the
+     * key's secret word and only words of STATUS_PHRASE_WORD ("Token expired", "Invalid
+     * token", "Invalid API key"). A lower-case word alone ("invalid") and a phrase with
+     * any other word ("Invalid hunter token", "Sunshine expired") are redacted.
+     */
+    private static function isStatusPhrase(string $phrase, string $key): bool
+    {
+        $words = preg_split('/[ \t]++/', $phrase) ?: [];
+
+        if (count($words) === 1) {
+            return ctype_upper($phrase[0]) && preg_match(self::STATUS_WORD_WHOLE, $phrase) === 1;
+        }
+
+        $status = false;
+
+        foreach ($words as $word) {
+            $isStatus = preg_match(self::STATUS_WORD_WHOLE, $word) === 1;
+            $status = $status || $isStatus;
+
+            if (! $isStatus && preg_match(self::STATUS_PHRASE_WORD, $word) !== 1 && ! self::sentenceNamesKey($word, $key)) {
+                return false;
+            }
+        }
+
+        return $status && self::sentenceNamesKey($phrase, $key);
+    }
+
+    /**
      * Whether a sentence names the secret word its key ends in ("The token has
      * expired." under token, "The password field is required." under password).
      */
     private static function sentenceNamesKey(string $sentence, string $key): bool
     {
-        return preg_match(self::KEY_WORD, self::keyTail($key), $word) === 1
-            && preg_match('/\b'.$word[0].'\b/i', $sentence) === 1;
+        $word = self::keyWord($key);
+
+        return $word !== '' && preg_match('/\b'.$word.'\b/i', $sentence) === 1;
     }
 
     /**
@@ -1363,6 +1581,28 @@ class MessageHelper
     }
 
     /**
+     * A variable expression without its defaults and fallback, so that their text
+     * ("?? 'token'") is not read as a name of the variable (isCodeVariable()).
+     */
+    private static function withoutDefaults(string $expression): string
+    {
+        return preg_replace('/[ \t]*+(?:,|\?\?)[ \t]*+'.self::VARIABLE_DEFAULT.'/i', '', $expression) ?? '';
+    }
+
+    /**
+     * A kept variable expression with each quoted default or fallback that is not
+     * empty redacted ($request->input('password', '***'), $data['password'] ?? '***').
+     */
+    private static function redactDefaultLiterals(string $expression): string
+    {
+        return preg_replace_callback(
+            self::VARIABLE_DEFAULT_LITERAL,
+            static fn (array $match): string => strlen($match[0]) === 2 ? $match[0] : $match[0][0].'***'.$match[0][0],
+            $expression
+        ) ?? '***'; // Fail closed: drop the whole value.
+    }
+
+    /**
      * Redact the credential in an Authorization header value.
      *
      * The value ends at $terminator (an unescaped quote) when one is given. Within
@@ -1372,9 +1612,12 @@ class MessageHelper
      * redacts the rest; a lone token that is not a plain word is redacted whole. A
      * plain word ("denied", "header in request") is prose and is left alone, and so is
      * a value that is prose as a whole (AUTHORIZATION_PROSE: "This action is
-     * unauthorized.", "403 Forbidden"), read without its escape sequences.
+     * unauthorized.", "403 Forbidden"), read without its escape sequences. A status
+     * word that opens the value before something else (AUTHORIZATION_STATUS_PREFIX:
+     * "Unauthenticated. Bearer abc") is kept, once, and the rest is redacted as a value
+     * of its own.
      */
-    private static function redactAuthorizationValue(string $value, string $terminator): string
+    private static function redactAuthorizationValue(string $value, string $terminator, bool $afterStatus = false): string
     {
         $end = $terminator === '' ? strlen($value) : self::quotedLength($value, $terminator);
         $header = substr($value, 0, $end);
@@ -1384,6 +1627,10 @@ class MessageHelper
 
         if (preg_match(self::AUTHORIZATION_PROSE, $view) === 1) {
             return $value;
+        }
+
+        if (! $afterStatus && preg_match(self::AUTHORIZATION_STATUS_PREFIX, $header, $prefix) === 1) {
+            return $prefix[0].self::redactAuthorizationValue(substr($value, strlen($prefix[0])), $terminator, true);
         }
 
         // A scheme word with a colour code or reset glued to it ("Token\e[0m abc") is read
