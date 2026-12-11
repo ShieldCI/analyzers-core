@@ -440,6 +440,36 @@ class CodeHelperTest extends TestCase
         $this->assertFalse(CodeHelper::isValidMethodName('my_method'));
     }
 
+    public function testIsValidMethodNameAcceptsEveryMagicMethod(): void
+    {
+        $magic = [
+            '__construct', '__destruct', '__call', '__callStatic', '__get', '__set', '__isset',
+            '__unset', '__sleep', '__wakeup', '__serialize', '__unserialize', '__toString',
+            '__invoke', '__set_state', '__clone', '__debugInfo',
+        ];
+
+        foreach ($magic as $name) {
+            $this->assertTrue(CodeHelper::isValidMethodName($name), $name);
+        }
+    }
+
+    public function testIsValidMethodNameComparesMagicMethodsCaseInsensitively(): void
+    {
+        // PHP method names are case-insensitive, so these declare the magic methods.
+        $this->assertTrue(CodeHelper::isValidMethodName('__tostring'));
+        $this->assertTrue(CodeHelper::isValidMethodName('__CONSTRUCT'));
+        $this->assertTrue(CodeHelper::isValidMethodName('__Set_State'));
+    }
+
+    public function testIsValidMethodNameRejectsOtherDoubleUnderscoreNames(): void
+    {
+        $this->assertFalse(CodeHelper::isValidMethodName('__not valid!'));
+        $this->assertFalse(CodeHelper::isValidMethodName('__foo'));
+        $this->assertFalse(CodeHelper::isValidMethodName('__'));
+        $this->assertFalse(CodeHelper::isValidMethodName('__construct '));
+        $this->assertFalse(CodeHelper::isValidMethodName('__constructor'));
+    }
+
     public function testCalculateSimilarityWithOneEmptyString(): void
     {
         $similarity = CodeHelper::calculateSimilarity('', 'test');
@@ -1317,5 +1347,263 @@ class CodeHelperTest extends TestCase
         $this->assertSame(2, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &$x = A ? 1 : 2) {} }'));
         $this->assertSame(2, CodeHelper::calculateComplexity('function f(?int &$x = A ? 1 : 2) {}'));
         $this->assertSame(1, CodeHelper::calculateComplexity('class A { public function __construct(private(set) ?int &$x'));
+    }
+
+    /**
+     * Two inputs of `$v = 1;` statements, the first statement differing, built so the
+     * normalized form (statements joined by one space) is exactly $length bytes long.
+     *
+     * @return array{string, string}
+     */
+    private static function similarityPairOfNormalizedLength(int $length): array
+    {
+        $filler = array_fill(0, 511, '$v = 1;');
+        $first = $length - 8 * 511;
+
+        return [
+            implode("\n", ['$x = 1'.str_repeat('0', $first - 7).';', ...$filler]),
+            implode("\n", ['$x = 2'.str_repeat('0', $first - 7).';', ...$filler]),
+        ];
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function numberedStatements(int $count): array
+    {
+        $statements = [];
+        for ($i = 0; $i < $count; $i++) {
+            $statements[] = "\$v{$i} = {$i};";
+        }
+
+        return $statements;
+    }
+
+    /**
+     * $count functions, with the opening brace on its own line (Allman) or on the signature
+     * line (K&R).
+     */
+    private static function functions(int $count, bool $allman): string
+    {
+        $code = '';
+        for ($i = 0; $i < $count; $i++) {
+            $code .= $allman
+                ? "function f{$i}(\$x)\n{\n    return \$x + {$i};\n}\n"
+                : "function f{$i}(\$x) {\n    return \$x + {$i};\n}\n";
+        }
+
+        return $code;
+    }
+
+    public function testCalculateSimilarityAtTheCapComparesCharacters(): void
+    {
+        [$code1, $code2] = self::similarityPairOfNormalizedLength(4096);
+        $this->assertSame(4096, strlen(CodeHelper::normalizeCode($code1)));
+
+        // One character in 4096 differs.
+        $this->assertSame(99.98, CodeHelper::calculateSimilarity($code1, $code2));
+    }
+
+    /**
+     * The similarity master computed for any input: levenshtein() over the whole normalized
+     * codes.
+     */
+    private static function characterSimilarity(string $code1, string $code2): float
+    {
+        $code1 = CodeHelper::normalizeCode($code1);
+        $code2 = CodeHelper::normalizeCode($code2);
+        $maxLength = max(strlen($code1), strlen($code2));
+
+        return $maxLength === 0 ? 100.0 : round((1 - (levenshtein($code1, $code2) / $maxLength)) * 100, 2);
+    }
+
+    public function testCalculateSimilarityJustOverTheCapMatchesCharactersForANearDuplicate(): void
+    {
+        [$code1, $code2] = self::similarityPairOfNormalizedLength(4097);
+        $this->assertSame(4097, strlen(CodeHelper::normalizeCode($code1)));
+
+        // Only one character differs, so the differing middle is under the cap.
+        $this->assertSame(self::characterSimilarity($code1, $code2), CodeHelper::calculateSimilarity($code1, $code2));
+        $this->assertSame(99.98, CodeHelper::calculateSimilarity($code1, $code2));
+    }
+
+    public function testCalculateSimilarityOfALargeConfigArrayMatchesCharacters(): void
+    {
+        $entries = '';
+        for ($i = 0; $i < 150; $i++) {
+            $entries .= "    'key_{$i}' => env('APP_KEY_{$i}', 'default-value-{$i}'),\n";
+        }
+        $code1 = "<?php\n\nreturn [\n{$entries}];\n";
+        $code2 = str_replace("'default-value-75'", "'default-value-76'", $code1);
+        $this->assertGreaterThan(4096, strlen(CodeHelper::normalizeCode($code1)));
+
+        // A single statement, with one character changed.
+        $this->assertSame(self::characterSimilarity($code1, $code2), CodeHelper::calculateSimilarity($code1, $code2));
+        $this->assertSame(99.99, CodeHelper::calculateSimilarity($code1, $code2));
+    }
+
+    public function testCalculateSimilarityOfLargeHtmlMatchesCharacters(): void
+    {
+        $html = '';
+        for ($i = 0; $i < 120; $i++) {
+            $html .= "<li class=\"item\">Item {$i} description</li>\n";
+        }
+        $changed = str_replace('Item 60 ', 'Item 61 ', $html);
+        $this->assertGreaterThan(4096, strlen(CodeHelper::normalizeCode($html)));
+
+        $this->assertSame(self::characterSimilarity($html, $changed), CodeHelper::calculateSimilarity($html, $changed));
+        $this->assertSame(99.98, CodeHelper::calculateSimilarity($html, $changed));
+
+        $php = '<?php $x = 1; ?>';
+        $this->assertSame(
+            self::characterSimilarity($php.$html, $php.$changed),
+            CodeHelper::calculateSimilarity($php.$html, $php.$changed)
+        );
+        $this->assertSame(99.98, CodeHelper::calculateSimilarity($php.$html, $php.$changed));
+    }
+
+    public function testCalculateSimilarityComparesStatementsWhenTheDifferingMiddleIsOverTheCap(): void
+    {
+        $statements = self::numberedStatements(900);
+        $changed = $statements;
+        $changed[0] = '$first = 0;';
+        $changed[899] = '$last = 0;';
+        $this->assertGreaterThan(4096, strlen(CodeHelper::normalizeCode(implode("\n", $statements))));
+
+        // The two changes span the whole input; 2 of 900 statements differ.
+        $this->assertSame(99.78, CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\n", $changed)));
+    }
+
+    public function testCalculateSimilarityOfTheIssueInputIsFastAndComparesStatements(): void
+    {
+        $start = microtime(true);
+        $similarity = CodeHelper::calculateSimilarity(str_repeat('$a = 1; ', 2500), str_repeat('$b = 2; ', 2500));
+        $elapsed = microtime(true) - $start;
+
+        // 2500 statements each, none in common.
+        $this->assertSame(0.0, $similarity);
+        $this->assertLessThan(1.0, $elapsed);
+    }
+
+    public function testCalculateSimilarityOfLargeIdenticalInputs(): void
+    {
+        $code = implode("\n", self::numberedStatements(5000));
+
+        $this->assertSame(100.0, CodeHelper::calculateSimilarity($code, $code));
+    }
+
+    public function testCalculateSimilarityAboveTheCapIgnoresBraceStyle(): void
+    {
+        $allman = self::functions(120, true);
+        $kr = self::functions(120, false);
+        $this->assertGreaterThan(4096, strlen(CodeHelper::normalizeCode($kr)));
+        $this->assertSame(CodeHelper::normalizeCode($allman), CodeHelper::normalizeCode($kr));
+
+        $this->assertSame(100.0, CodeHelper::calculateSimilarity($allman, $kr));
+        $this->assertSame(100.0, CodeHelper::calculateSimilarity($kr, str_replace("\n", ' ', $kr)));
+    }
+
+    public function testCalculateSimilarityAboveTheCapIgnoresLayoutForANearDuplicate(): void
+    {
+        $allman = self::functions(120, true);
+        $kr = str_replace('return $x + 7;', 'return $x - 7;', self::functions(120, false));
+
+        // One character differs, whatever the layout.
+        $expected = self::characterSimilarity(self::functions(120, false), $kr);
+        $this->assertSame(99.98, $expected);
+        $this->assertSame($expected, CodeHelper::calculateSimilarity($allman, $kr));
+        $this->assertSame($expected, CodeHelper::calculateSimilarity($allman, str_replace("\n", ' ', $kr)));
+    }
+
+    public function testCalculateSimilarityOfLargeInputsDifferingInOneStatement(): void
+    {
+        $statements = self::numberedStatements(2000);
+        $changed = $statements;
+        $changed[1000] = '$changed = true;';
+
+        $code1 = implode("\n", $statements);
+        $code2 = implode("\n", $changed);
+        $this->assertSame(self::characterSimilarity($code1, $code2), CodeHelper::calculateSimilarity($code1, $code2));
+        $this->assertSame(99.96, CodeHelper::calculateSimilarity($code1, $code2));
+    }
+
+    public function testCalculateSimilarityOfLargeInputsWhereOneHasExtraStatements(): void
+    {
+        $statements = self::numberedStatements(2000);
+        $longer = [...array_slice($statements, 0, 1000), ...array_fill(0, 10, '$extra = 1;'), ...array_slice($statements, 1000)];
+
+        $code1 = implode("\n", $statements);
+        $code2 = implode("\n", $longer);
+        $this->assertSame(self::characterSimilarity($code1, $code2), CodeHelper::calculateSimilarity($code1, $code2));
+        $this->assertSame(99.57, CodeHelper::calculateSimilarity($code1, $code2));
+        $this->assertSame(99.57, CodeHelper::calculateSimilarity($code2, $code1));
+    }
+
+    public function testCalculateSimilarityOfLargeInputsIgnoresCommentsBlankLinesAndSpacing(): void
+    {
+        $statements = self::numberedStatements(1000);
+        $noisy = array_map(static fn (string $line): string => "   {$line}   // note\n\n", $statements);
+        $noisy[500] = "/* a block\n   comment */\n  \$v500   =\t500;";
+        $noisy[501] = "\$v501\n=\n501;";
+
+        $this->assertSame(
+            100.0,
+            CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\r\n", $noisy))
+        );
+    }
+
+    public function testCalculateSimilarityAboveTheCapComparesStatementsInOrder(): void
+    {
+        $x = '$x = "'.str_repeat('x', 2000).'";';
+        $m = '$m = "'.str_repeat('m', 2000).'";';
+        $y = '$y = "'.str_repeat('y', 2000).'";';
+
+        // The first and last statements swap places: two substitutions over three.
+        $this->assertSame(33.33, CodeHelper::calculateSimilarity("{$x}{$m}{$y}", "{$y}\n{$m}\n{$x}"));
+    }
+
+    public function testCalculateSimilarityComparesUpToAMillionStatementPairsInOrder(): void
+    {
+        $statements = self::numberedStatements(1000);
+
+        // 1000 x 1000 statements after the common ends are trimmed is within the budget, and
+        // a reversal of distinct statements costs one edit per statement.
+        $this->assertSame(0.0, CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\n", array_reverse($statements))));
+    }
+
+    public function testCalculateSimilarityComparesStatementsAsABagBeyondTheBudget(): void
+    {
+        $statements = self::numberedStatements(1001);
+
+        // 1001 x 1001 statements exceeds the budget, so their order is no longer compared.
+        $this->assertSame(100.0, CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\n", array_reverse($statements))));
+
+        $other = $statements;
+        $other[0] = '$first = 0;';
+        $other[1000] = '$last = 0;';
+        $this->assertSame(99.8, CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\n", array_reverse($other))));
+    }
+
+    public function testCalculateSimilarityOfLargeMultiLineInputsIsFast(): void
+    {
+        $statements = self::numberedStatements(8000);
+        $other = array_map(static fn (string $line): string => str_replace('$v', '$w', $line).' // x', $statements);
+
+        $start = microtime(true);
+        $similarity = CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\n", $other));
+        $elapsed = microtime(true) - $start;
+
+        $this->assertSame(0.0, $similarity);
+        $this->assertLessThan(2.0, $elapsed);
+    }
+
+    public function testNamingChecksRejectATrailingNewline(): void
+    {
+        $this->assertFalse(CodeHelper::isValidMethodName("getName\n"));
+        $this->assertFalse(CodeHelper::isValidMethodName("__construct\n"));
+        $this->assertFalse(CodeHelper::isValidClassName("Foo\n"));
+        $this->assertFalse(CodeHelper::isValidVariableName("camelCase\n", 'camelCase'));
+        $this->assertFalse(CodeHelper::isValidVariableName("snake_case\n", 'snake_case'));
+        $this->assertFalse(CodeHelper::isValidVariableName("PascalCase\n", 'PascalCase'));
     }
 }

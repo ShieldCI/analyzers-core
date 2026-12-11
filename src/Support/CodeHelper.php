@@ -10,6 +10,25 @@ namespace ShieldCI\AnalyzersCore\Support;
 class CodeHelper
 {
     /**
+     * PHP's magic methods, lowercased; see isValidMethodName().
+     */
+    private const MAGIC_METHODS = [
+        '__construct', '__destruct', '__call', '__callstatic', '__get', '__set', '__isset',
+        '__unset', '__sleep', '__wakeup', '__serialize', '__unserialize', '__tostring',
+        '__invoke', '__set_state', '__clone', '__debuginfo',
+    ];
+
+    /**
+     * Normalized length up to which calculateSimilarity() compares characters; see there.
+     */
+    private const SIMILARITY_CHARACTER_CAP = 4096;
+
+    /**
+     * Statement pairs calculateSimilarity() compares in order at most; see there.
+     */
+    private const SIMILARITY_STATEMENT_PAIR_BUDGET = 1_000_000;
+
+    /**
      * Calculate cyclomatic complexity of code: 1, plus one per decision point.
      *
      * Counts on the code's PHP tokens, so a comment, a string or inline HTML adds nothing.
@@ -358,9 +377,9 @@ class CodeHelper
     public static function isValidVariableName(string $name, string $convention = 'camelCase'): bool
     {
         return match ($convention) {
-            'camelCase' => (bool) preg_match('/^[a-z][a-zA-Z0-9]*$/', $name),
-            'snake_case' => (bool) preg_match('/^[a-z][a-z0-9_]*$/', $name),
-            'PascalCase' => (bool) preg_match('/^[A-Z][a-zA-Z0-9]*$/', $name),
+            'camelCase' => (bool) preg_match('/^[a-z][a-zA-Z0-9]*\z/', $name),
+            'snake_case' => (bool) preg_match('/^[a-z][a-z0-9_]*\z/', $name),
+            'PascalCase' => (bool) preg_match('/^[A-Z][a-zA-Z0-9]*\z/', $name),
             default => false,
         };
     }
@@ -370,39 +389,168 @@ class CodeHelper
      */
     public static function isValidClassName(string $name): bool
     {
-        return (bool) preg_match('/^[A-Z][a-zA-Z0-9]*$/', $name);
+        return (bool) preg_match('/^[A-Z][a-zA-Z0-9]*\z/', $name);
     }
 
     /**
      * Check if method name follows naming convention (camelCase).
+     *
+     * PHP's magic methods (`__construct`, `__toString`, `__set_state`, ...) are accepted as
+     * well, compared case-insensitively as PHP compares method names; any other name starting
+     * with `__` is held to the camelCase rule and so fails it.
      */
     public static function isValidMethodName(string $name): bool
     {
-        // Allow magic methods
-        if (str_starts_with($name, '__')) {
+        if (in_array(strtolower($name), self::MAGIC_METHODS, true)) {
             return true;
         }
 
-        return (bool) preg_match('/^[a-z][a-zA-Z0-9]*$/', $name);
+        return (bool) preg_match('/^[a-z][a-zA-Z0-9]*\z/', $name);
     }
 
     /**
-     * Calculate code similarity using Levenshtein distance.
+     * Calculate code similarity, 0 to 100, from the edit distance between the two normalized
+     * codes (see normalizeCode()): (1 - distance / longer length) * 100, rounded to 2 places.
+     * Codes that normalize to the same string, two empty inputs among them, are 100.0.
+     *
+     * The distance is levenshtein() over characters whenever the two differ only within a
+     * span of at most SIMILARITY_CHARACTER_CAP (4096) bytes: the characters they share at the
+     * start and at the end are set aside, which leaves the distance unchanged, and the
+     * differing middles are compared. That is every input of up to 4096 bytes, and a large file
+     * with a local change, whatever its shape (one long array, plain HTML). levenshtein()'s
+     * time grows with the product of the two lengths: about 12 ms at the cap, unloaded,
+     * against about 0.3 s at 20 KB; the cap leaves room for a loaded machine to stay well
+     * under 50 ms.
+     *
+     * When the middles are longer, it compares statements instead: the normalized code is cut
+     * after each `;`, `{` and `}`, each piece trimmed and empty ones dropped, and the distance
+     * is the number of statements inserted, deleted or substituted, over the longer statement
+     * count. The normalized code does not depend on line breaks or indentation, so neither
+     * does this. A statement that changes by one character counts as a whole miss, so a
+     * score can drop where the differing span grows past the cap, and an input that is one
+     * long statement scores 0.0 there. See statementEditDistance() for how the work stays
+     * bounded.
      */
     public static function calculateSimilarity(string $code1, string $code2): float
     {
-        // Normalize code
         $code1 = self::normalizeCode($code1);
         $code2 = self::normalizeCode($code2);
 
-        $maxLength = max(strlen($code1), strlen($code2));
-        if ($maxLength === 0) {
+        if ($code1 === $code2) {
             return 100.0;
         }
 
-        $distance = levenshtein($code1, $code2);
+        // The edit distance is the same without the characters the two share at the start and
+        // at the end, so only the differing middles need to fit under the cap.
+        $prefix = strspn($code1 ^ $code2, "\0");
+        $rest1 = substr($code1, $prefix);
+        $rest2 = substr($code2, $prefix);
+        $suffix = strspn(strrev($rest1) ^ strrev($rest2), "\0");
+        $middle1 = substr($rest1, 0, strlen($rest1) - $suffix);
+        $middle2 = substr($rest2, 0, strlen($rest2) - $suffix);
 
-        return round((1 - ($distance / $maxLength)) * 100, 2);
+        $maxLength = max(strlen($code1), strlen($code2));
+        if (max(strlen($middle1), strlen($middle2)) <= self::SIMILARITY_CHARACTER_CAP) {
+            return round((1 - (levenshtein($middle1, $middle2) / $maxLength)) * 100, 2);
+        }
+
+        $statements1 = self::statements($code1);
+        $statements2 = self::statements($code2);
+
+        // Above the cap, an input is non-empty normalized code, so this is at least 1.
+        $maxStatements = max(count($statements1), count($statements2));
+
+        return round((1 - (self::statementEditDistance($statements1, $statements2) / $maxStatements)) * 100, 2);
+    }
+
+    /**
+     * Normalized code cut after each `;`, `{` and `}`, each piece trimmed, empty ones dropped.
+     *
+     * @return list<string>
+     */
+    private static function statements(string $normalized): array
+    {
+        $statements = [];
+        foreach (preg_split('/(?<=[;{}])/', $normalized) ?: [] as $statement) {
+            $statement = trim($statement);
+            if ($statement !== '') {
+                $statements[] = $statement;
+            }
+        }
+
+        return $statements;
+    }
+
+    /**
+     * Edit distance between two lists of statements, counting one inserted, deleted or
+     * substituted as 1.
+     *
+     * Each distinct statement is mapped to an integer, and the statements the two lists share
+     * at the start and at the end are set aside, as they add nothing. When what remains is at
+     * most SIMILARITY_STATEMENT_PAIR_BUDGET (1,000,000) pairs, as 1000 against 1000, the
+     * distance is the exact one, from the usual dynamic programme over those pairs: about 50 ms
+     * at the budget on a loaded machine, and 250 ms at twice the budget under heavier load,
+     * which is why it is not higher. Beyond it, the order is no longer compared: the distance
+     * is the longer remaining count less the statements the two have in common, counted as a
+     * multiset. That is never more than the exact distance, equals it when the statements that
+     * differ were changed in place, and reads statements that only moved as unchanged.
+     *
+     * @param  list<string>  $statements1
+     * @param  list<string>  $statements2
+     */
+    private static function statementEditDistance(array $statements1, array $statements2): int
+    {
+        $ids = [];
+        $a = [];
+        foreach ($statements1 as $statement) {
+            $a[] = $ids[$statement] ??= count($ids);
+        }
+        $b = [];
+        foreach ($statements2 as $statement) {
+            $b[] = $ids[$statement] ??= count($ids);
+        }
+
+        $start = 0;
+        $end1 = count($a);
+        $end2 = count($b);
+        while ($start < $end1 && $start < $end2 && $a[$start] === $b[$start]) {
+            $start++;
+        }
+        while ($end1 > $start && $end2 > $start && $a[$end1 - 1] === $b[$end2 - 1]) {
+            $end1--;
+            $end2--;
+        }
+
+        $a = array_slice($a, $start, $end1 - $start);
+        $b = array_slice($b, $start, $end2 - $start);
+        $n = count($a);
+        $m = count($b);
+
+        if ($n * $m > self::SIMILARITY_STATEMENT_PAIR_BUDGET) {
+            $counts = array_count_values($b);
+            $common = 0;
+            foreach (array_count_values($a) as $id => $count) {
+                $common += min($count, $counts[$id] ?? 0);
+            }
+
+            return max($n, $m) - $common;
+        }
+
+        $previous = range(0, $m);
+        for ($i = 1; $i <= $n; $i++) {
+            $current = [$i];
+            $statement = $a[$i - 1];
+            for ($j = 1; $j <= $m; $j++) {
+                $current[$j] = min(
+                    $previous[$j - 1] + ($statement === $b[$j - 1] ? 0 : 1),
+                    $previous[$j] + 1,
+                    $current[$j - 1] + 1,
+                );
+            }
+            $previous = $current;
+        }
+
+        return $previous[$m];
     }
 
     /**
