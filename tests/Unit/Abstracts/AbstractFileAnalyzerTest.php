@@ -9855,7 +9855,7 @@ class AbstractFileAnalyzerTest extends TestCase
         $base = $this->wildcardCaseProject();
         mkdir($base . "/app/cafe\u{0301}");
         file_put_contents($base . "/app/cafe\u{0301}/C.php", "<?php\n");
-        $cafe = 'app/' . $this->onDiskName($base . '/app', "caf\u{00e9}") . '/C.php';
+        $cafe = 'app/' . $this->onDiskName($base . '/app', "cafe\u{0301}") . '/C.php';
         $folds = is_dir($base . "/app/caf\u{00e9}");
         $all = ['app/Http/H.php', 'app/M.php', $cafe];
         sort($all);
