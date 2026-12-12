@@ -1633,6 +1633,242 @@ PHP;
         $this->assertSame(['/v.php'], $this->parser->recoveries());
     }
 
+    /**
+     * Code the running PHP rejects goes to the fallback first, so syntax newer than the runtime
+     * costs one parse, not a host parse that is bound to fail followed by the fallback's (#290).
+     * Below 8.5 that is the pipe at the default fallback; on 8.5 the fallback is forced to 8.4,
+     * whose grammar reads the `(void)` that 8.5 rejects as a cast with no operand.
+     */
+    public function testCodeTheRuntimeRejectsIsNeverParsedByTheHostParserWhenTheFallbackReadsIt(): void
+    {
+        $code = $this->codeOnlyTheFallbackReads();
+        $host = $this->countHostParses();
+
+        $ast = $this->parser->parseCode($code, '/app/newer.php');
+
+        $this->assertSame(0, $host->parses);
+        $this->assertSame([], $this->parser->failures());
+        $this->assertEquals($this->fallbackParser()->parse($code), $ast);
+    }
+
+    /**
+     * Code the running PHP accepts is read by the host parser alone, exactly once, and the
+     * fallback is never even built: the pre-check reorders only what the runtime rejects.
+     */
+    public function testCodeTheRuntimeAcceptsIsParsedOnceByTheHostParserAndNeverByTheFallback(): void
+    {
+        $this->ensureFallback();
+        $host = $this->countHostParses();
+
+        $ast = $this->parser->parseCode("<?php\nclass A {}\n", '/app/a.php');
+
+        $this->assertSame(1, $host->parses);
+        $this->assertInstanceOf(Stmt\Class_::class, $ast[0] ?? null);
+        $this->assertNull((new \ReflectionProperty(AstParser::class, 'fallbackParser'))->getValue($this->parser));
+    }
+
+    /**
+     * Code both grammars reject still costs the host parse, once, so the failure carries the
+     * host parser's own message and line. That holds whether the runtime rejected the code (the
+     * fallback ran first) or accepted it and only php-parser's checks refused it (the host ran
+     * first, then the fallback).
+     */
+    public function testCodeBothGrammarsRejectIsReportedWithTheHostParsersErrorFromOneHostParse(): void
+    {
+        $this->ensureFallback();
+        $broken = "<?php\n\n\$x = ;\n";
+        $uncompilable = "<?php\n\$a = [1, , 2];\n";
+        $host = $this->countHostParses();
+
+        $this->parser->parseCode($broken, '/app/broken.php');
+        $this->parser->parseCode($uncompilable, '/app/empty.php');
+
+        $this->assertSame(2, $host->parses);
+        $failures = $this->parser->failures();
+        $this->assertCount(2, $failures);
+        foreach ([$broken, $uncompilable] as $i => $code) {
+            $expected = self::hostError($code);
+            $this->assertSame(ParseFailureCause::SyntaxError, $failures[$i]->cause);
+            $this->assertSame($expected->getRawMessage(), $failures[$i]->message);
+            $this->assertSame($expected->getStartLine(), $failures[$i]->line);
+        }
+        $this->assertSame(3, $failures[0]->line);
+        $this->assertSame('Cannot use empty array elements in arrays', $failures[1]->message);
+    }
+
+    /**
+     * Should the host parser accept code that both the runtime and the fallback rejected, its
+     * tree is the answer and nothing is recorded, as when the host parser ran first. Driven
+     * with a host parser that accepts anything, since no real input is known to land here.
+     */
+    public function testCodeOnlyTheHostParserAcceptsAfterTheFallbackRejectsItIsNotAFailure(): void
+    {
+        $this->ensureFallback();
+        $stub = [new Stmt\Nop()];
+        $host = $this->countHostParses($stub);
+
+        $ast = $this->parser->parseCode("<?php\n\$x = ;\n", '/app/broken.php');
+
+        $this->assertSame($stub, $ast);
+        $this->assertSame(1, $host->parses);
+        $this->assertSame([], $this->parser->failures());
+    }
+
+    /**
+     * Code the runtime accepts but the host parser rejects still goes to the fallback, after
+     * the host parser, and the fallback's tree is a success. No real input is known to land
+     * here either -- what php-parser's checks refuse at the host version they refuse at the
+     * newest -- so the host parser is one that rejects everything.
+     */
+    public function testCodeTheHostParserRejectsDespiteTheRuntimeStillReachesTheFallback(): void
+    {
+        $this->ensureFallback();
+        $code = "<?php\n\$x = 1;\n";
+        $host = $this->countHostParses(new \PhpParser\Error('Rejected', ['startLine' => 2]));
+
+        $ast = $this->parser->parseCode($code, '/app/x.php');
+
+        $this->assertSame(1, $host->parses);
+        $this->assertSame([], $this->parser->failures());
+        $this->assertEquals($this->fallbackParser()->parse($code), $ast);
+    }
+
+    /**
+     * The runtime pre-check runs on every parse where there is a fallback, and PHP's scanner
+     * warns about an octal escape above \377 that php-parser's own lexer never decodes, so a
+     * valid file holding one must parse as silently as it did before the pre-check existed.
+     */
+    public function testAValidFileTheScannerWarnsAboutParsesSilently(): void
+    {
+        $parser = new AstParser();
+        $code = "<?php\n\$s = \"" . chr(92) . "400\";\n";
+
+        ob_start();
+        $ast = $parser->parseCode($code, '/app/octal.php');
+        $output = (string) ob_get_clean();
+
+        $this->assertCount(1, $ast);
+        $this->assertSame([], $parser->failures());
+        $this->assertSame('', $output);
+    }
+
+    /**
+     * An injected parser has no fallback, so there is nothing to reorder: it parses every file
+     * itself, once, and whatever it answers stands.
+     */
+    public function testAnInjectedParserParsesOnceWithNoFallback(): void
+    {
+        $stub = [new Stmt\Nop()];
+        $injected = self::countingParser((new ParserFactory())->createForHostVersion(), $stub);
+        $parser = new AstParser($injected);
+
+        $this->assertSame($stub, $parser->parseCode("<?php\n\$x = ;\n", '/app/broken.php'));
+        $this->assertSame(1, $injected->parses);
+        $this->assertSame([], $parser->failures());
+        $this->assertNull((new \ReflectionProperty(AstParser::class, 'fallbackParser'))->getValue($parser));
+    }
+
+    /**
+     * Give the default parser a fallback on every row: the library's own where it is ahead of
+     * the runtime, 8.4 on 8.5, where it is not.
+     */
+    private function ensureFallback(): void
+    {
+        $property = new \ReflectionProperty(AstParser::class, 'fallbackVersion');
+
+        if ($property->getValue($this->parser) === null) {
+            $property->setValue($this->parser, PhpVersion::fromString('8.4'));
+        }
+    }
+
+    /**
+     * Code the running PHP rejects and the default parser's fallback reads, after giving it one.
+     */
+    private function codeOnlyTheFallbackReads(): string
+    {
+        $this->ensureFallback();
+        $code = PHP_VERSION_ID < 80500 ? "<?php\n\$x = 1 |> strtoupper(...);\n" : "<?php\n\$x = (void);\n";
+
+        $this->assertFalse(self::runtimeAccepts($code));
+        $this->assertSame([], self::hostParse($code));
+
+        return $code;
+    }
+
+    private function fallbackParser(): \PhpParser\Parser
+    {
+        $version = (new \ReflectionProperty(AstParser::class, 'fallbackVersion'))->getValue($this->parser);
+        $this->assertInstanceOf(PhpVersion::class, $version);
+
+        return (new ParserFactory())->createForVersion($version);
+    }
+
+    /**
+     * Swap the default parser's host parser -- $parser and $hostParser are the same object --
+     * for one that counts its parses.
+     *
+     * @param  array<\PhpParser\Node\Stmt>|\PhpParser\Error|null  $result  What every parse
+     *        returns, or throws, instead of the real tree.
+     * @return \PhpParser\Parser&object{parses: int}
+     */
+    private function countHostParses(array|\PhpParser\Error|null $result = null): \PhpParser\Parser
+    {
+        $counting = self::countingParser((new ParserFactory())->createForHostVersion(), $result);
+
+        (new \ReflectionProperty(AstParser::class, 'parser'))->setValue($this->parser, $counting);
+        (new \ReflectionProperty(AstParser::class, 'hostParser'))->setValue($this->parser, $counting);
+
+        return $counting;
+    }
+
+    /**
+     * @param  array<\PhpParser\Node\Stmt>|\PhpParser\Error|null  $result
+     * @return \PhpParser\Parser&object{parses: int}
+     */
+    private static function countingParser(\PhpParser\Parser $inner, array|\PhpParser\Error|null $result): \PhpParser\Parser
+    {
+        return new class ($inner, $result) implements \PhpParser\Parser {
+            public int $parses = 0;
+
+            /** @param array<\PhpParser\Node\Stmt>|\PhpParser\Error|null $result */
+            public function __construct(
+                private readonly \PhpParser\Parser $inner,
+                private readonly array|\PhpParser\Error|null $result,
+            ) {
+            }
+
+            public function parse(string $code, ?\PhpParser\ErrorHandler $errorHandler = null): ?array
+            {
+                $this->parses++;
+
+                if ($this->result instanceof \PhpParser\Error) {
+                    throw $this->result;
+                }
+
+                return $this->result ?? $this->inner->parse($code, $errorHandler);
+            }
+
+            public function getTokens(): array
+            {
+                return $this->inner->getTokens();
+            }
+        };
+    }
+
+    /**
+     * The error php-parser targeting the running PHP rejects $code with.
+     */
+    private static function hostError(string $code): \PhpParser\Error
+    {
+        try {
+            (new ParserFactory())->createForHostVersion()->parse($code);
+        } catch (\PhpParser\Error $e) {
+            return $e;
+        }
+
+        throw new \LogicException('The host parser accepted the code.');
+    }
+
     private static function runtimeAccepts(string $code): bool
     {
         // Only the throw matters; the comparison is there because PHPStan rejects a bare call.
