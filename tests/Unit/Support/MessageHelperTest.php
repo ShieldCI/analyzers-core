@@ -18,6 +18,29 @@ class MessageHelperTest extends TestCase
         $this->assertSame($message, MessageHelper::sanitizeErrorMessage($message));
     }
 
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function keyLookbehindCases(): array
+    {
+        return [
+            'key in prose' => ['Connection failed: password=hunter2 for user bob', 'Connection failed: password=*** for user bob'],
+            'key after an escape run' => ["abc\e[0mapi_key: hunter2", 'abc api_key: ***'],
+        ];
+    }
+
+    /**
+     * The key patterns once put a case-insensitive group of different-length words
+     * inside a lookbehind, which PCRE2 before 10.43 (PHP 8.1 to 8.3) cannot compile,
+     * so every message was withheld there (#275). LookbehindPortabilityTest guards
+     * the pattern shape where CI's PCRE2 is newer.
+     */
+    #[DataProvider('keyLookbehindCases')]
+    public function testKeyPatternsCompileOnPcre2Before1043(string $message, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($message));
+    }
+
     public function testTruncatesLongMessage(): void
     {
         $result = MessageHelper::sanitizeErrorMessage(str_repeat('a', 250));
