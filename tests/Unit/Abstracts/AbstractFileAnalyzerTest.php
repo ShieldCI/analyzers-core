@@ -54,6 +54,8 @@ class AbstractFileAnalyzerTest extends TestCase
         ];
         $this->clearProcessAppEnv();
         $GLOBALS['__shieldci_test_config'] = [];
+        // The forms kept for the process (#197) start empty in every test.
+        (new \ReflectionProperty(AbstractFileAnalyzer::class, 'keptForms'))->setValue(null, []);
 
         // Create temporary test directory structure
         $this->testDir = sys_get_temp_dir() . '/shield-ci-test-' . uniqid();
@@ -6027,7 +6029,8 @@ class AbstractFileAnalyzerTest extends TestCase
         };
 
         $this->assertSame([$nfd => "caf\u{00e9}", "\u{00f1}" => "\u{00f1}"], $normalForms->invoke(null, $listing, $normalise));
-        $this->assertSame([$nfd, "\u{00f1}"], $calls);
+        // In one call, joined by a NUL byte (#197).
+        $this->assertSame([$nfd . "\0\u{00f1}"], $calls);
     }
 
     public function testListedSpellingAsksForTheNormalFormsOnlyWhenItGetsThatFar(): void
@@ -6428,6 +6431,423 @@ class AbstractFileAnalyzerTest extends TestCase
             $walk->setExcludePatterns([$pattern]);
             $this->assertSame([$y], $this->sortedPhpFiles($walk), bin2hex($pattern));
         }
+    }
+
+    // =========================================================================
+    // A Unicode-case-only segment costs more than one typed as on disk -
+    // ShieldCI/analyzers-core#197, #198
+    //
+    // The NFC and caseless forms of a directory's listing were made again on
+    // every walk, one name at a time, and the candidates were picked out with
+    // a closure per name: in a directory of 20,000 non-ASCII names that cost
+    // more than listing it, and more than the lookup of a name typed as on
+    // disk. Where the caseless step then deferred to the full comparison
+    // (a hard-linked candidate), the walk was slower than before #153.
+    // =========================================================================
+
+    public function testTheFormsOfAnUnchangedListingAreKeptAcrossWalks(): void
+    {
+        if (! class_exists(\Normalizer::class) || ! function_exists('mb_convert_case')) {
+            $this->markTestSkipped('needs ext-intl and mbstring');
+        }
+
+        // 'CAFÉ0' reached as itself, listed only as its hard link 'café0',
+        // so segmentSpelling() gets as far as the case folds on any volume.
+        $dir = $this->testDir . '/src';
+        $upper = "CAF\u{00C9}0";
+        $lower = "caf\u{00e9}0";
+        file_put_contents($dir . '/' . $upper, '');
+        @link($dir . '/' . $upper, $dir . '/' . $lower);
+        $listings = new \ReflectionProperty(AbstractFileAnalyzer::class, 'listings');
+        $normalForms = new \ReflectionProperty(AbstractFileAnalyzer::class, 'normalForms');
+        $kept = new \ReflectionProperty(AbstractFileAnalyzer::class, 'keptForms');
+        $segmentSpelling = new \ReflectionMethod(AbstractFileAnalyzer::class, 'segmentSpelling');
+        $analyzer = new ConcreteFileAnalyzer();
+        $listing = ['.', '..', $lower];
+        $listings->setValue($analyzer, [$dir . '/' => $listing]);
+
+        $this->assertSame($lower, $segmentSpelling->invoke($analyzer, $dir, $upper));
+        $this->assertSame([$dir . '/' => ['names' => [$lower], 'forms' => [$lower => $lower], 'folds' => [$lower => "cafe\u{0301}0"]]], $kept->getValue());
+
+        // A later walk lists the same names afresh: the kept forms are taken
+        // over as they are, not made again. Stand-ins prove which.
+        $marked = [$dir . '/' => ['names' => [$lower], 'forms' => [$lower => 'kept-nfc'], 'folds' => [$lower => 'kept-fold']]];
+        $kept->setValue(null, $marked);
+        $normalForms->setValue($analyzer, []);
+        $listings->setValue($analyzer, [$dir . '/' => array_map(static fn (string $name): string => substr($name . ' ', 0, -1), $listing)]);
+        $this->assertSame($lower, $segmentSpelling->invoke($analyzer, $dir, $upper));
+        $this->assertSame([$dir . '/' => [$lower => 'kept-nfc'], $dir . "/\0" => [$lower => 'kept-fold']], $normalForms->getValue($analyzer));
+        $this->assertSame($marked, $kept->getValue());
+
+        // A name added (or renamed) since: both are made again.
+        $normalForms->setValue($analyzer, []);
+        $changed = ['.', '..', $lower, "\u{00f1}"];
+        $listings->setValue($analyzer, [$dir . '/' => $changed]);
+        $this->assertSame($lower, $segmentSpelling->invoke($analyzer, $dir, $upper));
+        $fresh = ['names' => [$lower, "\u{00f1}"], 'forms' => [$lower => $lower, "\u{00f1}" => "\u{00f1}"], 'folds' => [$lower => "cafe\u{0301}0", "\u{00f1}" => "n\u{0303}"]];
+        $this->assertSame([$dir . '/' => $fresh], $kept->getValue());
+
+        // Forms kept without their folds get the folds added, from the kept
+        // forms.
+        $normalForms->setValue($analyzer, []);
+        $kept->setValue(null, [$dir . '/' => ['names' => [$lower, "\u{00f1}"], 'forms' => [$lower => $lower]]]);
+        $this->assertSame($lower, $segmentSpelling->invoke($analyzer, $dir, $upper));
+        $this->assertSame([$dir . '/' => ['names' => [$lower, "\u{00f1}"], 'forms' => [$lower => $lower], 'folds' => [$lower => "cafe\u{0301}0"]]], $kept->getValue());
+    }
+
+    public function testKeptFormsOutliveTheWalkAndASetter(): void
+    {
+        // On disk, where the volume folds Unicode case (APFS): 'big/É5.php'
+        // still excludes 'big/é5.php' on every walk, the forms of 'big' are
+        // kept between walks, and only those of a directory that needed
+        // them, while the per-walk ones are released as before. They hold
+        // nothing a setter changes, so a setter keeps them too.
+        $project = $this->unicodeCaseProject();
+        $big = $project . '/big';
+        $kept = new \ReflectionProperty(AbstractFileAnalyzer::class, 'keptForms');
+        $normalForms = new \ReflectionProperty(AbstractFileAnalyzer::class, 'normalForms');
+        $expected = $this->withoutFile($big, "\u{00e9}5.php");
+        $walk = $this->caseAnalyzer(['big']);
+        $walk->setExcludePatterns(["big/\u{00C9}5.php"]);
+
+        $this->assertSame($expected, $this->sortedPhpFiles($walk));
+        $first = $kept->getValue();
+        $this->assertIsArray($first);
+        $this->assertNotSame([], $first);
+
+        foreach ($first as $key => $forms) {
+            $this->assertStringEndsWith('/big/', $key);
+            $this->assertArrayHasKey('folds', $forms);
+        }
+
+        $this->assertSame($expected, $this->sortedPhpFiles($walk));
+        $this->assertSame($first, $kept->getValue());
+        $this->assertSame([], $normalForms->getValue($walk));
+
+        $walk->setBasePath($project)->setPaths(['big'])->setExcludePatterns(["big/\u{00C9}5.php"]);
+        $this->assertSame($first, $kept->getValue());
+        $this->assertSame($expected, $this->sortedPhpFiles($walk));
+    }
+
+    public function testAnotherInstanceTakesOverTheKeptForms(): void
+    {
+        // AnalyzerManager keeps every analyzer instance for the process, so
+        // the forms are kept once, not once per instance (#197): a second
+        // analyzer with the same exclude takes over what the first made.
+        // Stand-ins prove it: they are not made again. An analyzer under
+        // another base, with a 'big' of other names, still answers for its
+        // own names, walk after walk, alternating with the first.
+        $project = $this->unicodeCaseProject();
+        $big = $project . '/big';
+        $kept = new \ReflectionProperty(AbstractFileAnalyzer::class, 'keptForms');
+        $expected = $this->withoutFile($big, "\u{00e9}5.php");
+        $first = $this->caseAnalyzer(['big']);
+        $first->setExcludePatterns(["big/\u{00C9}5.php"]);
+        $this->assertSame($expected, $this->sortedPhpFiles($first));
+
+        $marked = $kept->getValue();
+        $this->assertIsArray($marked);
+        $this->assertCount(1, $marked);
+
+        foreach ($marked as $key => $entry) {
+            $marked[$key] = ['names' => $entry['names'], 'forms' => ['x' => 'kept-nfc'], 'folds' => ['x' => 'kept-fold']];
+        }
+
+        $kept->setValue(null, $marked);
+        $second = $this->caseAnalyzer(['big']);
+        $second->setExcludePatterns(["big/\u{00C9}5.php"]);
+        // The stand-ins match nothing, so the full comparison settles it.
+        $this->assertSame($expected, $this->sortedPhpFiles($second));
+        $this->assertSame($marked, $kept->getValue());
+        $kept->setValue(null, []);
+
+        $other = $this->testDir . '/other';
+        mkdir($other . '/big', 0777, true);
+
+        foreach (["\u{00e9}2.php", "\u{00f1}5.php", 'zz.php'] as $name) {
+            file_put_contents($other . '/big/' . $name, "<?php\n");
+        }
+
+        $elsewhere = new ConcreteFileAnalyzer();
+        $elsewhere->setBasePath($other)->setPaths(['big'])->setExcludePatterns(["big/\u{00C9}5.php", "big/\u{00D1}5.php"]);
+        $theirs = [$other . '/big/' . $this->onDiskName($other . '/big', "\u{00e9}2.php"), $other . '/big/zz.php'];
+        sort($theirs);
+
+        for ($i = 0; $i < 2; $i++) {
+            $this->assertSame($expected, $this->sortedPhpFiles($first), "walk {$i}");
+            $this->assertSame($theirs, $this->sortedPhpFiles($elsewhere), "walk {$i}");
+        }
+
+        $this->assertCount(2, (array) $kept->getValue());
+    }
+
+    public function testKeptFormsAreBoundedLeastRecentlyUsedFirst(): void
+    {
+        // At most KEPT_FORMS directories are kept (#197); the one used
+        // longest ago goes first, and a directory used again counts as new.
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $cap = (new \ReflectionClassConstant(AbstractFileAnalyzer::class, 'KEPT_FORMS'))->getValue();
+        $this->assertSame(8, $cap);
+        $listings = new \ReflectionProperty(AbstractFileAnalyzer::class, 'listings');
+        $kept = new \ReflectionProperty(AbstractFileAnalyzer::class, 'keptForms');
+        $keptForms = new \ReflectionMethod(AbstractFileAnalyzer::class, 'keptForms');
+        $analyzer = new ConcreteFileAnalyzer();
+        $use = static function (int $i) use ($listings, $keptForms, $analyzer): void {
+            $listings->setValue($analyzer, ["/k{$i}/" => ['.', '..', "\u{00e9}{$i}"]]);
+            $keptForms->invoke($analyzer, "/k{$i}/");
+        };
+        $keys = static fn (): array => array_keys((array) $kept->getValue());
+
+        for ($i = 0; $i < 8; $i++) {
+            $use($i);
+        }
+
+        $this->assertSame(['/k0/', '/k1/', '/k2/', '/k3/', '/k4/', '/k5/', '/k6/', '/k7/'], $keys());
+        $use(0);
+        $use(8);
+        $this->assertSame(['/k2/', '/k3/', '/k4/', '/k5/', '/k6/', '/k7/', '/k0/', '/k8/'], $keys());
+    }
+
+    public function testDirectoriesThatComeAndGoDoNotGrowTheKeptForms(): void
+    {
+        // A long-lived instance walking directories that come and go: kept
+        // per instance until a setter, the forms grew by one directory per
+        // walk. Now the latest KEPT_FORMS stay, and the walk still answers.
+        if (! class_exists(\Normalizer::class) || ! function_exists('mb_convert_case')) {
+            $this->markTestSkipped('needs ext-intl and mbstring');
+        }
+
+        $base = $this->testDir . '/churn';
+        mkdir($base . '/app', 0777, true);
+        file_put_contents($base . '/app/A.php', "<?php\n");
+        $kept = new \ReflectionProperty(AbstractFileAnalyzer::class, 'keptForms');
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base)->setPaths(['app'])->setExcludePatterns(["app/*/caf\u{00e9}.php"]);
+        $counts = [];
+
+        for ($i = 0; $i < 12; $i++) {
+            if ($i > 0) {
+                $old = $base . '/app/d' . ($i - 1);
+                array_map('unlink', glob($old . '/*') ?: []);
+                rmdir($old);
+            }
+
+            mkdir($base . "/app/d{$i}");
+            file_put_contents($base . "/app/d{$i}/cafe\u{0301}.php", "<?php\n");
+
+            if (! @link($base . "/app/d{$i}/cafe\u{0301}.php", $base . "/app/d{$i}/other.php") || ! file_exists($base . "/app/d{$i}/caf\u{00e9}.php")) {
+                $this->markTestSkipped('needs hard links on a volume that folds normalisation');
+            }
+
+            $this->assertContains($base . "/app/d{$i}/other.php", $analyzer->getPhpFilesPublic());
+            $counts[] = count((array) $kept->getValue());
+        }
+
+        $this->assertSame([1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 8], $counts);
+        $keys = array_keys((array) $kept->getValue());
+        $this->assertStringEndsWith('/app/d4/', $keys[0]);
+        $this->assertStringEndsWith('/app/d11/', $keys[7]);
+    }
+
+    /**
+     * A project whose 'big' holds 'é0.php' to 'é19.php', skipping the test
+     * where the volume does not fold Unicode case (APFS does).
+     */
+    private function unicodeCaseProject(): string
+    {
+        if (! class_exists(\Normalizer::class) || ! function_exists('mb_convert_case')) {
+            $this->markTestSkipped('needs ext-intl and mbstring');
+        }
+
+        $project = $this->unreadableProject();
+        mkdir($project . '/big');
+
+        for ($i = 0; $i < 20; $i++) {
+            file_put_contents($project . "/big/\u{00e9}{$i}.php", "<?php\n");
+        }
+
+        if (! file_exists($project . "/big/\u{00C9}5.php")) {
+            $this->markTestSkipped('needs a filesystem that folds Unicode case (APFS)');
+        }
+
+        return $project;
+    }
+
+    /**
+     * Every PHP file in $dir but $name, as the walk reports them.
+     *
+     * @return list<string>
+     */
+    private function withoutFile(string $dir, string $name): array
+    {
+        $all = glob($dir . '/*.php') ?: [];
+        sort($all);
+
+        return array_values(array_diff($all, [$dir . '/' . $this->onDiskName($dir, $name)]));
+    }
+
+    public function testOnlyTheNonAsciiNamesOfAListingAreKeptAcrossWalks(): void
+    {
+        // An entry holds what the forms are made of, the names with a
+        // non-ASCII byte, and no entry is kept for a listing without one
+        // (#197): a vendor/ of ASCII names reached by a KELVIN SIGN segment
+        // (APFS folds it to 'K') was held past the walk, listing and all,
+        // with no forms to show for it. One 'é' among them keeps one name.
+        if (! class_exists(\Normalizer::class) || ! function_exists('mb_convert_case')) {
+            $this->markTestSkipped('needs ext-intl and mbstring');
+        }
+
+        $base = $this->testDir . '/vendored';
+        mkdir($base . '/app', 0777, true);
+        mkdir($base . '/vendor');
+        file_put_contents($base . '/app/A.php', "<?php\n");
+
+        for ($i = 0; $i < 2000; $i++) {
+            touch($base . "/vendor/package-name-{$i}.php");
+        }
+
+        $kelvin = "\xE2\x84\xAA";
+
+        if (! file_exists($base . "/vendor/pac{$kelvin}age-name-5.php")) {
+            $this->markTestSkipped('needs a filesystem that folds KELVIN SIGN (APFS)');
+        }
+
+        $kept = new \ReflectionProperty(AbstractFileAnalyzer::class, 'keptForms');
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base)->setPaths(['app'])->setExcludePatterns(["vendor/pac{$kelvin}age-name-5.php"]);
+        $this->assertSame([$base . '/app/A.php'], $analyzer->getPhpFilesPublic());
+        $this->assertSame([], $kept->getValue());
+
+        $e = "\xC3\xA9";
+        touch($base . "/vendor/{$e}.php");
+        $this->assertSame([$base . '/app/A.php'], $analyzer->getPhpFilesPublic());
+        $name = $this->onDiskName($base . '/vendor', "{$e}.php");
+        $this->assertSame([$base . '/vendor/' => ['names' => [$name], 'forms' => [$name => \Normalizer::normalize($name)]]], $kept->getValue());
+
+        // The ASCII names come and go without the forms being made again.
+        $marked = [$base . '/vendor/' => ['names' => [$name], 'forms' => ['x' => 'kept-nfc']]];
+        $kept->setValue(null, $marked);
+        touch($base . '/vendor/another.php');
+        $this->assertSame([$base . '/app/A.php'], $analyzer->getPhpFilesPublic());
+        $this->assertSame($marked, $kept->getValue());
+
+        // And with the one non-ASCII name gone, its entry goes too.
+        unlink($base . '/vendor/' . $name);
+        $this->assertSame([$base . '/app/A.php'], $analyzer->getPhpFilesPublic());
+        $this->assertSame([], $kept->getValue());
+    }
+
+    public function testTheJoinedFormsAreThoseOfEachNameAlone(): void
+    {
+        // normalForms() and caselessForms() work on the names joined by NUL
+        // bytes (#197); each must come back as it would alone, for names
+        // that start with a combining mark, decompose when folded, fold to
+        // more than one character, or compose across jamo, and around a
+        // name that is not UTF-8 and an ASCII one, which are left out.
+        if (! class_exists(\Normalizer::class) || ! function_exists('mb_convert_case')) {
+            $this->markTestSkipped('needs ext-intl and mbstring');
+        }
+
+        $normalForms = new \ReflectionMethod(AbstractFileAnalyzer::class, 'normalForms');
+        $caselessForms = new \ReflectionMethod(AbstractFileAnalyzer::class, 'caselessForms');
+        $caselessForm = new \ReflectionMethod(AbstractFileAnalyzer::class, 'caselessForm');
+        $tricky = [
+            "\u{0301}x", "x\u{0301}", "\u{0390}", "\u{03AA}\u{0301}", "\u{0345}", "\u{03B1}\u{0345}\u{0301}", "\u{00DF}", "\u{1E9E}",
+            "\u{212A}", "\u{017F}", "\u{017F}x", "\u{FB01}", "\u{FB03}", "\u{1100}", "\u{1161}", "\u{1100}\u{1161}\u{11A8}", "\u{AC00}\u{11A8}",
+            "\u{0130}", "I\u{0307}", "cafe\u{0301}", "CAF\u{00C9}0", "\u{03A3}", "\u{03C2}", "\u{200C}\u{03C3}", "\u{0344}", "\u{1FB7}",
+        ];
+
+        for ($i = 0; $i < 2000; $i++) {
+            $tricky[] = "\u{00e9}{$i}.php";
+        }
+
+        foreach ([['.', '..', 'ascii', "bad\xff", ...$tricky], ['.', '..', ...$tricky, 'ascii'], $tricky] as $listing) {
+            $alone = [];
+
+            foreach ($tricky as $name) {
+                $alone[$name] = \Normalizer::normalize($name);
+            }
+
+            $forms = $normalForms->invoke(null, $listing);
+            $this->assertSame($alone, $forms);
+            $this->assertSame(array_map(static fn (string $form): mixed => $caselessForm->invoke(null, $form), $alone), $caselessForms->invoke(null, $forms));
+        }
+
+        // Nothing to normalise or fold: no call is made at all.
+        $never = static fn (string $text): string => throw new \LogicException($text);
+        $this->assertSame([], $normalForms->invoke(null, ['.', '..', 'ascii', "bad\xff", "\xc3"], $never));
+        $this->assertSame([], $caselessForms->invoke(null, [], $never));
+    }
+
+    public function testEachNameIsTakenAloneWhenTheJoinedCallFails(): void
+    {
+        // Should the joined call fail, or not give back one form per name,
+        // each name is normalised or folded alone, as before #197.
+        if (! class_exists(\Normalizer::class) || ! function_exists('mb_convert_case')) {
+            $this->markTestSkipped('needs ext-intl and mbstring');
+        }
+
+        $normalForms = new \ReflectionMethod(AbstractFileAnalyzer::class, 'normalForms');
+        $caselessForms = new \ReflectionMethod(AbstractFileAnalyzer::class, 'caselessForms');
+        $nfd = "cafe\u{0301}";
+        $listing = ['.', '..', $nfd, "\u{00f1}", 'ascii'];
+        $expected = [$nfd => "caf\u{00e9}", "\u{00f1}" => "\u{00f1}"];
+        $folds = [$nfd => "cafe\u{0301}", "\u{00f1}" => "n\u{0303}"];
+
+        $failing = static fn (string $text): string|false => str_contains($text, "\0") ? false : \Normalizer::normalize($text);
+        $this->assertSame($expected, $normalForms->invoke(null, $listing, $failing));
+        $merging = static fn (string $text): string|false => \Normalizer::normalize(str_replace("\0", '', $text));
+        $this->assertSame($expected, $normalForms->invoke(null, $listing, $merging));
+
+        $this->assertSame($folds, $caselessForms->invoke(null, $expected, static fn (string $text): bool => false));
+        $this->assertSame($folds, $caselessForms->invoke(null, $expected, static fn (string $text): string => "x\0" . $text));
+    }
+
+    public function testTheAsciiCaselessPatternMatchesWhatStrcasecmpDoes(): void
+    {
+        // preg_grep() with asciiCaselessPattern() replaces a strcasecmp()
+        // closure per name (#197): it must match exactly the strings
+        // strcasecmp() finds equal, byte for byte, whatever the locale's
+        // character tables.
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'asciiCaselessPattern');
+        $mismatches = [];
+
+        for ($a = 0; $a < 256; $a++) {
+            $pattern = $method->invoke(null, chr($a));
+            $this->assertIsString($pattern);
+            $matched = preg_grep($pattern, array_map('chr', range(0, 255))) ?: [];
+
+            for ($b = 0; $b < 256; $b++) {
+                if (isset($matched[$b]) !== (strcasecmp(chr($a), chr($b)) === 0)) {
+                    $mismatches[] = sprintf('%02x/%02x', $a, $b);
+                }
+            }
+        }
+
+        $this->assertSame([], $mismatches);
+
+        $segment = "a.B[1]+(x)\\Z/#\0{2}^\$|?*";
+        $candidates = [strtoupper($segment), strtolower($segment), $segment . "\n", "\n" . $segment, $segment . 'y', 'aXb[1]+(x)\\Z/#' . "\0{2}^\$|?*", "A.b[1]+(X)\\z/#\0{2}^\$|?*", substr($segment, 1), "\u{00e9}"];
+        $pattern = $method->invoke(null, $segment);
+        $this->assertIsString($pattern);
+
+        foreach ($candidates as $candidate) {
+            $this->assertSame(strcasecmp($segment, $candidate) === 0, preg_match($pattern, $candidate) === 1, bin2hex($candidate));
+        }
+
+        // And in listedSpelling(), only the variants are stat'ed.
+        $listedSpelling = new \ReflectionMethod(AbstractFileAnalyzer::class, 'listedSpelling');
+        $calls = [];
+        $identity = static function (string $name) use (&$calls): string {
+            $calls[] = $name;
+
+            return in_array($name, ['a.b[1]', 'A.B[1]'], true) ? '1:1' : '1:' . crc32($name);
+        };
+        $this->assertSame('A.B[1]', $listedSpelling->invoke(null, 'a.b[1]', ['.', '..', 'aXb[1]', "A.B[1]\n", 'A.B[1]', 'A.B[1]x'], $identity));
+        $this->assertSame(['a.b[1]', 'A.B[1]'], $calls);
     }
 
     public function testAnExcludeThroughALinkToABaseNamedWithAStarNeverReadsTheStarAsAWildcard(): void

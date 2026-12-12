@@ -212,7 +212,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * NFC forms of the non-ASCII names in each listing listedSpelling() got
      * as far as normalising (normalForms()), keyed like $listings, so one
      * directory is normalised once per walk however many segments are
-     * matched in it (#113). Released with $listings, for the same reason.
+     * matched in it (#113). Released with $listings, for the same reason;
+     * what outlives the walk is kept in $keptForms instead (#197).
      *
      * Under the same key with a NUL byte after the '/', the caseless forms
      * of those names, for a listing listedSpelling() got as far as case
@@ -355,6 +356,41 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * @var array<string, array<string, string>>
      */
     private array $foldNormalForms = [];
+
+    /**
+     * At most this many directories are kept in $keptForms (#197).
+     */
+    private const KEPT_FORMS = 8;
+
+    /**
+     * For each directory whose listing listedSpelling() got as far as
+     * normalising, the names in that listing that hold a non-ASCII byte,
+     * their NFC forms (normalForms()) and, once it got as far as case
+     * folding, their caseless forms (caselessForms()), keyed like
+     * $listings (#197). Unlike $normalForms these outlive the walk, and a
+     * later walk takes them over only while the directory lists exactly
+     * the same non-ASCII names; otherwise they are made again from the
+     * fresh listing. Both forms depend on nothing but those names (an
+     * ASCII name has no form), so a directory of 20,000 non-ASCII names is
+     * not normalised and folded again on every walk, which cost more than
+     * listing it, and an entry is as large as its forms, not as the
+     * directory: one with no non-ASCII name keeps no entry at all.
+     *
+     * The one exception to releasing what a walk listed ($listings): a
+     * directory's forms are worth keeping past the walk, its listing is
+     * not, since it is read afresh to validate them anyway. Kept once
+     * for the process rather than per instance, because AnalyzerManager
+     * caches every analyzer instance, and one copy each of about 5.6 MB
+     * for a directory of 20,000 names multiplied by them; analyzers
+     * sharing excludes share the forms too. Nothing in an entry depends
+     * on the instance, the base path or a setter, only on the names it is
+     * checked against, so neither a setter nor a clone needs to drop it.
+     * Bounded at KEPT_FORMS directories, the least recently used evicted
+     * first, so directories that come and go cannot grow it.
+     *
+     * @var array<string, array{names: list<string>, forms: array<string, string>, folds?: array<string, string>}>
+     */
+    private static array $keptForms = [];
 
     /**
      * Whether $respelledExcludePatterns, $projectRelativeExcludePatterns
@@ -1661,10 +1697,53 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             $part,
             $this->listings[$dir.'/'],
             static fn (string $name): ?string => self::fileIdentity($dir.'/'.$name),
-            fn (): array => $this->normalForms[$dir.'/'] ??= self::normalForms($this->listings[$dir.'/']),
-            fn (): array => $this->normalForms[$dir."/\0"] ??= self::caselessForms($this->normalForms[$dir.'/'] ??= self::normalForms($this->listings[$dir.'/'])),
+            fn (): array => $this->normalForms[$dir.'/'] ??= $this->keptForms($dir.'/'),
+            fn (): array => $this->normalForms[$dir."/\0"] ??= $this->keptForms($dir.'/', true),
             static fn (string $name): bool => self::mayHaveOtherNames($dir.'/'.$name)
         );
+    }
+
+    /**
+     * The NFC forms of the listing held under $key in $listings, or with
+     * $folded their caseless forms, taken from $keptForms while they were
+     * made from exactly the same non-ASCII names (#197), and made and kept
+     * there otherwise. Those names are compared every time, not only once
+     * per walk: sameName() lists a directory at another moment of the
+     * walk than the fence does, another instance may have kept the forms,
+     * and either may find the directory changed. The entry moves to the
+     * end of $keptForms, so the bound evicts the least recently used. A
+     * listing with no non-ASCII name has no forms, and nothing is kept
+     * for it: a vendor/ of 50,000 ASCII names reached by a KELVIN SIGN
+     * segment would otherwise be held past the walk for nothing.
+     *
+     * @return array<string, string>
+     */
+    private function keptForms(string $key, bool $folded = false): array
+    {
+        $names = array_values(preg_grep('/[\x80-\xff]/', $this->listings[$key]) ?: []);
+        $kept = self::$keptForms[$key] ?? null;
+        unset(self::$keptForms[$key]);
+
+        // Nothing to normalise or fold, so nothing worth keeping.
+        if ($names === []) {
+            return [];
+        }
+
+        if ($kept === null || $kept['names'] !== $names) {
+            $kept = ['names' => $names, 'forms' => self::normalForms($names)];
+        }
+
+        if ($folded) {
+            $kept['folds'] ??= self::caselessForms($kept['forms']);
+        }
+
+        self::$keptForms[$key] = $kept;
+
+        if (count(self::$keptForms) > self::KEPT_FORMS) {
+            unset(self::$keptForms[array_key_first(self::$keptForms)]);
+        }
+
+        return $folded ? $kept['folds'] : $kept['forms'];
     }
 
     /**
@@ -2480,11 +2559,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * it tried is the file.
      *
      * $forms answers normalForms() of $listing and $folds caselessForms() of
-     * those, so an instance caller can keep them for the walk; by default
-     * they are built on the spot. $linked answers whether the file a listed
-     * name reaches may have other names; by default every one may, so
-     * without it the caseless step never answers on its own. $mbstring is
-     * false in tests only.
+     * those, so an instance caller can keep them for the walk, and across
+     * walks (keptForms(), #197); by default they are built on the spot.
+     * $linked answers whether the file a listed name reaches may have
+     * other names; by default every one may, so without it the caseless
+     * step never answers on its own. $mbstring is false in tests only.
      *
      * @param array<string> $listing
      * @param callable(string): (string|null) $identity
@@ -2510,7 +2589,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         }
 
         $isTyped = static fn (string $name): bool => $identity($name) === $typed;
-        $variants = array_filter($listing, static fn (string $name): bool => strcasecmp($name, $segment) === 0);
+        $variants = preg_grep(self::asciiCaselessPattern($segment), $listing) ?: [];
         $same = array_values(array_filter($variants, $isTyped));
 
         // Then the names that normalise like the segment, ASCII case aside
@@ -2523,10 +2602,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         // ASCII too (KELVIN SIGN normalises to 'K').
         if ($same === [] && class_exists(\Normalizer::class) && preg_match('//u', $segment) === 1 && ($form = \Normalizer::normalize($segment)) !== false) {
             $forms ??= static fn (): array => self::normalForms($listing);
-            $near = array_keys(array_filter($forms(), static fn (string $name): bool => strcasecmp($name, $form) === 0));
+            $near = array_keys(preg_grep(self::asciiCaselessPattern($form), $forms()) ?: []);
 
             if (preg_match('/[\x80-\xff]/', $form) !== 1) {
-                $near = [...$near, ...array_filter($listing, static fn (string $name): bool => strcasecmp($name, $form) === 0)];
+                $near = [...$near, ...(preg_grep(self::asciiCaselessPattern($form), $listing) ?: [])];
             }
 
             $same = array_values(array_filter($near, $isTyped));
@@ -2539,7 +2618,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             if ($same === [] && ($mbstring ?? function_exists('mb_convert_case'))) {
                 $caseless = self::caselessForm($form);
                 $tried = $near;
-                $near = array_keys(array_filter(($folds ?? static fn (): array => self::caselessForms($forms()))(), static fn (string $fold): bool => $fold === $caseless));
+                $near = array_keys(($folds ?? static fn (): array => self::caselessForms($forms()))(), $caseless, true);
 
                 if (preg_match('/[\x80-\xff]/', $caseless) !== 1) {
                     $near = [...$near, ...array_filter($listing, static fn (string $name): bool => strtolower($name) === $caseless)];
@@ -2578,6 +2657,15 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * resolveRoots()' handler would not stop it. Called only with ext-intl
      * loaded. $normalise replaces Normalizer::normalize() in tests only.
      *
+     * The names are normalised in one call, joined by NUL bytes, and split
+     * again (#197): no name holds one, and NUL is a starter nothing
+     * composes or reorders with, so each name comes back as its own form
+     * would, at a fraction of the cost of one call per name. The joined
+     * string is valid UTF-8 exactly when every name is, so the names are
+     * checked one by one only when it is not. Should the call fail or not
+     * give back one form per name, each name is normalised alone, as
+     * before.
+     *
      * @param array<string> $listing
      * @param (\Closure(string): (string|false))|null $normalise
      *
@@ -2585,11 +2673,28 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      */
     private static function normalForms(array $listing, ?\Closure $normalise = null): array
     {
-        $normalise ??= static fn (string $name): string|false => \Normalizer::normalize($name);
+        $normalise ??= static fn (string $text): string|false => \Normalizer::normalize($text);
+        $names = preg_grep('/[\x80-\xff]/', $listing) ?: [];
+
+        if (preg_match('//u', implode("\0", $names)) !== 1) {
+            $names = array_filter($names, static fn (string $name): bool => preg_match('//u', $name) === 1);
+        }
+
+        if ($names === []) {
+            return [];
+        }
+
+        $batch = $normalise(implode("\0", $names));
+        $batched = $batch === false ? [] : explode("\0", $batch);
+
+        if (count($batched) === count($names)) {
+            return array_combine($names, $batched);
+        }
+
         $forms = [];
 
-        foreach ($listing as $name) {
-            if (preg_match('/[\x80-\xff]/', $name) === 1 && preg_match('//u', $name) === 1 && ($form = $normalise($name)) !== false) {
+        foreach ($names as $name) {
+            if (($form = $normalise($name)) !== false) {
                 $forms[$name] = $form;
             }
         }
@@ -2602,13 +2707,50 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * listing, keyed by the name (#153); the NFC form folds as the name
      * does. Called only with ext-intl and mbstring loaded.
      *
+     * Folded in one pass over the forms joined by NUL bytes, as
+     * normalForms() normalises them (#197): full case folding maps each
+     * character on its own, with no context, and neither it nor either
+     * normal form touches a NUL byte or moves anything across one. Should
+     * a call fail or not give back one fold per form, each form is folded
+     * alone. $fold replaces the joined pass in tests only.
+     *
      * @param array<string, string> $forms
+     * @param (\Closure(string): (string|false))|null $fold
      *
      * @return array<string, string>
      */
-    private static function caselessForms(array $forms): array
+    private static function caselessForms(array $forms, ?\Closure $fold = null): array
     {
-        return array_map(self::caselessForm(...), $forms);
+        if ($forms === []) {
+            return [];
+        }
+
+        $fold ??= static function (string $text): string|false {
+            $nfd = \Normalizer::normalize($text, \Normalizer::FORM_D);
+
+            return $nfd === false ? false : \Normalizer::normalize(mb_convert_case($nfd, MB_CASE_FOLD, 'UTF-8'), \Normalizer::FORM_D);
+        };
+        $batch = $fold(implode("\0", $forms));
+        $folded = $batch === false ? [] : explode("\0", $batch);
+
+        return count($folded) === count($forms) ? array_combine(array_keys($forms), $folded) : array_map(self::caselessForm(...), $forms);
+    }
+
+    /**
+     * A pattern that matches exactly the strings strcasecmp() finds equal
+     * to $text (#197): each ASCII letter in either case, every other byte
+     * as itself, the whole string. preg_grep() runs it over a listing in
+     * one call, where a closure calling strcasecmp() once per name cost
+     * more than the lookup it gated. The letter classes are spelled out
+     * rather than left to the /i flag, which follows the locale's
+     * character tables once setlocale() has changed LC_CTYPE, as
+     * strcasecmp() never does.
+     */
+    private static function asciiCaselessPattern(string $text): string
+    {
+        $letters = static fn (array $letter): string => '['.chr(ord($letter[0]) & 0xDF).chr(ord($letter[0]) | 0x20).']';
+
+        return '/\A'.preg_replace_callback('/[A-Za-z]/', $letters, preg_quote($text, '/')).'\z/';
     }
 
     /**
@@ -2631,8 +2773,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * folding after NFC never meets it, so such a name stat'ed every
      * sibling still; U+0345 (ypogegrammeni) folds unlike the characters
      * that hold it. The two normalize() calls cost about 40 ms on a
-     * directory of 20,000 names, once per walk. Called only with ext-intl
-     * and mbstring loaded.
+     * directory of 20,000 names one name at a time; caselessForms() makes
+     * them once for the whole listing, and keptForms() once for as long as
+     * the listing stays the same (#197). Called only with ext-intl and
+     * mbstring loaded.
      */
     private static function caselessForm(string $name): string
     {
