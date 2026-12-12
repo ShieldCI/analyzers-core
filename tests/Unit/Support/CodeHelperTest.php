@@ -1382,6 +1382,420 @@ class CodeHelperTest extends TestCase
     }
 
     /**
+     * Leading text with an apostrophe before an open tag is the text of a template, not the
+     * start of a string that swallows the PHP after it (#222).
+     */
+    public function testHasPhpDocReadsATemplateWhoseLeadingTextHasAnApostrophe(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("It's <?php /** d */ function f() {} ?>"));
+    }
+
+    public function testCalculateComplexityReadsATemplateWhoseLeadingLineHasAnApostrophe(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("Don't panic\n<?php if (\$a) { } ?>"));
+    }
+
+    public function testCalculateComplexityReadsATemplateWhoseLeadingTextOnTheTagsLineHasAnApostrophe(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("Don't panic <?php if (\$a) {} ?>"));
+    }
+
+    /**
+     * Words in the leading text of a template are not operators (#222).
+     */
+    public function testCalculateComplexityDoesNotCountWordsInTheLeadingTextOfATemplate(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity('Terms and conditions <?php if ($a) {} ?>'));
+    }
+
+    public function testCalculateComplexityDoesNotCountWordsBeforeAnEchoTag(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('Pay now or later <?= $a ?>'));
+    }
+
+    /**
+     * A bare `<?` after leading text makes the input a template, read as PHP reads it: the tag
+     * opens PHP when short_open_tag is on, and is inline HTML when it is off. Either way the
+     * `<`, `?` and the PHP after it are not code.
+     */
+    public function testCalculateComplexityReadsABareShortTagAfterLeadingTextAsPhpDoes(): void
+    {
+        $expected = filter_var(ini_get('short_open_tag'), FILTER_VALIDATE_BOOLEAN) ? 2 : 1;
+
+        $this->assertSame($expected, CodeHelper::calculateComplexity('Title <? if ($a) {} ?>'));
+    }
+
+    /**
+     * An open tag right after a `<`, which the fragment reading lexes as `<<` and `?`.
+     */
+    public function testCalculateComplexityReadsAnOpenTagRightAfterALessThanSign(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity('Title<<?php if ($a) {} ?>'));
+    }
+
+    /**
+     * A fragment cut out of the middle of a string starts inside it: the quote that closes the
+     * string does not open one that swallows the code after it (#223).
+     */
+    public function testNormalizeCodeReadsAFragmentThatStartsInsideAString(): void
+    {
+        $this->assertSame("bar', \$x = 1;", CodeHelper::normalizeCode("  bar',\n// note\n\$x = 1;"));
+    }
+
+    /**
+     * A fragment cut out of the middle of a docblock, with an apostrophe in it (#223).
+     */
+    public function testCalculateComplexityReadsAFragmentThatStartsInsideADocblock(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity(" * Don't call this\n */\npublic function f() { if (\$a) {} }"));
+    }
+
+    /**
+     * Each kind of start: a double-quoted string, interpolated or not, and a block comment,
+     * which is stripped with the rest of the comment.
+     */
+    public function testNormalizeCodeReadsAFragmentThatStartsInsideADoubleQuotedStringOrAComment(): void
+    {
+        $this->assertSame('bar", $x = 1;', CodeHelper::normalizeCode("  bar\",\n// note\n\$x = 1;"));
+        $this->assertSame('{$a} bar", $x = 1;', CodeHelper::normalizeCode("  {\$a} bar\",\n// note\n\$x = 1;"));
+
+        $docblock = " * Don't, it's\n */\n\$a = 1;\n\$b = 2;";
+        $this->assertSame('$a = 1; $b = 2;', CodeHelper::normalizeCode($docblock));
+        $this->assertSame(1, CodeHelper::calculateComplexity($docblock));
+
+        // Its only quote escaped, the input cannot start inside a `'` string.
+        $this->assertSame('it'.chr(92)."'s", CodeHelper::normalizeCode('x */ it'.chr(92)."'s"));
+    }
+
+    /**
+     * A fragment with nothing in it that PHP could not have keeps the fragment reading, even
+     * when it might be the tail of a docblock: here the only quote is escaped, so the reading
+     * ends in a string cut off at the end, which a fragment may.
+     */
+    public function testAFragmentEndingInAStringItCannotCloseKeepsTheFragmentReading(): void
+    {
+        $escaped = ' * Use '.chr(92)."'x".chr(92)."' here\n */\n\$a = 1;";
+
+        $this->assertSame('* Use '.chr(92)."'x".chr(92)."' here */ \$a = 1;", CodeHelper::normalizeCode($escaped));
+    }
+
+    /**
+     * What the start-inside readings do not change: a clean fragment, a template that opens
+     * with its tag, a stub whose heredoc holds a `<?php` line (closed or cut off, which leaves
+     * the rest inside it), and a fragment cut off inside a string or comment at its end rather
+     * than its start.
+     */
+    public function testFragmentReadingsKeepTheirMeaningWhereTheStartIsUnambiguous(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc('<?php /** d */ function f() {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('<?php if ($a) {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity("\$s = <<<EOT\n<?php if (\$a) {}\nEOT;\nif (\$b) {}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("\$s = <<<EOT\n<?php if (\$a) {}\nif (\$b) {}"));
+        $this->assertSame('$x = 1;', CodeHelper::normalizeCode("// note\n\$x = 1;"));
+        $this->assertSame("\$a = 1; \$s = 'abc", CodeHelper::normalizeCode("\$a = 1; // x\n\$s = 'abc"));
+        $this->assertSame('$a = 1; $s = "abc $x', CodeHelper::normalizeCode("\$a = 1; // x\n\$s = \"abc \$x"));
+        $this->assertSame('$a = 1;', CodeHelper::normalizeCode("\$a = 1; /* x\n'y"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) {} \$s = 'it"));
+        $this->assertSame(
+            "\$sql = \"SELECT * FROM t WHERE a = ?\"; \$x = \"y.\";",
+            CodeHelper::normalizeCode("\$sql = \"SELECT *\nFROM t\nWHERE a = ?\";\n// c\n\$x = \"y.\";")
+        );
+    }
+
+    /**
+     * normalizeCode() reads a template with leading text as calculateComplexity() does, and
+     * takes off only what it put in front.
+     */
+    public function testNormalizeCodeReadsATemplateWhoseLeadingTextHasAnApostrophe(): void
+    {
+        $this->assertSame("It's <?php \$a = 1; ?>", CodeHelper::normalizeCode("It's <?php // c\n\$a = 1; ?>"));
+        $this->assertSame("Don't <?php \$a = 1; ?>", CodeHelper::normalizeCode("Don't\n<?php /* c */\$a = 1; ?>"));
+    }
+
+    /**
+     * A `*` + `/` lexed as code is never PHP, so a reading that leaves one there is wrong: the
+     * tail of a docblock with an apostrophe in it starts inside the comment, not inside a
+     * string that the apostrophe closes.
+     */
+    public function testNormalizeCodeDropsTheTextOfADocblockAFragmentStartsInside(): void
+    {
+        $code = " * Don't call this\n */\npublic function f() { if (\$a) {} }";
+
+        $this->assertSame('public function f() { if ($a) {} }', CodeHelper::normalizeCode($code));
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+    }
+
+    /**
+     * With no quote in it, a fragment whose only flaw is a `*` + `/` in code starts inside a
+     * comment too.
+     */
+    public function testNormalizeCodeReadsAFragmentWithACommentCloserInCodeAsStartingInsideTheComment(): void
+    {
+        $this->assertSame('$a = 1;', CodeHelper::normalizeCode("x */ \$a = 1; // c"));
+        $this->assertSame('$a = 1;', CodeHelper::normalizeCode("*/\n\$a = 1;"));
+    }
+
+    /**
+     * A `*` + `/` inside a string or comment is not lexed as code and changes nothing.
+     */
+    public function testACommentCloserInsideAStringOrCommentLeavesAFragmentClean(): void
+    {
+        $this->assertSame("\$s = '*/'; \$x = 1;", CodeHelper::normalizeCode("\$s = '*/'; // c\n\$x = 1;"));
+        $this->assertSame('$x = 1;', CodeHelper::normalizeCode("// a */ b\n\$x = 1;"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("\$s = \"*/\"; if (\$a) {}"));
+    }
+
+    /**
+     * A fragment cut from inside a string has some of the string before its closing quote, so
+     * a quote that opens the input (`'abc def`) is not read as closing an empty string.
+     */
+    public function testAQuoteThatOpensAFragmentStillOpensAString(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity("'SELECT * FROM t WHERE a and b"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("  \"if (\$a) {} and b"));
+        $this->assertSame("'abc def", CodeHelper::normalizeCode("'abc def"));
+    }
+
+    /**
+     * An open tag inside a string or comment that the fragment is cut off in, as in a stub, is
+     * text: the code before it stays code.
+     */
+    public function testAnOpenTagInAStringOrCommentCutOffAtTheEndKeepsAFragment(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) { \$stub = '<?php\nnamespace App;"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) { \$stub = \"<?php\nnamespace App;"));
+        $this->assertSame("\$a = 1; \$s = '<?php echo 1;", CodeHelper::normalizeCode("\$a = 1; // x\n\$s = '<?php echo 1;"));
+        $this->assertSame('$a = 1; $s = "<?php echo 1;', CodeHelper::normalizeCode("\$a = 1; // x\n\$s = \"<?php echo 1;"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("\$a = 1; // x\nif (\$b) {} /* see <?php docs"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) { \$s = '<?xml version=\"1.0\"?>\n<root>"));
+    }
+
+    /**
+     * A long string cut off at the end is not outweighed by a short closed one before it.
+     */
+    public function testALongStringCutOffAtTheEndKeepsAFragment(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("\$a = 'x'; if (\$b) { \$c = 'Please log in or sign up to continue and then try again"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("\$a = \"x\"; if (\$b) { \$c = \"Please log in or sign up to continue and then try again"));
+        $this->assertSame(
+            "\$a = 'x'; \$c = 'This is a long message that was cut off right here ok",
+            CodeHelper::normalizeCode("\$a = 'x'; // note\n\$c = 'This is a long message that was cut off right here ok")
+        );
+        $this->assertSame(
+            '$a = "x"; $c = "This is a long message that was cut off right here ok',
+            CodeHelper::normalizeCode("\$a = \"x\"; // note\n\$c = \"This is a long message that was cut off right here ok")
+        );
+    }
+
+    /**
+     * A bare `<?` after leading text with an apostrophe is read as PHP reads it: inline HTML
+     * when short_open_tag is off, a tag when it is on.
+     */
+    public function testCalculateComplexityReadsABareShortTagAfterAnApostropheAsPhpDoes(): void
+    {
+        $expected = filter_var(ini_get('short_open_tag'), FILTER_VALIDATE_BOOLEAN) ? 2 : 1;
+
+        $this->assertSame($expected, CodeHelper::calculateComplexity("Don't panic <? if (\$a) {} ?>"));
+    }
+
+    /**
+     * A `*` right before a comment is an operator, not the end of a comment.
+     */
+    public function testAMultiplicationBeforeACommentIsNotACommentCloser(): void
+    {
+        $this->assertSame(3, CodeHelper::calculateComplexity("if (\$a) { \$y = \$b*/* c */\$d; \$s = 'x'; if (\$c) {} }"));
+        $this->assertSame(3, CodeHelper::calculateComplexity("if (\$a) { \$y = \$b**/* e */2; \$s = \"x\"; if (\$c) {} }"));
+    }
+
+    /**
+     * Fragments that start inside a string or a docblock, whatever the length of the head and
+     * whatever strings follow (#223).
+     */
+    public function testFragmentsThatStartInsideAStringOrADocblock(): void
+    {
+        $this->assertSame("bar', \$x = 'abc';", CodeHelper::normalizeCode("  bar',\n// note\n\$x = 'abc';"));
+        $this->assertSame(
+            "the quick brown fox jumps over the lazy dog', \$x = 1;",
+            CodeHelper::normalizeCode("  the quick brown fox jumps over the lazy dog',\n// note\n\$x = 1;")
+        );
+        $this->assertSame(2, CodeHelper::calculateComplexity(" * Don't call this\n */\npublic function f() { if (\$a) { return 'x'; } }"));
+        $this->assertSame("ünïcödé — bar', \$x = 1;", CodeHelper::normalizeCode("  ünïcödé — bar',\n// note\n\$x = 1;"));
+        $this->assertSame(
+            "public function f() { return 'a'; }",
+            CodeHelper::normalizeCode(" * @return string it's\n */\npublic function f() { return 'a'; }")
+        );
+    }
+
+    /**
+     * A template with apostrophes after its PHP as well as before it (#222).
+     */
+    public function testTemplatesWithApostrophesOnBothSidesOfTheirPhp(): void
+    {
+        $this->assertTrue(CodeHelper::hasPhpDoc("It's <?php /** d */ function f() {} ?> That's all"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Don't panic\n<?php if (\$a) { } ?>\nIt's fine"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("It's <?php if (\$a) {} ?> and it's done"));
+        $this->assertSame(2, CodeHelper::calculateComplexity('He said "hi {$name} <?php if ($a) {} ?>'));
+    }
+
+    /**
+     * A `//` or `#` in the leading text of a template would comment out its tag up to the
+     * `?>`; the input is a template when the text before the comment is no PHP (`See https`,
+     * two names side by side). `Issue #5 <?php … ?>` is valid PHP as it stands and keeps that
+     * reading, and a tag in a comment with no `?>` after it is a mention.
+     */
+    public function testATemplateWhoseLeadingTextHoldsALineComment(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity('See https://example.com <?php if ($a) {} ?>'));
+        $this->assertSame('See https://example.com <?php if ($a) {} ?>', CodeHelper::normalizeCode('See https://example.com <?php if ($a) {} ?>'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('Issue #5 <?php if ($a) {} ?>'));
+        $this->assertSame('$x = 1;', CodeHelper::normalizeCode('$x = 1; // use <?php here'));
+    }
+
+    /**
+     * The comment a fragment might start inside ends at the first `*` + `/`; when the input
+     * opens a comment of its own before that, the closer is that comment's, and the reading
+     * would swallow the code before it.
+     */
+    public function testAFragmentDoesNotStartInsideACommentWhoseCloserBelongsToALaterOne(): void
+    {
+        $code = "urn 'a';\n}\nif (\$b) {}\n/** Doc */\nfunction f() {}";
+
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+        $this->assertTrue(CodeHelper::hasPhpDoc($code));
+        $this->assertSame("urn 'a'; } if (\$b) {} function f() {}", CodeHelper::normalizeCode($code));
+        $this->assertSame(40.54, CodeHelper::calculateSimilarity($code, 'function f() {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Say \"hi\" to {\$name}\nEOT;\nif (\$a) {}\n/** Doc */\nfunction f() {}"));
+        $this->assertTrue(CodeHelper::hasPhpDoc("Usage \"foo\"\n\$x = 1; // note\n/** Doc */\nfunction f() {}"));
+    }
+
+    /**
+     * Between start-inside readings with as many line breaks in strings, the one whose string
+     * or comment closes first wins: here the docblock tail, not a string from its `'` on.
+     */
+    public function testTheStartInsideReadingThatClosesFirstWinsATie(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity(" */\n\$s = 'run {x ? y : z}\n{w}';"));
+        $this->assertSame(1, CodeHelper::calculateComplexity(" */\nprotected \$signature = 'app:sync\n {--force : if set, or not}';"));
+        $this->assertSame("\$s = 'run {a} {b // c}'; \$x = 1;", CodeHelper::normalizeCode(" */\n\$s = 'run {a}\n{b // c}'; \$x = 1;"));
+    }
+
+    /**
+     * An open tag in a string opened after a word reads as a template only when the fragment
+     * cannot start inside a string or comment instead: here it starts inside a string, and
+     * the tag is in a string of its own.
+     */
+    public function testAStartInsideReadingOutranksATagInAStringAfterAWord(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity("php';\n\$code = \"<?php if (\$a) {} if (\$b) {}\";\n\$x = 1;"));
+    }
+
+    /**
+     * Valid PHP keeps its reading: a `?>` ends a line comment holding a tag, and a string may
+     * follow `)` (`if ($d) 'x';`).
+     */
+    public function testValidPhpWithATagInALineCommentOrAStringAfterAParenthesisKeepsItsReading(): void
+    {
+        $this->assertSame(3, CodeHelper::calculateComplexity("if (\$a) {} // see <?php docs ?>\n<p><?php if (\$b) {} ?></p>"));
+        $this->assertSame('$x = 1; ?> <p>Hi</p>', CodeHelper::normalizeCode("\$x = 1; // see <?= \$y ?>\n<p>Hi</p>"));
+        $this->assertSame(3, CodeHelper::calculateComplexity("if (\$d) '<?php echo 1;'; if (\$b) {}"));
+    }
+
+    /**
+     * Prose with a single apostrophe and no PHP in it keeps the fragment reading: a fragment
+     * that starts inside a string has statements after its closing quote.
+     */
+    public function testProseWithAnApostropheAndNoStatementsKeepsTheFragmentReading(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity("Don't use if statements or loops here."));
+        $this->assertSame(1, CodeHelper::calculateComplexity("     * Get the class name of the given parameter's type, if possible.\n     *\n"));
+        $this->assertSame(1, CodeHelper::calculateComplexity(" * (c) Colin O'Dell <colinodell@gmail.com>\n *\n * For the full copyright and license information, please view the LICENSE\n"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("    |\n    | This key is utilized by Laravel's encryption services and should be set\n"));
+        $this->assertSame(
+            "application's actual behavior. ## Tenant Isolation Assert the status code",
+            CodeHelper::normalizeCode("application's actual behavior.\n\n## Tenant Isolation\n\nAssert the status code")
+        );
+    }
+
+    /**
+     * A tag lexed as code only after the fragment reading has already broken at a quote is
+     * evidence of a shifted quote, not of a template: the start-inside reading is tried first.
+     */
+    public function testAStartInsideReadingIsTriedBeforeATagLexedAfterTheFirstBreak(): void
+    {
+        $bs = chr(92);
+        $code = "n</div>{$bs}n\"],\n    'raw' => [\"<div>{$bs}n<?php{$bs}n    {$bs}\$s = 1;{$bs}n?>{$bs}n\"],\n    \$y = \$x ?? null;";
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+
+        $stub = "ello world';\n\$stub = '<?php return [];';\n// note\nif (\$x) {}";
+        $this->assertSame("ello world'; \$stub = '<?php return [];'; if (\$x) {}", CodeHelper::normalizeCode($stub));
+        $this->assertSame(2, CodeHelper::calculateComplexity($stub));
+    }
+
+    /**
+     * A string cut off at the end is no evidence against a reading, so its line breaks do not
+     * count: the docblock tail wins over a string from the head's `'`.
+     */
+    public function testLineBreaksInAStringCutOffAtTheEndDoNotCount(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity(
+            "     */\n    protected \$signature = 'db:seed\n                    {class? : The class name of the root seeder}\n                    {--database= : The database con"
+        ));
+    }
+
+    /**
+     * A start-inside reading that makes code of prose, with two words side by side, is out:
+     * here the `'` start would read a closed multi-line string as code and beat the docblock
+     * tail on line breaks.
+     */
+    public function testAStartInsideReadingThatMakesCodeOfProseIsOut(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity(
+            "     */\n    protected \$signature = 'make:interface\n                    {name : The name of the interface}\n"
+            ."                    {--f|force : Create the interface even if the interface already exists}';\n\n"
+        ));
+        $this->assertTrue(CodeHelper::hasPhpDoc(
+            "     * @var string\n     */\n    protected \$signature = 'model:prune\n                                {--model=* : Class names of the models to be pruned}\n"
+            ."                                {--pretend : Display the number of prunable records found instead of deleting them}';\n\n    /**\n",
+            'function'
+        ));
+        $this->assertSame(1, CodeHelper::calculateComplexity(
+            "     *   this handler's multi handle. The eager, wait, and required modes are\n     *   request options, not handler options; Multiplexing::NONE is also\n"
+        ));
+    }
+
+    /**
+     * PHP lexes an empty piece of string text under `"…$a[…`; reading its first character must
+     * raise no warning.
+     */
+    public function testAQuotedKeyWithASpaceInsideAnInterpolatedStringRaisesNoWarning(): void
+    {
+        $code = '$s = "$row["first name"]";';
+        $this->assertSame(1, CodeHelper::calculateComplexity($code));
+        $this->assertSame($code, CodeHelper::normalizeCode($code));
+        $this->assertFalse(CodeHelper::hasPhpDoc($code));
+        $this->assertSame(1, CodeHelper::calculateComplexity('Name: $row["first name"]"; if ($a) {}'));
+        $this->assertSame(1, CodeHelper::calculateComplexity('x "$a["b c"]'));
+    }
+
+    public function testALessThanInsideAnInterpolatedOffsetRaisesNoWarning(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity('$s = "$a[< 1";'));
+        $this->assertSame(1, CodeHelper::calculateComplexity("\"`\$a[<\n"));
+    }
+
+    /**
+     * A byte order mark before markup or a tag does not hide that the input is a file or
+     * template.
+     */
+    public function testNormalizeCodeLeavesMarkupAfterAByteOrderMarkAlone(): void
+    {
+        $bom = chr(0xEF).chr(0xBB).chr(0xBF);
+
+        $this->assertSame($bom.'<style>#main {}</style>', CodeHelper::normalizeCode($bom.'<style>#main {}</style>'));
+        $this->assertTrue(CodeHelper::hasPhpDoc($bom.'<?php /** d */ function f() {}'));
+    }
+
+    /**
      * A nullable by-reference promoted parameter after a PHP 8.4 set visibility is a type; it
      * reads like the ternary `$c ? FOO &$b : 2` up to the variable, and only the parameter goes
      * on with `)`, `,` or a default.
