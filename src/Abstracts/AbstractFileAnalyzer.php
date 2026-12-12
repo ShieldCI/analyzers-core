@@ -70,6 +70,20 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     private const HFS_KEPT_BLOCKS = [[0x2000, 0x2FFF], [0xF900, 0xFAFF]];
 
     /**
+     * Capitals of Unicode 2.1 or earlier whose lowercase HFS+'s case table
+     * (Technical Note TN1150) leaves out, so case-insensitive HFS+ keeps
+     * each apart from its lowercase: 'U+04D8 .php' and its hard link
+     * 'U+04D9 .php' were two names on an HFS+ image (link() succeeded for
+     * both), and so were U+01A6/U+0280, U+04D4/U+04D5, U+04E0/U+04E1 and
+     * U+04E8/U+04E9 (#194). U+04DA and U+04EA, whose lowercases HFS+ also
+     * keeps apart, decompose onto U+04D8 and U+04E8 in hfsForm(), so they
+     * need no entry. caseForm() never lowercases these. Grouping every
+     * BMP code point by caseForm() and linking every name of each group on
+     * an HFS+ image found no other pair HFS+ keeps apart.
+     */
+    private const HFS_CASE_KEPT = [0x01A6, 0x04D4, 0x04D8, 0x04E0, 0x04E8];
+
+    /**
      * The most of .env envFileAppEnv() reads looking for APP_ENV: 64 KiB,
      * far beyond any real .env, so a .env linked to an endless stream
      * (/dev/zero) or grown huge cannot exhaust memory_limit - a fatal no
@@ -2325,8 +2339,23 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * Unicode case and normalisation included. A link to a directory counts
      * as a directory, since the walk descends into it. A file with more
      * links may be reached under names the filesystem keeps apart, so it is
-     * folded only to a case variant, and only where the volume folds case
-     * (foldsCase()): its own other cases may be further links.
+     * folded only to a case variant, and only where the volume folds case:
+     * its own other cases may be further links. That the volume folds case
+     * is asked of a lettered directory above $dir (foldsCase()) or, where
+     * none below the mount point has a letter ('/Volumes/ci/123456/2'), of
+     * the file's own case spellings (linksFoldCase(), #193).
+     *
+     * A case variant is an ASCII one or, where ext-intl and mbstring are
+     * loaded and both spellings are valid UTF-8, one with the same
+     * caseForm() (caseVariants(), #194): 'Éx.php' and 'éx.php', or the NFC
+     * and NFD 'café.php'. That takes a volume that folds case to fold
+     * Unicode case and normalisation too, as APFS, HFS+ and ext4 casefold
+     * do, which only a listing could prove (mayBeSpelledOtherwise() already
+     * relies on the same rule); on a volume that keeps case, such as
+     * case-sensitive APFS, the spellings stay apart as before. caseForm()
+     * folds only what HFS+, the narrowest of them, folds, rather than full
+     * case folding (caselessForm()): HFS+ keeps 'ς' and 'σ', or 'K' and
+     * KELVIN SIGN, apart, so they may be two links.
      *
      * A file's extension is folded like the rest of its name (#128), so
      * 'views/V.blade.php' and 'views/v.blade.PHP' walk one file once. Since
@@ -2344,9 +2373,12 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * a listable directory, so an exclude naming the file in either case
      * applies.
      *
+     * $folds replaces foldsCase() in tests only.
+     *
      * @param array{dev: int, ino: int, nlink: int} $stat
+     * @param (\Closure(string): bool)|null $folds
      */
-    private function unlistedSpelling(string $dir, string $segment, array $stat, bool $entry = false): string
+    private function unlistedSpelling(string $dir, string $segment, array $stat, bool $entry = false, ?\Closure $folds = null): string
     {
         $identity = $stat['dev'].':'.$stat['ino'];
         $isDir = @is_dir($dir.'/'.$segment);
@@ -2356,7 +2388,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
                 return $spelling;
             }
 
-            if ($stat['nlink'] === 1 || (strcasecmp($spelling, $segment) === 0 && self::foldsCase($dir))) {
+            if ($stat['nlink'] === 1 || (self::caseVariants($spelling, $segment) && (($folds ?? self::foldsCase(...))($dir) || self::linksFoldCase($dir, [$segment, $spelling], $stat)))) {
                 if ($entry && self::lowercaseExtension($segment) && ! self::lowercaseExtension($spelling)) {
                     $this->unlistedSpellings[$dir.'/'][$identity] = array_map(static fn (string $seen): string => $seen === $spelling ? $segment : $seen, $this->unlistedSpellings[$dir.'/'][$identity]);
                     $this->unlistedRespelled = true;
@@ -2384,6 +2416,191 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $extension = (new SplFileInfo($name))->getExtension();
 
         return strtolower($extension) === $extension;
+    }
+
+    /**
+     * Whether $a and $b, two spellings of one file, differ only in what
+     * every case-insensitive volume in scope folds (#194): ASCII case
+     * (strcasecmp()), or else the same caseForm(). The spellings
+     * unlistedSpelling() folds below a directory that cannot be listed,
+     * and sameName() folds for an exclude there.
+     */
+    private static function caseVariants(string $a, string $b): bool
+    {
+        return strcasecmp($a, $b) === 0 || (($form = self::caseForm($a)) !== null && $form === self::caseForm($b));
+    }
+
+    /**
+     * $name in a form two spellings share only where APFS, HFS+ and ext4
+     * casefold all take them for one name once they fold case (#194); null
+     * where ext-intl or mbstring is missing ($mbstring is false in tests
+     * only), or for a name that is not valid UTF-8: nothing beyond ASCII
+     * case is folded there.
+     *
+     * HFS+ is the narrowest of the three, so the form follows it, and errs
+     * toward keeping two spellings apart, which only walks a file twice.
+     * Checked on an HFS+ image for every single BMP code point: no two
+     * that share a form were two names there (HFS_CASE_KEPT).
+     *
+     * - normalisation as HFS+ stores names (hfsForm()), so 'café' in NFC
+     *   and NFD meet, but KELVIN SIGN, OHM SIGN and the rest of
+     *   HFS_KEPT_BLOCKS stay as typed, not 'K' and 'Ω' as NFC makes them:
+     *   HFS+ keeps 'K.php' and 'U+212A .php' as two names, which may be two
+     *   links of one file;
+     * - case one code point at a time (IntlChar::tolower()), never with
+     *   context: mb_strtolower() lowercases a final 'Σ' to 'ς' since PHP
+     *   8.3, which HFS+ keeps apart from 'σ'. Only a code point both it
+     *   and its lowercase assigned by Unicode 2.1, which HFS+'s case table
+     *   (Technical Note TN1150) is built on, outside HFS_KEPT_BLOCKS, and
+     *   whose simple case folding agrees, and not one of HFS_CASE_KEPT,
+     *   capitals that table leaves out: so not 'U+1E9E' (5.1, not 'ß'),
+     *   not Georgian capitals, whose lowercase came in 4.1, not 'ς' or
+     *   'µ', which fold to 'σ' and 'μ' but lowercase to themselves, and not
+     *   'İ' alone, which folds to itself (its NFD 'I U+0307' still meets
+     *   'i U+0307').
+     */
+    private static function caseForm(string $name, ?bool $mbstring = null): ?string
+    {
+        if (! class_exists(\IntlChar::class) || ! class_exists(\Normalizer::class) || ! ($mbstring ?? function_exists('mb_ord')) || preg_match('//u', $name) !== 1) {
+            return null;
+        }
+
+        $old = static fn (int $code): bool => version_compare(implode('.', \IntlChar::charAge($code) ?? []), '2.1.9', '<');
+        $form = '';
+
+        /** @var list<string> $chars */
+        $chars = preg_split('//u', self::hfsForm($name), -1, PREG_SPLIT_NO_EMPTY);
+
+        foreach ($chars as $char) {
+            $code = (int) mb_ord($char, 'UTF-8');
+            $lower = (int) \IntlChar::tolower($code);
+            $kept = array_filter(self::HFS_KEPT_BLOCKS, static fn (array $block): bool => $code >= $block[0] && $code <= $block[1]) !== [];
+            // FOLD_CASE_DEFAULT spelled out: PHP 8.1 requires the argument.
+            $form .= $lower !== $code && ! $kept && ! in_array($code, self::HFS_CASE_KEPT, true) && $old($code) && $old($lower) && \IntlChar::foldCase($code, \IntlChar::FOLD_CASE_DEFAULT) === $lower ? (string) mb_chr($lower, 'UTF-8') : $char;
+        }
+
+        return $form;
+    }
+
+    /**
+     * Whether $dir folds case, told by the file $segments name there
+     * ($stat, its lstat()) where no directory name can tell (#193):
+     * foldsCase() stops at a mount point, so on a case-insensitive volume
+     * with no lettered directory below it ('/Volumes/ci/123456/2', or the
+     * volume root as the base) it answered no, and hard-linked case
+     * variants were walked twice.
+     *
+     * Every name a directory holds is an entry of its own, and st_nlink
+     * counts every entry of the file, in $dir and elsewhere. So where more
+     * distinct case spellings of one segment than the file has links all
+     * reach it (lstat() dev and inode), two of them are one entry: $dir
+     * folds case. The segment itself counts, since $stat is its own; nlink
+     * more spellings are tried, made by changing the case of its ASCII
+     * letters first, then of its other letters, each to every other case
+     * of it that is one character with the same lowercase (titlecase 'ǅ'
+     * to 'Ǆ' and 'ǆ'; not 'ß' to 'SS'), where mbstring is loaded and the
+     * name is valid UTF-8 ($mbstring is false in tests only). Unlike
+     * foldsCase() this answers for $dir itself, so a directory folded on
+     * its own (ext4 casefold) answers too.
+     *
+     * A caller passes both spellings of the pair it asks about, and either
+     * one proving it is enough: the walk asks about a later spelling and
+     * an exclude about the walked one, and one spelling may have fewer
+     * case variants than the other ('ǅ.php' with 7 more links has 24 to
+     * reach 9 with, but before titlecase counted both its other cases, 8
+     * against 16 for 'Ǆ.php'), so the walk folded a file its own exclude
+     * '*' + '/ǅ.PHP' kept. The answer is the volume's, whichever spelling
+     * gives it, so the walk and its excludes agree.
+     *
+     * No: an inode of 0 (older Windows builds) or no link count, which tell
+     * nothing; segments with too few letters for nlink + 1 spellings; more
+     * than 31 links, which would take over 31 lstat() calls per segment;
+     * and a segment with any spelling that names nothing or another file,
+     * as on a case-sensitive volume, where the first changed spelling that
+     * is not a further link already answers. Not folding can only walk a
+     * file twice.
+     *
+     * @param list<string> $segments
+     * @param array{dev: int, ino: int, nlink: int} $stat
+     */
+    private static function linksFoldCase(string $dir, array $segments, array $stat, ?bool $mbstring = null): bool
+    {
+        $links = $stat['nlink'];
+
+        if ($stat['ino'] === 0 || $links < 1 || $links > 31) {
+            return false;
+        }
+
+        foreach ($segments as $segment) {
+            if (self::caseSpellingsReach($dir, $segment, $links, $stat['dev'].':'.$stat['ino'], $mbstring)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether $links + 1 distinct case spellings of $segment, itself
+     * included, all reach the file $identity names in $dir: the count
+     * linksFoldCase() asks of each segment (#193).
+     */
+    private static function caseSpellingsReach(string $dir, string $segment, int $links, string $identity, ?bool $mbstring): bool
+    {
+        $unicode = ($mbstring ?? function_exists('mb_strtolower')) && preg_match('//u', $segment) === 1;
+        /** @var list<string> $chars */
+        $chars = $unicode ? preg_split('//u', $segment, -1, PREG_SPLIT_NO_EMPTY) : str_split($segment);
+        $ascii = [];
+        $other = [];
+
+        foreach ($chars as $i => $char) {
+            if (preg_match('/^[A-Za-z]$/', $char) === 1) {
+                $ascii[$i] = [strtolower($char) === $char ? strtoupper($char) : strtolower($char)];
+            } elseif ($unicode && strlen($char) > 1) {
+                $lower = mb_strtolower($char, 'UTF-8');
+                $cases = array_values(array_unique(array_filter(
+                    [$lower, mb_strtoupper($char, 'UTF-8'), mb_convert_case($char, MB_CASE_TITLE, 'UTF-8')],
+                    static fn (string $case): bool => $case !== $char && mb_strlen($case, 'UTF-8') === 1 && mb_strtolower($case, 'UTF-8') === $lower
+                )));
+
+                if ($cases !== []) {
+                    $other[$i] = $cases;
+                }
+            }
+        }
+
+        $toggles = $ascii + $other;
+        $count = 1;
+
+        foreach ($toggles as $cases) {
+            $count = min($count * (count($cases) + 1), 32);
+        }
+
+        if ($links >= $count) {
+            return false;
+        }
+
+        // Spelling $k is $k in a mixed radix, one digit per changeable
+        // letter, ASCII letters lowest: digit 0 keeps the letter as typed.
+        for ($k = 1; $k <= $links; $k++) {
+            $spelling = $chars;
+            $rest = $k;
+
+            foreach ($toggles as $i => $cases) {
+                $digit = $rest % (count($cases) + 1);
+                $rest = intdiv($rest, count($cases) + 1);
+
+                if ($digit !== 0) {
+                    $spelling[$i] = $cases[$digit - 1];
+                }
+            }
+
+            if (self::fileIdentity($dir.'/'.implode('', $spelling)) !== $identity) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -2479,6 +2696,16 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * step, has the last word. Each step answers only when exactly one name
      * it tried is the file.
      *
+     * But where the full comparison finds several names of a hard-linked
+     * file, the caseless step's one name answers if it has the segment's
+     * caseForm() (#194): the segment is not listed, so the volume
+     * folded it to one of the file's listed names, and 'éx.php' is folded
+     * to the listed 'Éx.php' on any volume that folds Unicode case, not to
+     * its link 'l1.php'. Before, 'app/Éx.php' and 'app/éx.php' walked the
+     * file twice. A name that only fully folds alike ('ς' for a typed 'σ')
+     * still leaves it unsure: HFS+ keeps those apart, and may fold the
+     * segment to another of the file's names.
+     *
      * $forms answers normalForms() of $listing and $folds caselessForms() of
      * those, so an instance caller can keep them for the walk; by default
      * they are built on the spot. $linked answers whether the file a listed
@@ -2510,6 +2737,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         }
 
         $isTyped = static fn (string $name): bool => $identity($name) === $typed;
+        $fold = null;
         $variants = array_filter($listing, static fn (string $name): bool => strcasecmp($name, $segment) === 0);
         $same = array_values(array_filter($variants, $isTyped));
 
@@ -2551,8 +2779,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
                 // and 'σ' apart), so a name that only folds alike may be a
                 // hard link the typed name does not reach. Where the file
                 // may have another name ($linked), the full comparison
-                // decides, as before #153.
+                // decides, as before #153; where it finds that name and
+                // more, the one with the segment's caseForm() answers
+                // (#194).
                 if (count($same) === 1 && ($linked ?? static fn (string $name): bool => true)($same[0])) {
+                    $fold = ($case = self::caseForm($segment)) !== null && $case === self::caseForm($same[0]) ? $same[0] : null;
                     $same = [];
                 }
             }
@@ -2567,7 +2798,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             ));
         }
 
-        return count($same) === 1 ? $same[0] : null;
+        return count($same) === 1 ? $same[0] : $fold;
     }
 
     /**
@@ -3768,16 +3999,26 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * as one on-disk name from probedSpelling(), the check onDiskPattern()
      * gives the literal prefix, on a listing kept in $foldListings so the
      * directory is listed once. Where $dir cannot be listed (0111), such
-     * a file's ASCII case variants are one name where the volume really
-     * holding $dir folds case (foldsCase(), #129), the rule
-     * unlistedSpelling() folds the walk's spellings of such a file by; its
-     * two normal forms are not, since folding case says nothing of
-     * normalisation (NTFS folds one and not the other). A directory or a
-     * file with one link was settled by its inode above, so '*' +
-     * '/café/*' still covers an NFD 'app/café/C.php' below a 0111 'app'.
-     * Only under fenced().
+     * a file's two spellings are one name exactly where unlistedSpelling()
+     * folds the walk's spellings of it: they are case variants
+     * (caseVariants() - ASCII case, or Unicode case and normalisation as
+     * HFS+ folds them, #194) and the volume really holding $dir folds case
+     * (foldsCase(), #129) or the file's own case spellings show $dir does
+     * (linksFoldCase(), #193). So an exclude below 0111 drops what the walk
+     * folds into one, and nothing it keeps apart. That takes a volume that
+     * folds case to fold normalisation too, as APFS, HFS+ and ext4
+     * casefold do; a volume that folds case and not normalisation (NTFS,
+     * ZFS with normalization=none) could hold the NFC and NFD spelling as
+     * two links of one file, and there both the walk and an exclude take
+     * them for one name. That risk is accepted (#194): only a listing,
+     * which 0111 refuses, could tell. A directory or a file with one link
+     * was settled by its inode above, so '*' + '/café/*' still covers an
+     * NFD 'app/café/C.php' below a 0111 'app'. Only under fenced(). $folds
+     * replaces foldsCase() in tests only.
+     *
+     * @param (\Closure(string): bool)|null $folds
      */
-    private function sameName(string $dir, string $typed, string $name): bool
+    private function sameName(string $dir, string $typed, string $name, ?\Closure $folds = null): bool
     {
         $typedStat = @lstat($dir.'/'.$typed);
         $stat = @lstat($dir.'/'.$name);
@@ -3797,7 +4038,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             // A listable directory always lists '.' and '..', so [] is one
             // that cannot be listed.
             if (($this->listings[$dir.'/'] ??= self::listing($dir.'/')) === []) {
-                return strcasecmp($typed, $name) === 0 && self::foldsCase($dir);
+                return self::caseVariants($typed, $name) && (($folds ?? self::foldsCase(...))($dir) || self::linksFoldCase($dir, [$name, $typed], $stat));
             }
 
             return ($spelling = $this->probedSpelling($dir, $typed)) !== null && $spelling === $this->probedSpelling($dir, $name);

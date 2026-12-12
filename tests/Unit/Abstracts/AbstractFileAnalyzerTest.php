@@ -4538,9 +4538,10 @@ class AbstractFileAnalyzerTest extends TestCase
             ['p.php', ['.', '..', 'P.php', 'Q.php'], $identity, 'P.php'],
             // Same file under names that are no case variant: unsure.
             ['Ω', ['.', '..', 'v', 'w'], $identity, null],
-            // Nor where one is a Unicode case variant (#153): unlike an
-            // ASCII one, it may be a fold the volume does not make.
-            ['É', ['.', '..', 'é', 'y'], $identity, null],
+            // Where one is a Unicode case variant that lowercases alike,
+            // it wins (#194): 'É' is not listed, so the volume folded it to
+            // one of the file's names, and only 'é' is its case.
+            ['É', ['.', '..', 'é', 'y'], $identity, 'é'],
             // Unique by identity even where ASCII folding cannot see it.
             ['É', ['.', '..', 'é', 'x'], $identity, 'é'],
             // The typed name cannot be stat'ed: missing, or behind a
@@ -6364,12 +6365,13 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertTrue($method->invoke(null, $dir . '/two.php'));
     }
 
-    public function testAUnicodeCaseVariantOfAHardLinkedFileStaysUnsureOnDisk(): void
+    public function testAUnicodeCaseVariantOfAHardLinkedFileTakesItsListedNameOnDisk(): void
     {
         // The walk wires mayHaveOtherNames() in (#153): 'ÉLAN.php' folds to
         // the on-disk 'élan.php', but that file is hard-linked to
-        // 'other.php', so the full comparison sees both and stays unsure,
-        // as master did.
+        // 'other.php', so the full comparison sees both. 'ÉLAN.php' is not
+        // listed, so the volume folded it to one of them, and 'élan.php' is
+        // the one it lowercases like (#194).
         $dir = $this->testDir . '/src';
         touch($dir . "/\u{E9}lan.php");
 
@@ -6378,7 +6380,9 @@ class AbstractFileAnalyzerTest extends TestCase
         }
 
         $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'segmentSpelling');
-        $this->assertNull($method->invoke(new ConcreteFileAnalyzer(), $dir, "\u{C9}LAN.php"));
+        // As stored: HFS+ keeps the NFD spelling.
+        $stored = array_values(array_diff(scandir($dir) ?: [], ['.', '..', 'File1.php', 'File2.php', 'other.php']));
+        $this->assertSame($stored, [$method->invoke(new ConcreteFileAnalyzer(), $dir, "\u{C9}LAN.php")]);
     }
 
     public function testTheCaselessStepAnswersWithoutTheFullComparisonInTheWalk(): void
@@ -12537,6 +12541,512 @@ class AbstractFileAnalyzerTest extends TestCase
         sort($files);
 
         return $files;
+    }
+
+    // =========================================================================
+    // Hard-linked spellings below an unlistable directory -
+    // ShieldCI/analyzers-core#193, #194
+    //
+    // Case variants of a hard-linked file were folded only once a lettered
+    // directory between the mount point and the file answered for the
+    // volume, and only across ASCII case: Unicode case and NFC/NFD variants
+    // of such a file were walked twice, below 0111 and, for Unicode case,
+    // below a listable directory as well.
+    // =========================================================================
+
+    public function testMoreCaseSpellingsOfAFileThanItHasLinksProveItsDirectoryFoldsCase(): void
+    {
+        // Each name a directory holds counts in st_nlink, so where more
+        // distinct case spellings than that reach the file, some of them are
+        // one name: the directory folds case (#193). Runs on any volume.
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'linksFoldCase');
+        $dir = $this->testDir . '/src';
+        $insensitive = $this->isCaseInsensitiveFilesystem();
+        file_put_contents($dir . '/X.php', "<?php\n");
+
+        if (! @link($dir . '/X.php', $dir . '/twin.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $stat = lstat($dir . '/X.php');
+        $this->assertIsArray($stat);
+        $this->assertSame(2, $stat['nlink']);
+        $this->assertSame($insensitive, $method->invoke(null, $dir, ['x.php'], $stat));
+        $this->assertSame($insensitive, $method->invoke(null, $dir, ['X.php'], $stat));
+
+        // A name's Unicode letters count too, after its ASCII ones.
+        $name = "\u{E9}\u{E9}1";
+        file_put_contents($dir . '/' . $name, "<?php\n");
+        link($dir . '/' . $name, $dir . '/twin1');
+        $unicode = lstat($dir . '/' . $name) ?: [];
+        $this->assertSame($insensitive && file_exists($dir . "/\u{C9}\u{C9}1"), $method->invoke(null, $dir, [$name], $unicode));
+        // Without mbstring, or in a name that is not UTF-8, only ASCII
+        // letters are changed: too few spellings to tell.
+        $this->assertFalse($method->invoke(null, $dir, [$name], $unicode, false));
+        $this->assertFalse($method->invoke(null, $dir, ["\xE9\xE91"], $unicode));
+        // A letter whose other case is not one character is left as it is
+        // ('ß' uppercases to 'SS', which APFS would reach); a titlecase
+        // letter counts both its other cases ('ǅ' to 'Ǆ' and 'ǆ').
+        file_put_contents($dir . "/\u{DF}", '');
+        $this->assertFalse($method->invoke(null, $dir, ["\u{DF}"], lstat($dir . "/\u{DF}") ?: []));
+        file_put_contents($dir . "/\u{1C5}", '');
+        $title = lstat($dir . "/\u{1C5}") ?: [];
+        $this->assertSame($insensitive && file_exists($dir . "/\u{1C6}"), $method->invoke(null, $dir, ["\u{1C5}"], ['nlink' => 2] + $title));
+        $this->assertFalse($method->invoke(null, $dir, ["\u{1C5}"], ['nlink' => 3] + $title));
+
+        // Too few spellings for the links: 'x' has two, its file two links.
+        $this->assertFalse($method->invoke(null, $dir, ['x'], $stat));
+        // An inode of 0 tells nothing, no link count proves nothing, and
+        // past 31 links the spellings are not tried.
+        $this->assertFalse($method->invoke(null, $dir, ['x.php'], ['ino' => 0] + $stat));
+        $this->assertFalse($method->invoke(null, $dir, ['x.php'], ['nlink' => 0] + $stat));
+        $this->assertFalse($method->invoke(null, $dir, ['abcdefghij.php'], ['nlink' => 31] + $stat));
+        // Spellings that reach another file prove nothing about this one.
+        $this->assertFalse($method->invoke(null, $dir, ['x.php'], ['nlink' => 1] + (lstat($dir . '/File1.php') ?: [])));
+    }
+
+    public function testHardLinkedCaseVariantsFoldByTheirLinkCountWhereNoDirectoryNameTellsTheCase(): void
+    {
+        // $folds stands in for a volume with no lettered directory below its
+        // mount point ('/Volumes/ci/123456/2'), where foldsCase() answers no
+        // (#193). The file's own case spellings answer instead.
+        $this->requireCaseInsensitiveFilesystem();
+        $project = $this->unreadableProject();
+        file_put_contents($project . '/app/X.php', "<?php\n");
+
+        if (! @link($project . '/app/X.php', $project . '/app/twin.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $this->lock($project . '/app', 0111);
+        $no = static fn (string $dir): bool => false;
+        $stat = lstat($project . '/app/X.php') ?: [];
+        $spelling = new \ReflectionMethod(AbstractFileAnalyzer::class, 'unlistedSpelling');
+        $analyzer = new ConcreteFileAnalyzer();
+
+        $this->assertSame('X.php', $spelling->invoke($analyzer, $project . '/app', 'X.php', $stat, true, $no));
+        $this->assertSame('X.php', $spelling->invoke($analyzer, $project . '/app', 'x.php', $stat, true, $no));
+        // A second link is still its own name.
+        $this->assertSame('twin.php', $spelling->invoke($analyzer, $project . '/app', 'twin.php', $stat, true, $no));
+
+        // Excludes follow the walk (sameName()).
+        $sameName = new \ReflectionMethod(AbstractFileAnalyzer::class, 'sameName');
+        $this->assertTrue($sameName->invoke(new ConcreteFileAnalyzer(), $project . '/app', 'x.php', 'X.php', $no));
+        $this->assertTrue($sameName->invoke(new ConcreteFileAnalyzer(), $project . '/app', 'X.php', 'x.php', $no));
+    }
+
+    public function testHardLinkedCaseVariantsOnACaseInsensitiveImageWithNoLetteredDirectoryYieldOnce(): void
+    {
+        // The real volume behind the $folds seam above: a case-insensitive
+        // APFS image mounted at '<T>/mnt', so no directory between its mount
+        // point and the file has a letter (#193). macOS with hdiutil only;
+        // CI cannot attach an image, and the seam covers the code.
+        if (PHP_OS_FAMILY !== 'Darwin' || ! is_executable('/usr/bin/hdiutil')) {
+            $this->markTestSkipped('needs hdiutil (macOS) to attach a disk image');
+        }
+
+        $image = $this->testDir . '/ci.dmg';
+        $mount = $this->testDir . '/mnt';
+        mkdir($mount);
+        exec('/usr/bin/hdiutil create -quiet -size 4m -fs APFS -volname ci193 -layout NONE ' . escapeshellarg($image) . ' 2>&1', $out, $created);
+        exec('/usr/bin/hdiutil attach -quiet -nobrowse -mountpoint ' . escapeshellarg($mount) . ' ' . escapeshellarg($image) . ' 2>&1', $out, $attached);
+
+        if ($created !== 0 || $attached !== 0) {
+            $this->markTestSkipped('hdiutil could not attach an image here: ' . implode(' ', $out));
+        }
+
+        try {
+            $base = $mount . '/123456';
+            mkdir($base . '/2', 0777, true);
+            file_put_contents($base . '/2/X.php', "<?php\n");
+            link($base . '/2/X.php', $base . '/2/twin.php');
+            file_put_contents($mount . '/R.php', "<?php\n");
+            link($mount . '/R.php', $mount . '/twin.php');
+            chmod($base . '/2', 0111);
+
+            $walk = static fn (string $base, array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($base)->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$base . '/2/X.php'], $walk($base, ['2/X.php', '2/x.php']));
+            $this->assertSame([$base . '/2/X.php', $base . '/2/twin.php'], $walk($base, ['2/X.php', '2/x.php', '2/twin.php']));
+            $this->assertSame([], $walk($base, ['2/X.php'], ['*/x.php']));
+            $fresh = (new JavaScriptFileAnalyzer())->setBasePath($base)->setPaths(['2/X.php'])->setExcludePatterns(['*/x.php']);
+            $this->assertSame([], $fresh->keptJavaScript([$base . '/2/X.php']));
+
+            // A titlecase name with 7 more links: the walk and an exclude
+            // ask about different spellings and must agree.
+            $d = $base . '/4';
+            mkdir($d);
+            file_put_contents($d . "/\u{1C5}.php", "<?php\n");
+
+            for ($i = 1; $i <= 7; $i++) {
+                link($d . "/\u{1C5}.php", $d . "/l{$i}.php");
+            }
+
+            chmod($d, 0111);
+            $this->assertSame([$d . "/\u{1C5}.php"], $walk($base, ["4/\u{1C5}.php", "4/\u{1C4}.php"]));
+            $this->assertSame([], $walk($base, ["4/\u{1C5}.php", "4/\u{1C4}.php"], ["*/\u{1C5}.PHP"]));
+
+            chmod($mount, 0111);
+            $this->assertSame([$mount . '/R.php'], $walk($mount, ['R.php', 'r.php']));
+        } finally {
+            @chmod($mount, 0755);
+            @chmod($mount . '/123456/2', 0755);
+            @chmod($mount . '/123456/4', 0755);
+            exec('/usr/bin/hdiutil detach -quiet -force ' . escapeshellarg($mount) . ' 2>&1');
+        }
+    }
+
+    public function testTheWalkAndAnExcludeAgreeWhoseSpellingsHaveFewerCaseVariants(): void
+    {
+        // 'ǅ.php' (titlecase U+01C5) with 7 more links: the walk asks about
+        // 'Ǆ.php', an exclude 'ǅ.PHP' about 'ǅ.php'. Each must reach
+        // nlink + 1 = 9 case spellings, so the titlecase letter counts both
+        // its other cases, and each caller tries both spellings of its
+        // pair; otherwise the walk folded what its exclude kept. $folds
+        // stands in for a volume with no lettered directory (#193).
+        $this->requireCaseInsensitiveFilesystem();
+        $project = $this->unreadableProject();
+        $app = $project . '/app';
+        file_put_contents($app . "/\u{1C5}.php", "<?php\n");
+
+        for ($i = 1; $i <= 7; $i++) {
+            if (! @link($app . "/\u{1C5}.php", $app . "/l{$i}.php")) {
+                $this->markTestSkipped('link() is not available here');
+            }
+        }
+
+        if (! file_exists($app . "/\u{1C4}.php")) {
+            $this->markTestSkipped('needs a volume that folds Unicode case (APFS)');
+        }
+
+        $this->lock($app, 0111);
+        $no = static fn (string $dir): bool => false;
+        $stat = lstat($app . "/\u{1C5}.php");
+        $this->assertIsArray($stat);
+        $this->assertSame(8, $stat['nlink']);
+        $spelling = new \ReflectionMethod(AbstractFileAnalyzer::class, 'unlistedSpelling');
+        $analyzer = new ConcreteFileAnalyzer();
+        $this->assertSame("\u{1C5}.php", $spelling->invoke($analyzer, $app, "\u{1C5}.php", $stat, true, $no));
+        $this->assertSame("\u{1C5}.php", $spelling->invoke($analyzer, $app, "\u{1C4}.php", $stat, true, $no));
+
+        $sameName = new \ReflectionMethod(AbstractFileAnalyzer::class, 'sameName');
+        $this->assertTrue($sameName->invoke(new ConcreteFileAnalyzer(), $app, "\u{1C5}.PHP", "\u{1C5}.php", $no));
+        $this->assertTrue($sameName->invoke(new ConcreteFileAnalyzer(), $app, "\u{1C4}.php", "\u{1C5}.php", $no));
+
+        // Either spelling of a pair proves it: 'X' has too few case
+        // spellings for two links, 'x.php' enough.
+        $links = new \ReflectionMethod(AbstractFileAnalyzer::class, 'linksFoldCase');
+        $two = ['nlink' => 2] + $stat;
+        $this->assertTrue($links->invoke(null, $app, ["\u{1C5}.PHP"], $stat));
+        $this->assertFalse($links->invoke(null, $app, ['X'], $two));
+        $this->assertTrue($links->invoke(null, $app, ['X', "\u{1C5}.php"], $two));
+    }
+
+    public function testCaseVariantHardLinksStayApartByTheirLinkCountWhereNamesKeepCase(): void
+    {
+        // The true positive: 'X.php' and 'x.php' are two links on a
+        // case-sensitive volume, and 'X.Php' names nothing there.
+        $project = $this->caseSensitiveHardLinks('X.php', 'x.php');
+        $no = static fn (string $dir): bool => false;
+        $stat = lstat($project . '/app/X.php') ?: [];
+        $spelling = new \ReflectionMethod(AbstractFileAnalyzer::class, 'unlistedSpelling');
+        $analyzer = new ConcreteFileAnalyzer();
+
+        $this->assertSame('X.php', $spelling->invoke($analyzer, $project . '/app', 'X.php', $stat, true, $no));
+        $this->assertSame('x.php', $spelling->invoke($analyzer, $project . '/app', 'x.php', $stat, true, $no));
+
+        $sameName = new \ReflectionMethod(AbstractFileAnalyzer::class, 'sameName');
+        $this->assertFalse($sameName->invoke(new ConcreteFileAnalyzer(), $project . '/app', 'x.php', 'X.php', $no));
+        $this->assertSame(
+            [$project . '/app/X.php', $project . '/app/x.php'],
+            $this->caseAnalyzer(['app/X.php', 'app/x.php'])->getPhpFilesPublic()
+        );
+    }
+
+    public function testNormalisationVariantsOfAHardLinkedFileBelowAnUnlistableDirectoryYieldOnce(): void
+    {
+        // On a volume that folds case, NFC and NFD spellings of a
+        // hard-linked file are one name (#194).
+        $project = $this->unreadableProject();
+        $nfc = "caf\u{E9}.php";
+        $nfd = "cafe\u{301}.php";
+        file_put_contents($project . '/app/' . $nfc, "<?php\n");
+
+        if (! file_exists($project . '/app/' . $nfd) || ! $this->isCaseInsensitiveFilesystem()) {
+            $this->markTestSkipped('needs a volume that folds case and normalisation (APFS)');
+        }
+
+        if (! @link($project . '/app/' . $nfc, $project . '/app/l1.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $this->lock($project . '/app', 0111);
+
+        $this->assertSame([$project . '/app/' . $nfc], $this->caseAnalyzer(['app/' . $nfc, 'app/' . $nfd])->getPhpFilesPublic());
+        $this->assertSame([$project . '/app/' . $nfd], $this->caseAnalyzer(['app/' . $nfd, 'app/' . $nfc])->getPhpFilesPublic());
+    }
+
+    public function testUnicodeCaseVariantsOfAHardLinkedFileYieldOnceListableOrNot(): void
+    {
+        // 'Éx.php' with a hard link: 'éx.php' is the same name where the
+        // volume folds Unicode case, below 0111 (#194) and below a listable
+        // directory, where 'éx.php' is not listed and so must have been
+        // folded to the one listed name of the file it lowercases like.
+        $project = $this->unreadableProject();
+        $upper = "\u{C9}x.php";
+        $lower = "\u{E9}x.php";
+        file_put_contents($project . '/app/' . $upper, "<?php\n");
+        // A listing gives the stored spelling, NFD on HFS+; asked before
+        // the link exists, so it can only be this name.
+        $stored = $this->onDiskName($project . '/app', $upper);
+
+        if (! file_exists($project . '/app/' . $lower)) {
+            $this->markTestSkipped('needs a volume that folds Unicode case (APFS)');
+        }
+
+        if (! @link($project . '/app/' . $upper, $project . '/app/l1.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $this->assertSame([$project . '/app/' . $stored], $this->caseAnalyzer(['app/' . $upper, 'app/' . $lower])->getPhpFilesPublic());
+        $this->assertSame([$project . '/app/' . $stored], $this->caseAnalyzer(['app/' . $lower, 'app/' . $upper])->getPhpFilesPublic());
+
+        $this->lock($project . '/app', 0111);
+
+        $this->assertSame([$project . '/app/' . $upper], $this->caseAnalyzer(['app/' . $upper, 'app/' . $lower])->getPhpFilesPublic());
+        // A second link is still walked as its own name.
+        $this->assertSame(
+            [$project . '/app/' . $upper, $project . '/app/l1.php'],
+            $this->caseAnalyzer(['app/' . $upper, 'app/' . $lower, 'app/l1.php'])->getPhpFilesPublic()
+        );
+    }
+
+    public function testUnicodeCaseVariantHardLinksStayApartWhereNamesKeepCase(): void
+    {
+        // The true positive: two links that differ in Unicode case on a
+        // case-sensitive volume are two names, listable or not.
+        $project = $this->caseSensitiveHardLinks("\u{C9}x.php", "\u{E9}x.php");
+        $both = [$project . "/app/\u{C9}x.php", $project . "/app/\u{E9}x.php"];
+
+        $this->assertSame($both, $this->caseAnalyzer(["app/\u{C9}x.php", "app/\u{E9}x.php"])->getPhpFilesPublic());
+
+        // A listing gives the stored spellings, NFD on HFS+.
+        chmod($project . '/app', 0755);
+        $stored = array_map(static fn (string $name): string => $project . '/app/' . $name, array_values(array_diff(scandir($project . '/app') ?: [], ['.', '..', 'Http', 'Providers'])));
+        $this->assertCount(2, $stored);
+        $walked = $this->caseAnalyzer(["app/\u{C9}x.php", "app/\u{E9}x.php"])->getPhpFilesPublic();
+        sort($walked);
+        sort($stored);
+        $this->assertSame($stored, $walked);
+    }
+
+    public function testAnUnlistedSpellingOfAHardLinkedFileTakesTheListedNameItLowercasesLike(): void
+    {
+        // A segment absent from the listing that reaches a file with more
+        // links was folded by the volume to one of that file's listed
+        // names; the one with its caseForm() is taken when it is the only
+        // one (#194).
+        if (! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $m = new \ReflectionMethod(AbstractFileAnalyzer::class, 'listedSpelling');
+        $listing = ['.', '..', "\u{C9}x.php", 'l1.php', 'other'];
+        $id = static fn (string $n): string => in_array($n, ["\u{E9}x.php", "\u{C9}x.php", "E\u{301}x.php", 'l1.php'], true) ? '1:1' : '1:' . crc32($n);
+
+        $this->assertSame("\u{C9}x.php", $m->invoke(null, "\u{E9}x.php", $listing, $id));
+        // Stored in NFD, as HFS+ stores it.
+        $this->assertSame("E\u{301}x.php", $m->invoke(null, "\u{E9}x.php", ['.', '..', "E\u{301}x.php", 'l1.php'], $id));
+        // Without mbstring the caseless step is skipped: unsure, as before.
+        $this->assertNull($m->invoke(null, "\u{E9}x.php", $listing, $id, null, null, null, false));
+        // Two listed names of the file that fold alike: unsure.
+        $twins = static fn (string $n): string => in_array($n, ["\u{E9}x.php", "\u{C9}x.php", "\u{C9}X.php", 'l1.php'], true) ? '1:1' : '1:' . crc32($n);
+        $this->assertNull($m->invoke(null, "\u{E9}x.php", ['.', '..', "\u{C9}x.php", "\u{C9}X.php", 'l1.php'], $twins));
+        // A name that only fully case-folds alike is not one the volume
+        // surely folds to: 'ς' lowercases to itself, not 'σ'.
+        $greek = static fn (string $n): string => in_array($n, ["\u{3C3}1", "\u{3C2}1", 'l1'], true) ? '1:1' : '1:' . crc32($n);
+        $this->assertNull($m->invoke(null, "\u{3C3}1", ['.', '..', "\u{3C2}1", 'l1'], $greek));
+    }
+
+    public function testTheCaseFormFoldsOnlyWhatHfsPlusFoldsToo(): void
+    {
+        // Two spellings with one caseForm() are one name on APFS, HFS+ and
+        // ext4 casefold alike once the volume folds case (#194).
+        if (! class_exists(\IntlChar::class) || ! class_exists(\Normalizer::class)) {
+            $this->markTestSkipped('needs ext-intl');
+        }
+
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'caseForm');
+        $same = static fn (string $a, string $b): bool => $method->invoke(null, $a) === $method->invoke(null, $b);
+
+        // Unicode case, and the two normal forms, as HFS+ stores them.
+        $this->assertSame("cafe\u{301}.php", $method->invoke(null, "CAF\u{C9}.PHP"));
+        $this->assertTrue($same("\u{C9}x.php", "\u{E9}x.php"));
+        $this->assertTrue($same("caf\u{E9}.php", "cafe\u{301}.php"));
+        $this->assertTrue($same("\u{3A3}1.php", "\u{3C3}1.php"));
+        // 'İ' meets 'i U+0307' through its NFD 'I U+0307', not 'i'.
+        $this->assertTrue($same("\u{130}.php", "i\u{307}.php"));
+        $this->assertFalse($same("\u{130}.php", 'i.php'));
+
+        // Pairs HFS+ keeps apart, which may be two links of one file there:
+        // canonical singletons it never decomposes (KELVIN SIGN, OHM SIGN),
+        // a capital its Unicode 2.1 case table lacks (U+1E9E), and a final
+        // sigma, which mb_strtolower() lowercases to 'ς' after a letter
+        // since PHP 8.3; nor 'ς' and 'µ', which fold, but lowercase to
+        // themselves.
+        $this->assertFalse($same('K.php', "\u{212A}.php"));
+        $this->assertFalse($same("\u{3A9}.php", "\u{2126}.php"));
+        $this->assertFalse($same("\u{1E9E}.php", "\u{DF}.php"));
+        $this->assertNotSame($method->invoke(null, "a\u{3A3}1.php"), $method->invoke(null, "a\u{3C2}1.php"));
+        $this->assertFalse($same("\u{3C3}1", "\u{3C2}1"));
+        $this->assertFalse($same("\u{B5}.php", "\u{3BC}.php"));
+        // A capital whose lowercase came after Unicode 2.1 (Georgian U+10A0,
+        // lowercase U+2D00 in 4.1), and a case pair in a block HFS+ keeps
+        // as typed (ROMAN NUMERAL ONE).
+        $this->assertFalse($same("\u{10A0}.php", "\u{2D00}.php"));
+        $this->assertFalse($same("\u{2160}.php", "\u{2170}.php"));
+        // Capitals HFS+'s case table leaves out (HFS_CASE_KEPT), measured
+        // on an HFS+ image, and the two that decompose onto them.
+        foreach ([[0x01A6, 0x0280], [0x04D4, 0x04D5], [0x04D8, 0x04D9], [0x04DA, 0x04DB], [0x04E0, 0x04E1], [0x04E8, 0x04E9], [0x04EA, 0x04EB]] as [$upper, $lower]) {
+            $this->assertFalse($same(mb_chr($upper, 'UTF-8') . '.php', mb_chr($lower, 'UTF-8') . '.php'), sprintf('U+%04X', $upper));
+        }
+        // Their neighbours still fold.
+        $this->assertTrue($same("\u{4D0}.php", "\u{4D1}.php"));
+
+        // Nothing to tell without mbstring or for a name that is not UTF-8.
+        $this->assertNull($method->invoke(null, "\u{C9}x.php", false));
+        $this->assertNull($method->invoke(null, "\xC9x.php"));
+
+        // caseVariants(): ASCII case, or else the same form.
+        $variants = new \ReflectionMethod(AbstractFileAnalyzer::class, 'caseVariants');
+        $this->assertTrue($variants->invoke(null, 'X.php', 'x.php'));
+        $this->assertTrue($variants->invoke(null, "\u{C9}x.php", "\u{E9}X.php"));
+        $this->assertFalse($variants->invoke(null, 'K.php', "\u{212A}.php"));
+        $this->assertFalse($variants->invoke(null, "\xC9x.php", "\xE9x.php"));
+    }
+
+    public function testHardLinksHfsPlusKeepsApartStayApartBelowAnUnlistableDirectory(): void
+    {
+        // 'K.php' and its hard link 'U+212A .php' are two names on
+        // case-insensitive HFS+, which never decomposes KELVIN SIGN: both
+        // are walked, and an exclude naming one keeps the other (#194). On
+        // APFS the second spelling reaches 'K.php' itself, so link() fails
+        // and the test skips.
+        $project = $this->unreadableProject();
+        file_put_contents($project . '/app/K.php', "<?php\n");
+
+        if (! $this->isCaseInsensitiveFilesystem() || ! @link($project . '/app/K.php', $project . "/app/\u{212A}.php")) {
+            $this->markTestSkipped('needs a case-insensitive volume that keeps KELVIN SIGN apart from K (HFS+)');
+        }
+
+        $this->lock($project . '/app', 0111);
+
+        $this->assertSame(
+            [$project . '/app/K.php', $project . "/app/\u{212A}.php"],
+            $this->caseAnalyzer(['app/K.php', "app/\u{212A}.php"])->getPhpFilesPublic()
+        );
+        $analyzer = $this->caseAnalyzer(['app/K.php']);
+        $analyzer->setExcludePatterns(["app/\u{212A}.php"]);
+        $this->assertSame([$project . '/app/K.php'], $analyzer->getPhpFilesPublic());
+        $fresh = (new JavaScriptFileAnalyzer())->setBasePath($project)->setPaths(['app/K.php'])->setExcludePatterns(["app/\u{212A}.php"]);
+        $this->assertSame([$project . '/app/K.php'], $fresh->keptJavaScript([$project . '/app/K.php']));
+    }
+
+    public function testTwoLinksOfOneFileBelowAnUnlistableDirectoryWalkOnEverySupportedPhp(): void
+    {
+        // Two links that are no ASCII case variant reach caseForm(), whose
+        // IntlChar::foldCase() call needs its options argument on PHP 8.1
+        // (#194): without it the walk threw ArgumentCountError there.
+        $project = $this->unreadableProject();
+        file_put_contents($project . '/app/X.php', "<?php\n");
+
+        if (! @link($project . '/app/X.php', $project . '/app/twin.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        $this->lock($project . '/app', 0111);
+
+        $this->assertSame(
+            [$project . '/app/X.php', $project . '/app/twin.php'],
+            $this->caseAnalyzer(['app/X.php', 'app/twin.php'])->getPhpFilesPublic()
+        );
+    }
+
+    public function testCapitalsHfsPlusDoesNotFoldStayApartOnAnHfsPlusImage(): void
+    {
+        // 'U+04D8 .php' and its hard link 'U+04D9 .php' are two names on
+        // case-insensitive HFS+, whose case table leaves U+04D8 out
+        // (HFS_CASE_KEPT, #194). macOS with hdiutil only.
+        if (PHP_OS_FAMILY !== 'Darwin' || ! is_executable('/usr/bin/hdiutil')) {
+            $this->markTestSkipped('needs hdiutil (macOS) to attach a disk image');
+        }
+
+        $image = $this->testDir . '/hfs.dmg';
+        $mount = $this->testDir . '/mnt';
+        mkdir($mount);
+        exec('/usr/bin/hdiutil create -quiet -size 4m -fs HFS+ -volname hfs194 -layout NONE ' . escapeshellarg($image) . ' 2>&1', $out, $created);
+        exec('/usr/bin/hdiutil attach -quiet -nobrowse -mountpoint ' . escapeshellarg($mount) . ' ' . escapeshellarg($image) . ' 2>&1', $out, $attached);
+
+        if ($created !== 0 || $attached !== 0) {
+            $this->markTestSkipped('hdiutil could not attach an image here: ' . implode(' ', $out));
+        }
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            file_put_contents($app . "/\u{4D8}.php", "<?php\n");
+            $this->assertTrue(link($app . "/\u{4D8}.php", $app . "/\u{4D9}.php"));
+            file_put_contents($app . "/\u{1A6}.php", "<?php\n");
+            $this->assertTrue(link($app . "/\u{1A6}.php", $app . "/\u{280}.php"));
+            chmod($app, 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new ConcreteFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$app . "/\u{4D8}.php", $app . "/\u{4D9}.php"], $walk(["app/\u{4D8}.php", "app/\u{4D9}.php"]));
+            $this->assertSame([$app . "/\u{4D8}.php"], $walk(["app/\u{4D8}.php"], ["app/\u{4D9}.php"]));
+            $this->assertSame([$app . "/\u{1A6}.php", $app . "/\u{280}.php"], $walk(["app/\u{1A6}.php", "app/\u{280}.php"]));
+            $this->assertSame([$app . "/\u{1A6}.php"], $walk(["app/\u{1A6}.php"], ["app/\u{280}.php"]));
+        } finally {
+            @chmod($mount . '/proj/app', 0755);
+            exec('/usr/bin/hdiutil detach -quiet -force ' . escapeshellarg($mount) . ' 2>&1');
+        }
+    }
+
+    public function testHardLinksHfsPlusKeepsApartStayApartOnAnHfsPlusImage(): void
+    {
+        // The test above on a real case-insensitive HFS+ image, whatever
+        // volume holds the temp directory. macOS with hdiutil only.
+        if (PHP_OS_FAMILY !== 'Darwin' || ! is_executable('/usr/bin/hdiutil')) {
+            $this->markTestSkipped('needs hdiutil (macOS) to attach a disk image');
+        }
+
+        $image = $this->testDir . '/hfs.dmg';
+        $mount = $this->testDir . '/mnt';
+        mkdir($mount);
+        exec('/usr/bin/hdiutil create -quiet -size 4m -fs HFS+ -volname hfs194 -layout NONE ' . escapeshellarg($image) . ' 2>&1', $out, $created);
+        exec('/usr/bin/hdiutil attach -quiet -nobrowse -mountpoint ' . escapeshellarg($mount) . ' ' . escapeshellarg($image) . ' 2>&1', $out, $attached);
+
+        if ($created !== 0 || $attached !== 0) {
+            $this->markTestSkipped('hdiutil could not attach an image here: ' . implode(' ', $out));
+        }
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            file_put_contents($app . '/K.php', "<?php\n");
+            link($app . '/K.php', $app . "/\u{212A}.php");
+            file_put_contents($app . "/\u{C9}x.php", "<?php\n");
+            link($app . "/\u{C9}x.php", $app . '/l1.php');
+            chmod($app, 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new ConcreteFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$app . '/K.php', $app . "/\u{212A}.php"], $walk(['app/K.php', "app/\u{212A}.php"]));
+            $this->assertSame([$app . '/K.php'], $walk(['app/K.php'], ["app/\u{212A}.php"]));
+            // What HFS+ does fold is still one name.
+            $this->assertSame([$app . "/\u{C9}x.php"], $walk(["app/\u{C9}x.php", "app/\u{E9}x.php", "app/E\u{301}X.php"]));
+        } finally {
+            @chmod($mount . '/proj/app', 0755);
+            exec('/usr/bin/hdiutil detach -quiet -force ' . escapeshellarg($mount) . ' 2>&1');
+        }
     }
 }
 
