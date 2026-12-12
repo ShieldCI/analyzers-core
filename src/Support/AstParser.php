@@ -69,19 +69,54 @@ class AstParser implements RecordingParserInterface
     private int $recoveringDepth = 0;
 
     /**
-     * A parser for the running PHP, built on the first failure classify() has to settle.
+     * A parser for the running PHP, classify()'s second opinion.
+     *
+     * The default parser is one already, so it is set to that in the constructor and
+     * classify() adds no parse of its own. (Where a newest-version fallback exists, a failed
+     * parse still costs that fallback's parse too; see parseCode().) Behind an injected parser
+     * it is built on the first failure classify() has to settle.
      */
     private ?Parser $hostParser = null;
 
     /**
-     * @param  Parser|null  $parser  Defaults to the newest version the installed parser
-     *                                supports. Injectable so a caller can pin a version,
-     *                                which is the only way to exercise UnsupportedSyntax.
+     * The version the default parser falls back to when the running PHP's grammar rejects a
+     * file: the installed library's newest, when that is newer than the runtime. Null behind
+     * an injected parser, and wherever the library is not ahead of the runtime.
+     */
+    private ?PhpVersion $fallbackVersion = null;
+
+    /**
+     * The parser for $fallbackVersion, built on the first file the host parser rejects.
+     */
+    private ?Parser $fallbackParser = null;
+
+    /**
+     * @param  Parser|null  $parser  Defaults to the PHP version this code is running on, so
+     *        a file reads exactly as the runtime would read it (#232): a parser targeting a
+     *        newer PHP lexes some valid code differently -- `(void)` is a constant in
+     *        parentheses before 8.5 and a cast from it. A file that parser rejects is tried
+     *        again at the installed library's newest version when that is newer, so syntax
+     *        newer than the runtime still parses (see parseCode()). Injectable so a caller can
+     *        pin a version, which is the only way to exercise UnsupportedSyntax; an injected
+     *        parser has no fallback.
      */
     public function __construct(?Parser $parser = null)
     {
-        $this->parser = $parser ?? (new ParserFactory())->createForNewestSupportedVersion();
+        $this->parser = $parser ?? (new ParserFactory())->createForHostVersion();
+        $this->hostParser = $parser === null ? $this->parser : null;
+        $this->fallbackVersion = $parser === null
+            ? self::fallbackVersion(PhpVersion::getHostVersion(), PhpVersion::getNewestSupported())
+            : null;
         $this->nodeFinder = new NodeFinder();
+    }
+
+    /**
+     * $newest when it is newer than $host, or null when the library is not ahead of the
+     * runtime: a parser at or behind the host version reads nothing the host parser cannot.
+     */
+    private static function fallbackVersion(PhpVersion $host, PhpVersion $newest): ?PhpVersion
+    {
+        return $host->older($newest) ? $newest : null;
     }
 
     public function clearCache(): void
@@ -93,9 +128,19 @@ class AstParser implements RecordingParserInterface
      * Whether the parser this class builds by default can read the PHP it is running on.
      *
      * Static and derived, because it describes the installed library rather than any
-     * instance: __construct() pins createForNewestSupportedVersion(), so the answer is the
-     * same for every AstParser that did not have one injected, and the three throwaway
-     * parsers built elsewhere in this package would surface an instance flag to nobody.
+     * instance: __construct() pins createForHostVersion(), with the library's newest version
+     * as a fallback when that is newer, so the answer is the same for every AstParser that did
+     * not have one injected, and the three throwaway parsers built elsewhere in this package
+     * would surface an instance flag to nobody.
+     *
+     * It compares the library's newest version, not the host version the default parser
+     * targets, because that is what the default parser can actually read. On a runtime the
+     * library knows, a host-version parser has the runtime's exact grammar. On a newer one,
+     * php-parser has no grammar for it: the parser it builds uses the runtime's own tokens
+     * with every feature the newest version has, and nothing the newer PHP added, so it reads
+     * that runtime only as far as the newest version does. Checked on PHP 8.6 against
+     * php-parser 5.10 (newest 8.5): the two parsers built identical trees for every file in
+     * this package and its dependencies.
      *
      * It therefore says nothing about a parser a caller injected. That is deliberate --
      * injection exists so a caller can pin a version, which is the only way to exercise
@@ -272,6 +317,14 @@ class AstParser implements RecordingParserInterface
     /**
      * Parse PHP code and return its AST, recording a failure if it cannot be parsed.
      *
+     * The default parser reads the code as the running PHP does. Only if that fails, and the
+     * installed library knows a newer PHP than the runtime, is the code tried again at that
+     * newest version: syntax newer than the runtime (a pipe operator on 8.4) then parses, as
+     * it did when the default targeted the newest version outright, and is not recorded as a
+     * failure. The fallback never sees code the host parser accepts, so it cannot reinterpret
+     * valid code the way a newest-first order did with `(void)` (#232). When it rejects the
+     * code too, the failure is classified and reported from the host parser's error.
+     *
      * ParserInterface declares this with $code alone; the extra parameters are optional
      * so that contract is untouched and external implementations keep working.
      *
@@ -296,6 +349,12 @@ class AstParser implements RecordingParserInterface
             // recording it would report a failure for every empty source file.
             return $ast ?? [];
         } catch (Error $e) {
+            $fallbackAst = $this->fallbackParse($code);
+
+            if ($fallbackAst !== null) {
+                return $fallbackAst;
+            }
+
             // Classified first: when the code turns out not to compile, the error worth
             // reporting may be a different one from $e (see classify()).
             [$cause, $e] = $this->classify($code, $e);
@@ -329,8 +388,11 @@ class AstParser implements RecordingParserInterface
      * parseFile(), falling back to an error-recovering parse when the file will not parse.
      *
      * For an analyzer that would rather see most of a broken file than none of it. Recovery
-     * runs on this instance, with the parser it already holds, so the failure lands in the
-     * same run-wide log as every other caller's and a reporter sees one record per file.
+     * runs on this instance, with the parsers it already holds, so the failure lands in the
+     * same run-wide log as every other caller's and a reporter sees one record per file. It
+     * reads with the default parser's newest-version fallback where there is one, so newer
+     * syntax around the fault survives, and with the parser that failed otherwise (see
+     * recoverIfFailed()).
      *
      * A file that parses takes exactly the parseFile() path, cache included, and a subclass
      * that stubs parseFile() is honoured. Only when this call's parse failed is the code that
@@ -364,8 +426,8 @@ class AstParser implements RecordingParserInterface
      * parseCode(), falling back to an error-recovering parse when the code will not parse.
      *
      * The twin of parseFileRecovering() for code that never was a file, such as a compiled
-     * template, with the same semantics. The failure is keyed and recorded exactly as
-     * parseCode() would, and so is the recovery: under $origin, or under 'code:' plus an md5
+     * template, with the same semantics, recovering with the same parser. The failure is
+     * keyed and recorded exactly as parseCode() would, and so is the recovery: under $origin, or under 'code:' plus an md5
      * of $code when there is none.
      *
      * @phpstan-impure Writes the failure and recovery logs, like parseCode().
@@ -408,6 +470,12 @@ class AstParser implements RecordingParserInterface
      * The collected errors are discarded: the failure is already recorded from the strict
      * parse, which reports the first error just as a reader of the file would meet it.
      *
+     * Recovered with the newest-version fallback where there is one, and with the parser that
+     * failed otherwise. A file reaching here failed both grammars, and the host one, being
+     * older, tears apart newer syntax it cannot read -- `$x = 1 |> f(...)` recovers as a bare
+     * `f(...)` -- while the newest one keeps it, as recovery did when the default parser
+     * targeted the newest version outright.
+     *
      * @param  array<Node>  $ast
      * @return array<Node>
      */
@@ -420,7 +488,8 @@ class AstParser implements RecordingParserInterface
             return $ast;
         }
 
-        $recovered = $this->parser->parse($failure['code'], new ErrorHandler\Collecting()) ?? [];
+        $recovered = ($this->fallbackParser() ?? $this->parser)
+            ->parse($failure['code'], new ErrorHandler\Collecting()) ?? [];
 
         if (! $this->rebuiltPhp($recovered)) {
             return [];
@@ -463,7 +532,7 @@ class AstParser implements RecordingParserInterface
     }
 
     /**
-     * Separate broken code from code the pinned parser has not caught up with.
+     * Separate broken code from code a pinned parser has not caught up with.
      *
      * The running PHP is the first opinion. token_get_all() with TOKEN_PARSE runs the real
      * parser front end and throws on invalid syntax, so code it rejects is broken whatever
@@ -476,7 +545,7 @@ class AstParser implements RecordingParserInterface
      * grammar.
      *
      * The second opinion is therefore php-parser itself, targeting the running PHP instead
-     * of whatever version the injected parser was pinned to. If it accepts the code, the
+     * of whatever version an injected parser was pinned to. If it accepts the code, the
      * pinned parser was simply too old for it: UnsupportedSyntax. If it also rejects it, the
      * file does not compile on this runtime: SyntaxError. The message is never inspected.
      * php-parser words grammar and semantic errors alike, and an old target reports some
@@ -496,16 +565,26 @@ class AstParser implements RecordingParserInterface
      * read, which may be valid newer syntax on a line before the real fault, so its message
      * and line would point the user at code that is fine. Otherwise -- the host parser
      * accepted the file, or the file is only unsupported -- it is $error, the pinned
-     * parser's own. The host parser therefore runs on every failure, even when the runtime
-     * has already settled the cause; a failed parse is the rare path, and the parser is
-     * built once and kept.
+     * parser's own. Behind an injected parser the host parser therefore runs on every
+     * failure, even when the runtime has already settled the cause; a failed parse is the
+     * rare path, and the parser is built once and kept.
+     *
+     * The default parser targets the running PHP itself, so it is its own second opinion and
+     * nothing is parsed again: its error stands for the host parser's. (A failure reaches
+     * here only after its newest-version fallback, where there is one, rejected the code
+     * too; see parseCode().) For it, a failure is
+     * therefore always SyntaxError but in one case -- the runtime accepts the file and the
+     * installed php-parser does not understand the runtime -- where the parser's rejection
+     * may be its own missing grammar rather than a compile error, and UnsupportedSyntax is
+     * the honest answer. That is the only way the default parser reaches UnsupportedSyntax.
      *
      * Nothing here executes or autoloads the code, and the token array and AST are
      * discarded immediately rather than retained.
      *
      * The classification is relative to the runtime doing the parsing. A file using syntax
-     * *newer* than the running PHP is rejected by both and reported as a genuine syntax
-     * error. That is the right answer for the user — if their own PHP cannot parse it,
+     * *newer* than the running PHP that reaches here -- behind an injected parser, or broken
+     * elsewhere so that the default parser's fallback rejected it too -- is rejected by both
+     * and reported as a genuine syntax error. That is the right answer for the user — if their own PHP cannot parse it,
      * their application cannot run it — but it means the two causes are not absolute
      * properties of the file.
      *
@@ -523,7 +602,7 @@ class AstParser implements RecordingParserInterface
             $acceptedByRuntime = false;
         }
 
-        $hostError = $this->hostParserError($code);
+        $hostError = $this->hostParserError($code, $error);
 
         if (! $acceptedByRuntime) {
             return [ParseFailureCause::SyntaxError, $hostError ?? $error];
@@ -537,10 +616,51 @@ class AstParser implements RecordingParserInterface
     }
 
     /**
-     * What php-parser, targeting the running PHP, rejects $code with, or null if it accepts it.
+     * The AST the fallback parser builds from $code, or null if there is no fallback or it
+     * rejects the code too.
+     *
+     * @return array<Node>|null
      */
-    private function hostParserError(string $code): ?Error
+    private function fallbackParse(string $code): ?array
     {
+        $fallback = $this->fallbackParser();
+
+        if ($fallback === null) {
+            return null;
+        }
+
+        try {
+            return $fallback->parse($code) ?? [];
+        } catch (Error) {
+            return null;
+        }
+    }
+
+    /**
+     * The newest-version parser the default parser falls back to, built on first use, or null
+     * when there is no fallback.
+     */
+    private function fallbackParser(): ?Parser
+    {
+        if ($this->fallbackVersion === null) {
+            return null;
+        }
+
+        return $this->fallbackParser ??= (new ParserFactory())->createForVersion($this->fallbackVersion);
+    }
+
+    /**
+     * What php-parser, targeting the running PHP, rejects $code with, or null if it accepts it.
+     *
+     * When the parser that failed is the host parser (the default), $error is that answer
+     * already, and parsing again would only repeat it.
+     */
+    private function hostParserError(string $code, Error $error): ?Error
+    {
+        if ($this->hostParser === $this->parser) {
+            return $error;
+        }
+
         $this->hostParser ??= (new ParserFactory())->createForHostVersion();
 
         try {
