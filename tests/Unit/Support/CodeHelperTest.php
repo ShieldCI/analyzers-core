@@ -1833,6 +1833,141 @@ class CodeHelperTest extends TestCase
     }
 
     /**
+     * About 3 MB of classmap with no doc comment in it, as a file, as a tagless fragment and as
+     * a fragment whose first reading breaks: hasPhpDoc() answers false within a 32 MB memory
+     * limit. Their tokens took about 46 MB (#224). In a fresh PHP, so that running out of
+     * memory fails this test rather than the suite.
+     */
+    public function testHasPhpDocReadsAMultiMegabyteInputWithoutDocCommentsWithinA32MegabyteLimit(): void
+    {
+        $script = <<<'PHP'
+            require $argv[1];
+            $results = [];
+            foreach (ShieldCI\AnalyzersCore\Tests\Unit\Support\CodeHelperTest::docFreeClassmaps() as $label => $input) {
+                foreach (['class', 'method', 'property'] as $type) {
+                    $results[] = [$label.' '.$type, ShieldCI\AnalyzersCore\Support\CodeHelper::hasPhpDoc($input, $type)];
+                }
+            }
+            echo "\nRESULT> ", json_encode($results), "\n";
+            PHP;
+
+        $process = proc_open(
+            [PHP_BINARY, '-d', 'memory_limit=32M', '-d', 'xdebug.mode=off', '-d', 'display_errors=stderr', '-r', $script, dirname(__DIR__, 3).'/vendor/autoload.php'],
+            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes
+        );
+        $this->assertIsResource($process);
+        $output = stream_get_contents($pipes[1]).stream_get_contents($pipes[2]);
+        proc_close($process);
+
+        $lines = array_values(preg_grep('/^RESULT> /', explode("\n", $output)) ?: []);
+        $this->assertCount(1, $lines, $output);
+
+        /** @var list<array{string, bool}> $results */
+        $results = json_decode(substr($lines[0], strlen('RESULT> ')), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertCount(9, $results);
+        foreach ($results as [$label, $documented]) {
+            $this->assertFalse($documented, $label);
+        }
+    }
+
+    /**
+     * A Composer-style classmap of about 3 MB, with a glob holding `/**` but no doc comment,
+     * made one at a time so that only one is held.
+     *
+     * @return \Generator<string, string>
+     */
+    public static function docFreeClassmaps(): \Generator
+    {
+        $bs = chr(92);
+        $body = "return array(\n    'Glob' => 'app/**',\n";
+        for ($i = 0; $i < 28000; $i++) {
+            $body .= "    'Vendor{$bs}{$bs}Package{$bs}{$bs}Sub{$bs}{$bs}Class{$i}' => __DIR__ . '/..' . '/vendor/package/src/Sub/Class{$i}.php',\n";
+        }
+        $body .= ");\n";
+
+        yield 'file' => "<?php\n\n".$body;
+        yield 'fragment' => $body;
+        yield 'fragment read inside a docblock' => " * Don't call this\n */\n".$body;
+    }
+
+    /**
+     * The lexer makes a doc comment of `/**` followed by a space, tab, line feed or carriage
+     * return and of nothing else, wherever the input is read after: no prefix a tagless input
+     * gets (`<?php `, `<?php ?>`, a quote, `<?php /* `) ends in a way that completes a `/**`
+     * the input does not hold (#224).
+     */
+    public function testHasPhpDocFindsADocCommentOpenedByAnyWhitespace(): void
+    {
+        foreach ([' ', "\t", "\n", "\r"] as $space) {
+            $this->assertTrue(CodeHelper::hasPhpDoc("/**{$space}D */\nclass A {}", 'class'), bin2hex($space));
+            $this->assertTrue(CodeHelper::hasPhpDoc("<?php\n/**{$space}D */\nfunction f() {}"), bin2hex($space));
+        }
+
+        $this->assertTrue(CodeHelper::hasPhpDoc("/** D */\nfinal class A {}", 'class'));
+        $this->assertTrue(CodeHelper::hasPhpDoc("class A {\n    /** D */\n    public function f() {}\n}", 'method'));
+        $this->assertTrue(CodeHelper::hasPhpDoc("class A {\n    /** @var int */\n    private ?int \$x;\n}", 'property'));
+        $this->assertTrue(CodeHelper::hasPhpDoc('Hello <?php /** D */ function f() {} ?>'));
+        $this->assertTrue(CodeHelper::hasPhpDoc(" * Don't call this\n */\n/** D */\nclass A {}", 'class'));
+        $this->assertTrue(CodeHelper::hasPhpDoc(" * Don't call this\n */\n/** D */\nfunction f() {}", 'other'));
+
+        $this->assertFalse(CodeHelper::hasPhpDoc("/**\x0BD */\nclass A {}", 'class'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("/**\fD */\nclass A {}", 'class'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("/**D */\nclass A {}", 'class'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("/**/\nclass A {}", 'class'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("* D */\nclass A {}", 'class'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("** D */\nclass A {}", 'class'));
+        $this->assertFalse(CodeHelper::hasPhpDoc("\$glob = 'app/**';\nclass A {}", 'class'));
+    }
+
+    /**
+     * Complexity reads the same with token ids compared in place of PhpToken::is() (#224).
+     */
+    public function testCalculateComplexityCountsTheSameOverAMixOfConstructs(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity(
+            '#[A] ?int $x; #[A] public ?Foo $y; function f(?int $a, #[B] ?string $b): ?int { return $a?->b ? 1 : 2; }'
+        ));
+        $this->assertSame(2, CodeHelper::calculateComplexity(
+            'enum E: string { case A = "a"; case B = "b"; public function f() { return match($this) { self::A, self::B => 1, default => 2 }; } }'
+        ));
+        $this->assertSame(10, CodeHelper::calculateComplexity(
+            "\$a = \"x {\$b} \${c} {\$d[1]}\" . <<<EOT\n{\$e} ? ( ] , \nEOT;\n"
+            .'if ($a && $b) { $c = $d ?? $e; } elseif ($x || $y and $z) {} while ($q) {} foreach ($l as $v) { try {} catch (E $e) {} }'
+        ));
+        $this->assertSame(2, CodeHelper::calculateComplexity(
+            'class A { public function for() {} const IF = 1; } $x->if()->match(); Foo::case(); f(while: 1); switch ($x) { case 1: break; default: }'
+        ));
+        $this->assertSame(4, CodeHelper::calculateComplexity(
+            " * Don't call this\n */\npublic function f() { if (\$a) { return \$b ? 'x' : match(\$c) { 1 => 2, default => 3 }; } }"
+        ));
+        $this->assertSame(3, CodeHelper::calculateComplexity("Hello it's <?php if (\$a) { echo \$b ?: \$c; } ?> done"));
+    }
+
+    /**
+     * A reading that starts inside a string or comment is passed over unlexed when what decides
+     * against it can be read off the input: a `'` that never closes (`\'` only) or closes after
+     * whitespace alone, or, against a reading already chosen that has no line break in its
+     * strings, a string or comment that closes no sooner than that one's. The answer is the
+     * one lexing every reading gives (#224).
+     */
+    public function testAStartInsideReadingThatCannotWinGivesTheSameAnswer(): void
+    {
+        $bs = chr(92);
+
+        $this->assertSame(2, CodeHelper::calculateComplexity(" */\nif (\$a) {} // it{$bs}'s"));
+        $this->assertSame('if ($a) {}', CodeHelper::normalizeCode(" */\nif (\$a) {} // it{$bs}'s"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("  'a' */ if (\$a) {}"));
+        $this->assertSame('if ($a) {}', CodeHelper::normalizeCode("  'a' */ if (\$a) {}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("bar', \$s = \"q\"; \$x = \$y ? 1 : 2;"));
+        $this->assertSame("bar', \$s = \"q\"; \$x = \$y ? 1 : 2;", CodeHelper::normalizeCode("bar', \$s = \"q\"; \$x = \$y ? 1 : 2;"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("bar', \$x = \$a ?? 1; // */"));
+        $this->assertSame("bar', \$x = \$a ?? 1;", CodeHelper::normalizeCode("bar', \$x = \$a ?? 1; // */"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("Don't panic, it{$bs}'s fine"));
+        $this->assertFalse(CodeHelper::hasPhpDoc("Don't panic, it{$bs}'s fine /** D */ class A {}", 'class'));
+    }
+
+    /**
      * Two inputs of `$v = 1;` statements, the first statement differing, built so the
      * normalized form (statements joined by one space) is exactly $length bytes long.
      *

@@ -86,6 +86,33 @@ class CodeHelper
     ];
 
     /**
+     * The tokens calculateComplexity() drops: what PhpToken::isIgnorable() ignores (whitespace,
+     * comments, doc comments, the open tag), inline HTML and literal string text.
+     */
+    private const COMPLEXITY_SKIPPED = [
+        T_WHITESPACE => true, T_COMMENT => true, T_DOC_COMMENT => true, T_OPEN_TAG => true,
+        T_INLINE_HTML => true, T_ENCAPSED_AND_WHITESPACE => true,
+    ];
+
+    /**
+     * The open brackets calculateComplexity() tracks: `(`, `[`, `{`, `{$`, `${` and `#[`.
+     */
+    private const COMPLEXITY_OPENERS = [
+        40 => true, 91 => true, 123 => true, T_CURLY_OPEN => true, T_DOLLAR_OPEN_CURLY_BRACES => true, T_ATTRIBUTE => true,
+    ];
+
+    /**
+     * The keywords and operators calculateComplexity() reads past the brackets, `,`, `=>` and
+     * `?`: `enum` and `match`, which own the body that follows, and the decision points.
+     */
+    private const COMPLEXITY_KEYWORDS = [
+        T_ENUM => true, T_MATCH => true, T_CASE => true,
+        T_IF => true, T_ELSEIF => true, T_WHILE => true, T_FOR => true, T_FOREACH => true, T_CATCH => true,
+        T_BOOLEAN_AND => true, T_BOOLEAN_OR => true, T_LOGICAL_AND => true, T_LOGICAL_OR => true,
+        T_COALESCE => true, T_COALESCE_EQUAL => true,
+    ];
+
+    /**
      * Calculate cyclomatic complexity of code: 1, plus one per decision point.
      *
      * Counts on the code's PHP tokens, so a comment, a string or inline HTML adds nothing.
@@ -112,11 +139,16 @@ class CodeHelper
         $code = (string) preg_replace('/^(?:\xEF\xBB\xBF)?(?:#![^\n]*\n(?=\s*<(?:\?|[a-zA-Z!\/])))?/', '', $code);
 
         // Literal text in an interpolated string, heredoc, nowdoc or backtick command is dropped
-        // with inline HTML: a piece of it can read `?` or `)`, and is() compares text.
-        $tokens = array_values(array_filter(
-            self::tokenizeAsPhp($code),
-            static fn (\PhpToken $token): bool => ! $token->isIgnorable() && ! $token->is([T_INLINE_HTML, T_ENCAPSED_AND_WHITESPACE])
-        ));
+        // with inline HTML: a piece of it can read `?` or `)`, and the helpers compare text.
+        // Token ids are compared in place of PhpToken::is() and isIgnorable() (whitespace,
+        // comments, doc comments and the open tag), which cost a method call each per token.
+        $tokens = [];
+
+        foreach (self::tokenizeAsPhp($code) as $token) {
+            if (! isset(self::COMPLEXITY_SKIPPED[$token->id])) {
+                $tokens[] = $token;
+            }
+        }
 
         $complexity = 1; // Base complexity
 
@@ -130,6 +162,7 @@ class CodeHelper
         $afterAttribute = false; // whether the token just read closed an attribute group
 
         foreach ($tokens as $i => $token) {
+            $id = $token->id;
             $depth = count($stack);
             $prevClosedAttribute = $afterAttribute;
             $afterAttribute = false;
@@ -137,14 +170,14 @@ class CodeHelper
 
             if ($inMatch && ! array_key_exists($depth, $armDefault)) {
                 // The first token of an arm: its conditions run up to its `=>`.
-                $armDefault[$depth] = $token->is(T_DEFAULT);
+                $armDefault[$depth] = $id === T_DEFAULT;
             }
 
-            if ($token->is(['(', '[', '{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES, T_ATTRIBUTE])) {
+            if (isset(self::COMPLEXITY_OPENERS[$id])) {
                 // A `{` opens the body of an enum or match declared at this depth; `{$` in a
                 // string (T_CURLY_OPEN) has the same text but a different id.
-                $opensBody = $token->id === ord('{');
-                $stack[] = $opensBody ? ($owner[$depth] ?? 'other') : ($token->is(T_ATTRIBUTE) ? 'attribute' : 'other');
+                $opensBody = $id === 123; // `{`
+                $stack[] = $opensBody ? ($owner[$depth] ?? 'other') : ($id === T_ATTRIBUTE ? 'attribute' : 'other');
 
                 if ($opensBody) {
                     unset($owner[$depth]);
@@ -153,19 +186,19 @@ class CodeHelper
                 continue;
             }
 
-            if ($token->is([')', ']', '}'])) {
+            if ($id === 41 || $id === 93 || $id === 125) { // `)`, `]`, `}`
                 $afterAttribute = array_pop($stack) === 'attribute';
                 unset($armDefault[$depth], $owner[$depth]);
 
                 continue;
             }
 
-            if ($inMatch && $token->is([T_DOUBLE_ARROW, ','])) {
+            if ($inMatch && ($id === T_DOUBLE_ARROW || $id === 44)) { // `,`
                 $default = $armDefault[$depth];
 
-                if ($token->text === ',' && $default === null) {
+                if ($id === 44 && $default === null) {
                     unset($armDefault[$depth]);
-                } elseif ($token->text === '=>' && $default !== null) {
+                } elseif ($id === T_DOUBLE_ARROW && $default !== null) {
                     $complexity += $default ? 0 : 1;
                     $armDefault[$depth] = null;
                 }
@@ -173,33 +206,30 @@ class CodeHelper
                 continue;
             }
 
-            if ($token->text === '?') {
+            if ($id === 63) { // `?`
                 $complexity += $prevClosedAttribute || self::isMisreadOpenTag($tokens, $i) || self::isNullableTypeMark($tokens, $i) ? 0 : 1;
 
                 continue;
             }
 
-            if (self::isKeywordUsedAsName($tokens, $i)) {
+            // Any other token adds nothing, and is no keyword to tell from a name.
+            if (! isset(self::COMPLEXITY_KEYWORDS[$id]) || self::isKeywordUsedAsName($tokens, $i)) {
                 continue;
             }
 
-            if ($token->is([T_ENUM, T_MATCH])) {
-                $owner[$depth] = $token->is(T_ENUM) ? 'enum' : 'match';
+            if ($id === T_ENUM || $id === T_MATCH) {
+                $owner[$depth] = $id === T_ENUM ? 'enum' : 'match';
 
                 continue;
             }
 
-            if ($token->is(T_CASE)) {
+            if ($id === T_CASE) {
                 $complexity += $depth > 0 && $stack[$depth - 1] === 'enum' ? 0 : 1;
 
                 continue;
             }
 
-            $complexity += $token->is([
-                T_IF, T_ELSEIF, T_WHILE, T_FOR, T_FOREACH, T_CATCH,
-                T_BOOLEAN_AND, T_BOOLEAN_OR, T_LOGICAL_AND, T_LOGICAL_OR,
-                T_COALESCE, T_COALESCE_EQUAL,
-            ]) ? 1 : 0;
+            $complexity++;
         }
 
         return $complexity;
@@ -1393,11 +1423,19 @@ class CodeHelper
      *    a type;
      *  - any other type: any doc comment at all.
      *
-     * Reads the tokens once. Input is PHP code unless it is a file or template (see
-     * isFileOrTemplate()) or has text before its first tag; see fragmentPrefix().
+     * Reads the tokens once, and input with no `/**` followed by whitespace not at all: the
+     * lexer starts a doc comment only there (`"/**"{WHITESPACE}`, WHITESPACE being
+     * `[ \n\r\t]+`), so such input has none however it is read. No prefix fragmentPrefix()
+     * puts in front can complete one either: each ends in a space, `>` or a quote, and the
+     * `/*` of `<?php /* ` is followed by its space. Input is PHP code unless it is a file or
+     * template (see isFileOrTemplate()) or has text before its first tag; see fragmentPrefix().
      */
     public static function hasPhpDoc(string $code, string $elementType = 'method'): bool
     {
+        if (preg_match('/\/\*\*[ \n\r\t]/', $code) !== 1) {
+            return false;
+        }
+
         $tokens = self::tokenizeAsPhp($code);
         $count = count($tokens);
         $i = 0;
@@ -1449,7 +1487,8 @@ class CodeHelper
 
     /**
      * What goes in front of a tagless input (one isFileOrTemplate() does not take for a file or
-     * template) so that it lexes as what it most likely is. Lexes the input at most four times.
+     * template) so that it lexes as what it most likely is. Lexes the input at most four times, and passes over a
+     * reading that cannot win without lexing it (see cannotWin()).
      *
      * The input is first read as a PHP fragment, after `<?php `. That reading is broken when it
      * lexes as code something no PHP has (see readFragment()): a `<?` (`<`, `?` side by side),
@@ -1491,8 +1530,9 @@ class CodeHelper
      * it does not make the input a template.
      *
      * @param  array<int, \PhpToken>|null  $tokens  Set to the tokens of the prefix and input
-     *                                             when the reading picked was the fragment
-     *                                             one, so the caller need not lex it again;
+     *                                             when the reading picked was the last one
+     *                                             lexed (the fragment reading when no other
+     *                                             was), so the caller need not lex it again;
      *                                             else null
      */
     private static function fragmentPrefix(string $code, ?array &$tokens = null): string
@@ -1516,19 +1556,25 @@ class CodeHelper
         }
 
         $lateTemplate = $fragment['lateTemplate'];
-        unset($fragment); // only one token list alive at a time
+        // The tokens of the last reading lexed, kept in case it is the one picked, and dropped
+        // before another reading is lexed: only one token list alive at a time.
+        $heldPrefix = '<?php ';
+        $held = $fragment['tokens'];
+        unset($fragment);
         $best = null;
         $bestNewlines = PHP_INT_MAX;
         $bestHead = PHP_INT_MAX;
 
         foreach (["<?php '" => "'", '<?php "' => '"', '<?php /* ' => '*/'] as $prefix => $closer) {
-            if (! str_contains($code, $closer)) {
+            if (self::cannotWin($code, $closer, $bestNewlines, $bestHead)) {
                 continue;
             }
 
-            $reading = self::readFragment($prefix, $code);
+            // Drop the tokens of the readings lexed before this one.
+            $heldPrefix = $held = null;
+            unset($reading);
+            $reading = self::readFragment($prefix, $code, true);
             $head = $reading['head'];
-            unset($reading['tokens']);
 
             if ($head === null || $reading['broken'] || $reading['adjacent']
                 || $reading['newlines'] > $bestNewlines || ($reading['newlines'] === $bestNewlines && $head >= $bestHead)
@@ -1541,9 +1587,70 @@ class CodeHelper
             $best = $prefix;
             $bestNewlines = $reading['newlines'];
             $bestHead = $head;
+            $heldPrefix = $prefix;
+            $held = $reading['tokens'];
         }
 
-        return $best ?? ($lateTemplate ? '<?php ?>' : '<?php ');
+        $picked = $best ?? ($lateTemplate ? '<?php ?>' : '<?php ');
+        $tokens = $picked === $heldPrefix ? $held : null;
+
+        return $picked;
+    }
+
+    /**
+     * Whether the start-inside reading whose string or comment $closer closes can be ruled out
+     * without lexing it, from facts about it that hold however it lexes, so that fragmentPrefix()
+     * picks what it would pick having lexed it:
+     *  - the input holds no $closer: the string or comment never closes;
+     *  - `'`: the string `<?php '` opens closes at the first `'` that no `\` escapes, or never,
+     *    as a single-quoted string reads nothing else; it is out when it never closes or holds
+     *    only whitespace;
+     *  - a comment: the one `<?php /* ` opens closes at the first `*` + `/` (the prefix's `/*`
+     *    is followed by a space), and is out when a `/*` comes before that closer's end;
+     *  - with a reading already chosen that has no line break in its strings ($bestNewlines
+     *    0), one whose string or comment closes no sooner ($bestHead) has as many line breaks
+     *    at the least and loses: the comment closing as above, a `"` string at a `"` no
+     *    sooner than the first in the input.
+     */
+    private static function cannotWin(string $code, string $closer, int $bestNewlines, int $bestHead): bool
+    {
+        if ($closer === "'") {
+            $close = self::singleQuoteEnd($code);
+
+            // The `'` reading is tried first, while no reading has been chosen.
+            return $close === null || trim(substr($code, 0, $close)) === '';
+        }
+
+        $at = strpos($code, $closer);
+
+        if ($at === false) {
+            return true;
+        }
+
+        $head = $at + strlen($closer);
+
+        if ($closer === '*/' && str_contains(substr($code, 0, $head), '/*')) {
+            return true;
+        }
+
+        return $bestNewlines === 0 && $head >= $bestHead;
+    }
+
+    /**
+     * The offset of the `'` that closes a single-quoted string whose text code starts with: the
+     * first `'` no `\` escapes, a `\` escaping whatever byte follows it. Null when none does.
+     */
+    private static function singleQuoteEnd(string $code): ?int
+    {
+        $length = strlen($code);
+
+        for ($i = strcspn($code, "'\\"); $i < $length; $i += 2 + strcspn($code, "'\\", min($i + 2, $length))) {
+            if ($code[$i] === "'") {
+                return $i;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -1568,9 +1675,13 @@ class CodeHelper
      *    the end, nor in heredocs, nowdocs, backtick commands or comments);
      *  - 'tokens': the tokens of prefix and code.
      *
+     * With $outOnce, for a start-inside reading, the pass stops as soon as the reading is broken
+     * or has two operands side by side: fragmentPrefix() rules it out then whatever the rest
+     * holds, so the other entries are left as far as they got.
+     *
      * @return array{head: ?int, broken: bool, template: bool, lateTemplate: bool, statement: bool, adjacent: bool, newlines: int, tokens: array<int, \PhpToken>}
      */
-    private static function readFragment(string $prefix, string $code): array
+    private static function readFragment(string $prefix, string $code, bool $outOnce = false): array
     {
         $tokens = @\PhpToken::tokenize($prefix.$code);
         $base = strlen($prefix);
@@ -1610,6 +1721,10 @@ class CodeHelper
         $prevText = '';
 
         foreach ($tokens as $token) {
+            if ($outOnce && ($broken || $adjacent)) {
+                break;
+            }
+
             $id = $token->id;
             $pos = $token->pos;
 
