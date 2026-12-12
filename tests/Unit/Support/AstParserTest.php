@@ -1327,9 +1327,10 @@ PHP;
     /**
      * The installed nikic/php-parser must understand the PHP this suite runs on.
      *
-     * Nothing else here can see this. AstParser defaults to the parser's newest
-     * supported version, and classify() asks the running PHP for a second opinion,
-     * so a parser older than the runtime never fails loudly — every file using
+     * Nothing else here can see this. AstParser defaults to a parser targeting the
+     * running PHP, which reads it only as far as the library's newest version does,
+     * and classify() asks the running PHP for a second opinion, so a library older
+     * than the runtime never fails loudly — every file using
      * current syntax quietly becomes a ParseFailure with cause UnsupportedSyntax
      * instead of an AST, and every analyzer built on this package stops seeing
      * those files without saying so. The UnsupportedSyntax tests below pin their
@@ -1374,6 +1375,302 @@ PHP;
                 $compatibility->runtimeVersion()
             )
         );
+    }
+
+    // --- The default parser reads code as the running PHP does (#232) ---
+
+    /**
+     * Before PHP 8.5, `(void)` is the constant `void` in parentheses: valid, if odd. From 8.5 it
+     * is a cast token, so a parser targeting 8.5 on an older runtime rejected the line as a
+     * syntax error the runtime does not have -- and recorded it as UnsupportedSyntax.
+     *
+     * Asserted against the runtime and a host-version parser rather than against literals, so
+     * it means the same on every CI row: below 8.5 the line parses to the constant, from 8.5 it
+     * is a genuine syntax error. The ternaries pin which of the two this runtime must see, so a
+     * row where both opinions agreed on the wrong answer still fails.
+     */
+    public function testTheDefaultParserReadsAParenthesisedVoidAsTheRunningPhpDoes(): void
+    {
+        $code = "<?php\n\$x = (void);\n";
+
+        $ast = $this->parser->parseCode($code, '/app/void.php');
+
+        $this->assertSame(PHP_VERSION_ID < 80500, self::runtimeAccepts($code));
+        $this->assertEquals(self::hostParse($code), $ast);
+        $this->assertSame(
+            self::runtimeAccepts($code) ? [] : [ParseFailureCause::SyntaxError],
+            array_map(static fn ($failure) => $failure->cause, $this->parser->failures()),
+        );
+        $this->assertSame(PHP_VERSION_ID < 80500 ? 'void' : null, self::assignedConstant($ast));
+    }
+
+    /**
+     * The quiet half of the same mismatch: `(void) + 1` parses either way, so no failure was
+     * recorded, but a parser targeting 8.5 built a void cast of `+1` where an older runtime
+     * adds 1 to the constant `void`. An analyzer walking that AST saw code the user never wrote.
+     *
+     * No failure-log assertion here: on 8.5 the runtime rejects the line while php-parser, at
+     * any target, accepts the cast. That is php-parser's leniency, not what this pins.
+     */
+    public function testTheDefaultParserBuildsTheRunningPhpsTreeForAVoidThatParsesEitherWay(): void
+    {
+        $code = "<?php\n\$x = (void) + 1;\n";
+
+        $ast = $this->parser->parseCode($code, '/app/void.php');
+
+        $this->assertEquals(self::hostParse($code), $ast);
+
+        $stmt = $ast[0] ?? null;
+        $this->assertInstanceOf(Stmt\Expression::class, $stmt);
+        $this->assertInstanceOf(Expr\Assign::class, $stmt->expr);
+        $this->assertInstanceOf(
+            PHP_VERSION_ID < 80500 ? Expr\BinaryOp\Plus::class : Expr\Cast\Void_::class,
+            $stmt->expr->expr,
+        );
+        $this->assertSame(
+            PHP_VERSION_ID < 80500 ? 'void' : null,
+            $stmt->expr->expr instanceof Expr\BinaryOp\Plus && $stmt->expr->expr->left instanceof Expr\ConstFetch
+                ? $stmt->expr->expr->left->name->toString()
+                : null,
+        );
+    }
+
+    /**
+     * The default parser already targets the running PHP, so it is its own second opinion:
+     * classify() must not build another parser for the same version and parse a failing file
+     * twice. Asserted on the field because a default-built parser cannot be counted from
+     * outside. An injected parser still gets a separate host parser, built on demand, which
+     * is what lets a pinned parser's failure be told apart from a broken file.
+     */
+    public function testTheDefaultParserIsItsOwnHostParser(): void
+    {
+        $pinned = new AstParser((new ParserFactory())->createForVersion(PhpVersion::fromString('8.0')));
+        $hostParser = new \ReflectionProperty(AstParser::class, 'hostParser');
+
+        $this->assertSame(
+            (new \ReflectionProperty(AstParser::class, 'parser'))->getValue($this->parser),
+            $hostParser->getValue($this->parser),
+        );
+        $this->assertNull($hostParser->getValue($pinned));
+    }
+
+    /**
+     * With the default parser as its own host parser, broken grammar is still a syntax error,
+     * and so is a compile error the runtime's tokenizer lets through, reported with the
+     * parser's own message and line.
+     */
+    public function testTheDefaultParserStillClassifiesBrokenAndUncompilableCode(): void
+    {
+        $this->parser->parseCode("<?php\n\$x = ;\n", '/app/broken.php');
+        $this->parser->parseCode("<?php\n\n\$a = [1, , 2];\n", '/app/empty.php');
+
+        $failures = $this->parser->failures();
+        $this->assertCount(2, $failures);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[1]->cause);
+        $this->assertSame(3, $failures[1]->line);
+        $this->assertSame('Cannot use empty array elements in arrays', $failures[1]->message);
+    }
+
+    /**
+     * Syntax newer than the running PHP still parses, as it did when the default parser
+     * targeted php-parser's newest version: the host-version parser rejects it, and the
+     * default parser falls back to the newest version before calling the file broken. The pipe
+     * operator is PHP 8.5, so on every older row this goes through the fallback, and on 8.5 the
+     * host parser reads it itself; either way the tree is the newest-version parser's.
+     */
+    public function testSyntaxNewerThanTheRunningPhpStillParses(): void
+    {
+        $code = "<?php\n\$x = 1 |> strtoupper(...);\n";
+
+        $ast = $this->parser->parseCode($code, '/app/pipe.php');
+
+        $this->assertSame([], $this->parser->failures());
+        $this->assertEquals((new ParserFactory())->createForNewestSupportedVersion()->parse($code), $ast);
+        $this->assertInstanceOf(Stmt\Expression::class, $ast[0] ?? null);
+        $this->assertInstanceOf(Expr\Assign::class, $ast[0]->expr);
+        $this->assertInstanceOf(Expr\BinaryOp\Pipe::class, $ast[0]->expr->expr);
+    }
+
+    /**
+     * A file the fallback accepted is a success like any other: parseFile() caches its AST,
+     * and a recovering parse hands it back untouched rather than recovering a failure that
+     * never happened.
+     */
+    public function testAFileTheFallbackAcceptsIsCachedAndNeverRecovered(): void
+    {
+        $file = $this->testDir . '/Pipe.php';
+        file_put_contents($file, "<?php\n\$x = 1 |> strtoupper(...);\n");
+
+        $first = $this->parser->parseFile($file);
+
+        $this->assertNotSame([], $first);
+        $this->assertSame($first, $this->parser->parseFile($file));
+        $this->assertSame($first, $this->parser->parseFileRecovering($file));
+        $this->assertSame([], $this->parser->failures());
+        $this->assertSame([], $this->parser->recoveries());
+    }
+
+    /**
+     * When both versions reject a file, the error reported is the host-version parser's.
+     * Below 8.5 the newest version stops at the `(void)` on line 2, which this runtime reads
+     * as a valid constant; the real fault is the missing semicolon on line 3. On 8.5 both
+     * parsers are the same and line 2 really is broken.
+     */
+    public function testAFileBothVersionsRejectReportsTheHostParsersError(): void
+    {
+        $this->parser->parseCode("<?php\n\$x = (void);\n\$a = 1\n\$b = 2;\n", '/app/broken.php');
+
+        $failures = $this->parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+        $this->assertSame(PHP_VERSION_ID < 80500 ? 4 : 2, $failures[0]->line);
+        $this->assertSame(
+            PHP_VERSION_ID < 80500 ? 'Syntax error, unexpected T_VARIABLE' : "Syntax error, unexpected ';'",
+            $failures[0]->message,
+        );
+    }
+
+    /**
+     * The fallback exists only where it can read something the host parser cannot: when the
+     * installed library's newest version is newer than the running PHP. Driven with literal
+     * versions because each CI row can only produce one of the two answers.
+     */
+    public function testTheFallbackVersionIsTheNewestOnlyWhenItIsNewerThanTheRuntime(): void
+    {
+        $fallbackVersion = new \ReflectionMethod(AstParser::class, 'fallbackVersion');
+        $v = static fn (string $version): PhpVersion => PhpVersion::fromString($version);
+
+        $this->assertEquals($v('8.5'), $fallbackVersion->invoke(null, $v('8.4'), $v('8.5')));
+        $this->assertEquals($v('8.5'), $fallbackVersion->invoke(null, $v('8.1'), $v('8.5')));
+        $this->assertNull($fallbackVersion->invoke(null, $v('8.5'), $v('8.5')));
+        $this->assertNull($fallbackVersion->invoke(null, $v('8.6'), $v('8.5')));
+    }
+
+    /**
+     * The default parser takes its fallback from that decision for the running PHP; an
+     * injected parser has none, so a pinned parser's failures classify exactly as before.
+     */
+    public function testOnlyTheDefaultParserHasAFallback(): void
+    {
+        $pinned = new AstParser((new ParserFactory())->createForVersion(PhpVersion::fromString('8.0')));
+        $property = new \ReflectionProperty(AstParser::class, 'fallbackVersion');
+
+        $this->assertEquals(
+            (new \ReflectionMethod(AstParser::class, 'fallbackVersion'))
+                ->invoke(null, PhpVersion::getHostVersion(), PhpVersion::getNewestSupported()),
+            $property->getValue($this->parser),
+        );
+        $this->assertNull($property->getValue($pinned));
+    }
+
+    /**
+     * The fallback parses at whatever version it was given, and a file it rejects too still
+     * fails with the host parser's error.
+     *
+     * Forced to 8.4 so that every CI row reaches it. On the 8.5 row the library is not ahead
+     * of the runtime, so the default parser has no fallback of its own, and the pipe tests
+     * above never leave the host parser. With an 8.4 fallback, 8.5's host parser rejects
+     * `(void);` as a cast with no operand and the fallback reads the constant. Below 8.5 the
+     * host parser accepts that line itself, which is the same tree.
+     */
+    public function testTheFallbackParsesAtItsVersionAndLeavesFailuresToTheHostParser(): void
+    {
+        (new \ReflectionProperty(AstParser::class, 'fallbackVersion'))
+            ->setValue($this->parser, PhpVersion::fromString('8.4'));
+
+        $ast = $this->parser->parseCode("<?php\n\$x = (void);\n", '/app/void.php');
+        $this->parser->parseCode("<?php\n\n\$x = ;\n", '/app/broken.php');
+
+        $this->assertSame('void', self::assignedConstant($ast));
+
+        $failures = $this->parser->failures();
+        $this->assertCount(1, $failures);
+        $this->assertSame('/app/broken.php', $failures[0]->path);
+        $this->assertSame(ParseFailureCause::SyntaxError, $failures[0]->cause);
+        $this->assertSame(3, $failures[0]->line);
+    }
+
+    /**
+     * A file with newer syntax and a real fault elsewhere fails both grammars, and recovery
+     * must read it with the newest one, as it did when that was the default: recovering at
+     * the host version below 8.5 tears the pipe apart and hands back a bare strtoupper(...).
+     * On 8.5 there is no fallback and the host grammar reads the pipe itself.
+     */
+    public function testRecoveryKeepsNewerSyntaxTheFallbackCanRead(): void
+    {
+        $ast = $this->parser->parseCodeRecovering(
+            "<?php\n\$x = 1 |> strtoupper(...);\n\$a = [1, , 2];\nbar();\n",
+            '/r.php',
+        );
+
+        $first = $ast[0] ?? null;
+        $this->assertInstanceOf(Stmt\Expression::class, $first);
+        $this->assertInstanceOf(Expr\Assign::class, $first->expr);
+        $this->assertInstanceOf(Expr\BinaryOp\Pipe::class, $first->expr->expr);
+        $this->assertCount(3, $ast);
+        $this->assertSame(['/r.php'], $this->parser->recoveries());
+        $this->assertSame(ParseFailureCause::SyntaxError, $this->parser->failures()[0]->cause);
+        // Below 8.5 the runtime itself rejects the pipe, so the host parser's error on line 2
+        // is the one reported, as on master; on 8.5 the fault is the empty element on line 3.
+        $this->assertSame(PHP_VERSION_ID < 80500 ? 2 : 3, $this->parser->failures()[0]->line);
+    }
+
+    /**
+     * Recovery reads with the fallback's version, whatever it is. Forced to 8.4 so the 8.5 row
+     * reaches this path too: there, 8.5's grammar would recover `(void);` as a broken cast,
+     * while the 8.4 fallback reads the constant. Below 8.5 the default fallback is 8.5, but
+     * forcing 8.4 gives the same tree the host grammar would.
+     */
+    public function testRecoveryReadsWithTheFallbacksVersion(): void
+    {
+        (new \ReflectionProperty(AstParser::class, 'fallbackVersion'))
+            ->setValue($this->parser, PhpVersion::fromString('8.4'));
+
+        $ast = $this->parser->parseCodeRecovering("<?php\n\$x = (void);\n\$a = [1, , 2];\n", '/v.php');
+
+        $this->assertSame('void', self::assignedConstant($ast));
+        $this->assertSame(['/v.php'], $this->parser->recoveries());
+    }
+
+    private static function runtimeAccepts(string $code): bool
+    {
+        // Only the throw matters; the comparison is there because PHPStan rejects a bare call.
+        try {
+            return token_get_all($code, TOKEN_PARSE) !== [];
+        } catch (\CompileError) {
+            return false;
+        }
+    }
+
+    /**
+     * What php-parser targeting the running PHP builds from $code, or [] if it rejects it.
+     *
+     * @return array<\PhpParser\Node>
+     */
+    private static function hostParse(string $code): array
+    {
+        try {
+            return (new ParserFactory())->createForHostVersion()->parse($code) ?? [];
+        } catch (\PhpParser\Error) {
+            return [];
+        }
+    }
+
+    /**
+     * The constant `$x = <constant>;` assigns, or null when the AST is anything else.
+     *
+     * @param  array<\PhpParser\Node>  $ast
+     */
+    private static function assignedConstant(array $ast): ?string
+    {
+        $stmt = $ast[0] ?? null;
+
+        return $stmt instanceof Stmt\Expression
+            && $stmt->expr instanceof Expr\Assign
+            && $stmt->expr->expr instanceof Expr\ConstFetch
+            ? $stmt->expr->expr->name->toString()
+            : null;
     }
 
     // --- Recorded parse failures ---

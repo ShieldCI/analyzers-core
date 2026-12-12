@@ -331,7 +331,9 @@ $ast = $parser->parseFileRecovering($file);   // or parseCodeRecovering($code, $
 ```
 
 A file that parses takes the ordinary `parseFile()` path, cache included. Only when the parse
-fails are the bytes that failed parsed again with error recovery; the failure is recorded
+fails are the bytes that failed parsed again with error recovery, at the newest PHP the installed
+nikic/php-parser supports when that is newer than your PHP, so newer syntax around the fault is
+kept rather than torn apart; the failure is recorded
 exactly as `parseFile()` would record it, and `recordRecovery()` is called for you when any
 PHP was rebuilt. A missing semicolon typically recovers the whole class; an unclosed method
 body or parameter list recovers nothing. Nor does a recovery that rebuilt only inline HTML
@@ -411,8 +413,12 @@ Four things worth knowing:
 
 #### Is the parser older than the PHP you are running?
 
-`AstParser` targets the newest PHP the installed nikic/php-parser supports. When a project runs
-on a *newer* PHP than that, nothing throws — every file using current syntax quietly becomes a
+`AstParser` reads each file as the PHP it is running on first, so valid code means what that PHP
+says it means: a parser targeting a newer version would, for one, take `(void)` for a cast on
+PHP 8.4, where it is a constant in parentheses. Only a file that fails there is tried again at the
+newest PHP the installed nikic/php-parser supports, so syntax newer than your PHP (a pipe operator
+on 8.4) still parses. But php-parser can only read a PHP it has a grammar for. When a project
+runs on a *newer* PHP than the installed nikic/php-parser supports, nothing throws — every file using current syntax quietly becomes a
 `ParseFailure` with cause `UnsupportedSyntax` instead of an AST, and a whole project can be
 reported clean because nothing in it was read. `UnsupportedSyntax` only says so once a file has
 tripped it, one entry per file, for what is really a single toolchain problem.

@@ -7,12 +7,15 @@ namespace ShieldCI\AnalyzersCore\ValueObjects;
 /**
  * Whether the parser this package reaches for by default understands the PHP it is running on.
  *
- * AstParser defaults to the newest version the installed nikic/php-parser supports, and
- * classify() asks the running PHP first and php-parser targeting that PHP second, so a parser
- * older than the runtime never throws and never returns an error. Every file using current syntax quietly becomes a
- * ParseFailure with cause UnsupportedSyntax instead of an AST, and a whole project can pass
- * through the suite and be reported clean because nothing in it was ever read. This is that
- * condition as a fact, before anyone decides what to say about it.
+ * AstParser's default parser reads code as the running PHP first and falls back to the
+ * installed library's newest version, but php-parser can only read a PHP it has a grammar for:
+ * on a runtime newer than that newest version there is nothing to fall back to, and the
+ * host-version parser reads only as far as the newest version does. classify() asks the running PHP first
+ * and php-parser second, so such a parser never throws and never returns an error. Every file
+ * using current syntax quietly becomes a ParseFailure with cause UnsupportedSyntax instead of
+ * an AST, and a whole project can pass through the suite and be reported clean because
+ * nothing in it was ever read. This is that condition as a fact, before anyone decides what to
+ * say about it.
  *
  * UnsupportedSyntax does not make this redundant. It is a per-file, retrospective signal: it
  * says nothing until some file happens to use syntax the parser lacks, it then fans one
@@ -74,10 +77,12 @@ final class ParserCompatibility
      * Whether the parser can read everything this runtime can run.
      *
      * Equal versions are supported: the parser having caught up exactly is the normal healthy
-     * state, not a near miss. A parser *newer* than the runtime is supported too -- it
-     * understands syntax this PHP would reject, which costs nothing, because a file using that
-     * syntax is rejected by the runtime itself, the first check AstParser::classify() makes,
-     * and reported as the genuine syntax error it is for this user.
+     * state, not a near miss. A library *newer* than the runtime is supported too: it has a
+     * grammar for this PHP, which AstParser's default parser reads code with first, so valid
+     * code means what the runtime says it means (#232). Syntax newer than the runtime then
+     * still parses through the default parser's newest-version fallback, and where a file
+     * fails both, the runtime is the first check AstParser::classify() makes, so a file it
+     * rejects is reported as the genuine syntax error it is for this user.
      *
      * Necessary but not sufficient, and the gap is worth naming. php-parser documents
      * getNewestSupported() as "the newest PHP version supported by this library. Support for
