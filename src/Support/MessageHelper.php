@@ -192,7 +192,7 @@ class MessageHelper
     private const KEY_CANDIDATE = '/(?<![\w.\\\\-])'.self::KEY_AND_SEPARATOR.'/';
 
     private const KEY_AND_SEPARATOR = '(?<open>(?<!\x1B)\[["\']?|\\\\?["\']|`)?(?<key>[\w.-]++)'
-        .'(?<=(?i:pass|pwd|word|swd|phrase|secret|token|credential|auth|key|session|confirmation))'
+        .'(?i:(?<=pass|pwd|word|swd|phrase|secret|token|credential|auth|key|session|confirmation))'
         .'(?<close>["\']?\]|\\\\?["\']|`)?(?<sep>[ \t]*+(?:(?:=>|==?(?![=>]))\s*+|:(?![:\/])[ \t]*+))';
 
     /**
@@ -204,7 +204,7 @@ class MessageHelper
      * so it does not take the key (see valueBeforeKey()).
      */
     private const KEY_WORD_AFTER_ESCAPE = '/\G[\[{"\'`]?(?:proxy-)?[\w.-]++'
-        .'(?<=(?i:pass|pwd|word|swd|phrase|secret|token|credential|auth|key|session|confirmation|authorization|cookie))(?![\w.-])/';
+        .'(?i:(?<=pass|pwd|word|swd|phrase|secret|token|credential|auth|key|session|confirmation|authorization|cookie))(?![\w.-])/';
 
     private const KEY_AFTER_ESCAPE = '/\G(?:'.self::KEY_AND_SEPARATOR.'|["\']?(?:proxy-)?authorization["\']?[ \t]*+(?:=>|=|:(?!:))|(?:set-)?cookie[ \t]*+:)/i';
 
