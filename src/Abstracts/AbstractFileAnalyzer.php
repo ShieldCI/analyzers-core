@@ -291,23 +291,23 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     private array $resolvedExcludePatterns = [];
 
     /**
-     * A case-insensitive reading of each exclude reading above that has a
-     * whole lettered segment with no wildcard after its first '*' or '?'
-     * (foldedPattern(), #133), as [regex, those segments as written, what
-     * it is matched against as the reading it came from is: 'path' for the
-     * pattern as written or respelled (the pathname and its relative
-     * spellings), 'relative' for a #131 reading (the relative path only),
-     * 'base' for a reading under the base (the spelling under the base
-     * only)]: each such
-     * segment folded and captured, everything else compiled as before. A
-     * segment after a wildcard names no one directory, so it cannot be
-     * respelled up front as the literal prefix is; it is folded per file
-     * instead, and only on a near miss (matchesExcludePattern()).
-     * 'vendor/*', 'tests/*', '*Test.php' and every other pattern with no
-     * such segment get none, so they add no per-file work. Computed and
-     * cleared with $respelledExcludePatterns.
+     * A folded reading of each exclude reading above that has a whole
+     * lettered segment with no wildcard after its first '*' or '?' (#133),
+     * or, with ext-intl, such a non-ASCII segment (#189) (foldedPattern()),
+     * as [the case-insensitive regex or null, the
+     * normal reading or null, the pattern's segments,
+     * what it is matched against as the reading it came from is: 'path'
+     * for the pattern as written or respelled (the pathname and its
+     * relative spellings), 'relative' for a #131 reading (the relative
+     * path only), 'base' for a reading under the base (the spelling under
+     * the base only)]. A segment after a wildcard names no one directory,
+     * so it cannot be respelled up front as the literal prefix is; it is
+     * folded per file instead, and only on a near miss
+     * (matchesExcludePattern()). 'vendor/*', 'tests/*', '*Test.php' and
+     * every other pattern with no such segment get none, so they add no
+     * per-file work. Computed and cleared with $respelledExcludePatterns.
      *
-     * @var list<array{string, list<string>, 'path'|'relative'|'base'}>
+     * @var list<array{string|null, array{string, bool, list<list<string>>, list<list<string>>}|null, list<array{string, string|null, string|null, int|null}>, 'path'|'relative'|'base'}>
      */
     private array $foldedExcludePatterns = [];
 
@@ -322,6 +322,22 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * @var array<string, array<string, bool>>
      */
     private array $foldedNames = [];
+
+    /**
+     * For a folded exclude whose last segment is nothing but '*', keyed by
+     * its regex, what it is matched against, the pathname's directory and
+     * the subject's, whether it covers the subjects below that directory
+     * (matchesExcludePattern(), #190): such a pattern matches 'D/B' exactly
+     * where the rest of it matches a part of 'D' ending at a '/' or at its
+     * end, whatever the file name 'B' is (but for a newline in it, which
+     * '*' does not read), so the files of one directory are confirmed or
+     * refused once, not searched each. Kept to 4096 directories, emptied
+     * when full, and cleared with $foldedNames, whose probes it rests on,
+     * and whenever the readings are made again.
+     *
+     * @var array<string, bool>
+     */
+    private array $foldedVerdicts = [];
 
     /**
      * The directory listings, and their NFC forms, sameName() read for a
@@ -410,6 +426,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->resolvedExcludePatterns = [];
         $this->foldedExcludePatterns = [];
         $this->foldedNames = [];
+        $this->foldedVerdicts = [];
         $this->foldListings = [];
         $this->foldNormalForms = [];
         $this->excludeReadingsComputed = false;
@@ -478,6 +495,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->resolvedExcludePatterns = [];
         $this->foldedExcludePatterns = [];
         $this->foldedNames = [];
+        $this->foldedVerdicts = [];
         $this->foldListings = [];
         $this->foldNormalForms = [];
         $this->excludeReadingsComputed = false;
@@ -510,6 +528,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->resolvedExcludePatterns = [];
         $this->foldedExcludePatterns = [];
         $this->foldedNames = [];
+        $this->foldedVerdicts = [];
         $this->foldListings = [];
         $this->foldNormalForms = [];
         $this->excludeReadingsComputed = false;
@@ -769,6 +788,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->resolvedExcludePatterns = [];
         $this->foldedExcludePatterns = [];
         $this->foldedNames = [];
+        $this->foldedVerdicts = [];
         $this->foldListings = [];
         $this->foldNormalForms = [];
         $this->excludeReadingsComputed = false;
@@ -1000,9 +1020,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * not either: a pattern can name
      * something both under the base and as written. Each of those readings,
      * the pattern as written included, that has a whole segment after its
-     * first wildcard holding an ASCII letter and no wildcard of its own
-     * also gets a case-insensitive reading in
-     * $foldedExcludePatterns (foldedPattern(), #133), matched where it is.
+     * first wildcard holding an ASCII letter and no wildcard of its own,
+     * or a non-ASCII one with no wildcard of its own (#189), also gets a
+     * folded reading in $foldedExcludePatterns (foldedPattern(), #133),
+     * matched where it is.
      * Only under fenced().
      */
     private function excludeReadings(string $basePath): void
@@ -1059,7 +1080,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->resolvedBase = self::absoluteBaseOf($basePath);
         $this->absoluteBase = self::isAbsolutePath($basePath) ? null : $this->resolvedBase;
         $this->resolvedExcludePatterns = [];
-        $this->foldedExcludePatterns = array_values(array_filter($this->foldedExcludePatterns, static fn (array $folded): bool => $folded[2] !== 'base'));
+        $this->foldedVerdicts = [];
+        $this->foldedExcludePatterns = array_values(array_filter($this->foldedExcludePatterns, static fn (array $folded): bool => $folded[3] !== 'base'));
 
         foreach ($this->compiledExcludeSources as $pattern) {
             foreach (self::resolvedPatternReadings($basePath, $pattern) as $resolved) {
@@ -1092,9 +1114,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     }
 
     /**
-     * Keep the case-insensitive reading of $reading (foldedPattern(),
-     * #133), if it has one, in $foldedExcludePatterns, matched against
-     * what $against names there. Only from excludeReadings().
+     * Keep the folded reading of $reading (foldedPattern(), #133, #189),
+     * if it has one, in $foldedExcludePatterns, matched against what
+     * $against names there. Only from excludeReadings().
      *
      * @param 'path'|'relative'|'base' $against
      */
@@ -1108,48 +1130,122 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     }
 
     /**
-     * The case-insensitive reading of an exclude reading (#133), as [regex,
-     * folded segments], or null when it has none. Only a whole segment
-     * after the first one holding '*' or '?' is folded, and only one with
-     * no wildcard of its own and an ASCII letter: 'HTTP' in '?pp/HTTP/*',
-     * 'H.PHP' in 'app/?ttp/H.PHP'. Each is compiled as
-     * written with the inline 'i' flag and captured, so matchesExcludePattern()
-     * can tell which of a path's segments the pattern spelled; being whole
-     * segments bounded by '/' or an end in the pattern, they are bounded the
-     * same way in the path, so 'http' never folds into 'xhttp'. Everything
-     * else is compiled as compileExcludePattern() does, case-sensitively:
-     * the segments before the first wildcard, which onDiskPattern() already
-     * respells, and every segment holding a wildcard, which names no one
-     * name - '*Test.php' folded would read 'Latest.php' as 'La' and
-     * 'test.php', which the volume confirms as one file, and '*.PHP' would
-     * cover every PHP file on macOS and none on Linux. A shell compares such
-     * a segment case-sensitively too. So 'vendor/*', '*Test.php', '*.PHP',
-     * 'app/Http/*.PHP' and '?pp/HTT?/*' get none and add no per-file work.
-     * Pure string work.
+     * The folded reading of an exclude reading, as [case-insensitive regex
+     * or null, normal reading or null, segments], or null when it
+     * has none. Pure string work.
      *
-     * @return array{string, list<string>}|null
+     * Only a whole segment after the first one holding '*' or '?' folds
+     * its case (#133), and only one with no wildcard of its own and an
+     * ASCII letter: 'HTTP' in '?pp/HTTP/*', 'H.PHP' in 'app/?ttp/H.PHP'.
+     * The case-insensitive regex compiles each such segment as written
+     * with the inline 'i' flag; being whole segments bounded by '/' or an
+     * end in the pattern, they are bounded the same way in the path, so
+     * 'http' never folds into 'xhttp'. Everything else is compiled as
+     * compileExcludePattern() does, case-sensitively: the segments before
+     * the first wildcard, which onDiskPattern() already respells, and
+     * every segment holding a wildcard, which names no one name -
+     * '*Test.php' folded would read 'Latest.php' as 'La' and 'test.php',
+     * which the volume confirms as one file, and '*.PHP' would cover every
+     * PHP file on macOS and none on Linux. A shell compares such a segment
+     * case-sensitively too.
+     *
+     * With ext-intl ($intl; false in tests only), such a whole segment
+     * that holds a non-ASCII byte and is valid UTF-8 also folds its
+     * Unicode normalisation (#189): NFC 'café' in '*' + '/café/*' names an
+     * NFD 'café' on disk, as the literal prefix already does through
+     * onDiskPattern(). Only normalisation: 'CAFÉ' still does not name
+     * 'café' (#133). A segment holding a wildcard is matched byte for
+     * byte, in either form, as before: read in a normal form, a glob's
+     * alignments multiply with the names it could span. Such a pattern
+     * also gets its normal reading (matchesExcludePattern()), as [a filter
+     * matched against a path as it is: the case-insensitive regex with
+     * each segment captured and each such segment read as any one name,
+     * so no path is normalised to be turned away and its literals still
+     * have to be there; whether such a segment holds a character that is
+     * in NFC an ASCII one (KELVIN SIGN, GREEK QUESTION MARK), which an
+     * ASCII path can then match; for each such segment the byte strings
+     * one of which a path must hold for a name of it to read as that
+     * segment - the segment as written, in NFC and in NFD, each found with
+     * its ASCII case folded (holdsEvery()); and each other folding literal,
+     * which a path must hold the same way for either regex to match].
+     *
+     * The regexes are only filters; foldsOnDisk() decides from the
+     * segments, each as [its anchored regex, the literal as written where
+     * it folds, its NFC where it folds normalisation, how many names it
+     * can span: 1 for a literal, one more per '?' for a segment with no
+     * '*', since '?' stands for a '/' too, 0 for one of nothing but '*',
+     * null for any other with a '*']. The last segment is '$'-anchored as
+     * compileExcludePattern() is and the others 'D', so none matches
+     * before a newline. So 'vendor/*', '*Test.php', '*.PHP',
+     * 'app/Http/*.PHP', '?pp/HTT?/*', '*' + '/é*' and 'café/*' get none
+     * and add no per-file work.
+     *
+     * @return array{string|null, array{string, bool, list<list<string>>, list<list<string>>}|null, list<array{string, string|null, string|null, int|null}>}|null
      */
-    private static function foldedPattern(string $pattern): ?array
+    private static function foldedPattern(string $pattern, ?bool $intl = null): ?array
     {
-        $regex = '';
-        $literals = [];
+        $intl ??= class_exists(\Normalizer::class);
+        $glob = static fn (string $text): string => str_replace(['\*', '\?'], ['.*', '.'], preg_quote($text, '#'));
+        $cased = '';
+        $filter = '';
+        $segments = [];
         $wildcard = false;
+        $folds = [];
+        $needles = [];
+        $letters = [];
+        $parts = explode('/', $pattern);
 
-        foreach (explode('/', $pattern) as $i => $segment) {
-            $regex .= $i > 0 ? '/' : '';
+        foreach ($parts as $i => $segment) {
+            $separator = $i > 0 ? '/' : '';
+            $globbed = strpbrk($segment, '*?') !== false;
+            $wildcard = $wildcard || $globbed;
+            $whole = $wildcard && ! $globbed;
+            $lettered = $whole && preg_match('/[A-Za-z]/', $segment) === 1;
+            $forms = $whole && $intl && preg_match('/[\x80-\xff]/', $segment) === 1 && preg_match('//u', $segment) === 1;
+            $cased .= $separator.($lettered ? '((?i:'.preg_quote($segment, '#').'))' : $glob($segment));
+            $filter .= $separator.'('.match (true) {
+                $forms => '[^/]*',
+                $lettered => '(?i:'.preg_quote($segment, '#').')',
+                default => $glob($segment),
+            }.')';
+            $segments[] = [
+                '#^'.$glob($segment).'$#'.($i < count($parts) - 1 ? 'D' : ''),
+                $lettered || $forms ? $segment : null,
+                $forms ? self::nfc($segment) : null,
+                match (true) {
+                    ! $globbed => 1,
+                    trim($segment, '*') === '' => 0,
+                    str_contains($segment, '*') => null,
+                    default => 1 + substr_count($segment, '?'),
+                },
+            ];
+            // A character that is in NFC an ASCII one: KELVIN SIGN is 'K'.
+            $ascii = $forms && preg_match_all('/[^\x00-\x7f]/u', $segment, $chars) > 0
+                && array_filter($chars[0], static fn (string $char): bool => preg_match('/[\x80-\xff]/', self::nfc($char)) !== 1) !== [];
+            $folds += array_filter(['cased' => $lettered, 'forms' => $forms, 'ascii' => $ascii]);
 
-            if (strpbrk($segment, '*?') !== false) {
-                $wildcard = true;
-                $regex .= str_replace(['\*', '\?'], ['.*', '.'], preg_quote($segment, '#'));
-            } elseif ($wildcard && preg_match('/[A-Za-z]/', $segment) === 1) {
-                $regex .= '((?i:'.preg_quote($segment, '#').'))';
-                $literals[] = $segment;
-            } else {
-                $regex .= preg_quote($segment, '#');
+            if ($forms) {
+                $needles[] = array_values(array_unique([$segment, self::nfc($segment), (string) \Normalizer::normalize($segment, \Normalizer::FORM_D)]));
+            } elseif ($lettered) {
+                $letters[] = [$segment];
             }
         }
 
-        return $literals === [] ? null : ['#^'.$regex.'$#', $literals];
+        return $folds === [] ? null : [
+            isset($folds['cased']) ? '#^'.$cased.'$#' : null,
+            isset($folds['forms']) ? ['#^'.$filter.'$#', isset($folds['ascii']), $needles, $letters] : null,
+            $segments,
+        ];
+    }
+
+    /**
+     * $name in NFC where it is valid UTF-8 (#189), as it is otherwise:
+     * Normalizer throws for such a name under intl.use_exceptions. Called
+     * only with ext-intl loaded.
+     */
+    private static function nfc(string $name): string
+    {
+        return preg_match('/[\x80-\xff]/', $name) === 1 && preg_match('//u', $name) === 1 ? (string) \Normalizer::normalize($name) : $name;
     }
 
     /**
@@ -3182,9 +3278,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * under the base (#185-#187) against its spelling under the base only
      * ($resolvedExcludePatterns says why).
      *
-     * Only when none of them matches are the case-insensitive readings
-     * ($foldedExcludePatterns, #133) tried, against the same spellings as
-     * the reading each came from, and one that matches still has to be
+     * Only when none of them matches are the folded readings
+     * ($foldedExcludePatterns, #133, #189) tried, against the same
+     * spellings as the reading each came from, and one whose regex
+     * matches - as written but for case, or by its normal reading's filter
+     * - still has to be
      * confirmed on disk (foldsOnDisk()): '?pp/Http/H.PHP' covers
      * 'app/Http/H.php' where the volume says 'H.PHP' is 'H.php'. With no
      * such reading - the stock excludes have none - this costs nothing.
@@ -3274,9 +3372,79 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
 
         $subjects = ['relative' => $relativePaths, 'base' => $baseRelatives];
 
-        foreach ($this->foldedExcludePatterns as [$regex, $literals, $against]) {
-            foreach ($against === 'path' ? $asWritten($regex) : $subjects[$against] as $subject) {
-                if (preg_match($regex, $subject, $match, PREG_OFFSET_CAPTURE) === 1 && $this->foldsOnDisk($path, $subject, $match, $literals)) {
+        // Whether $path holds a non-ASCII byte below the base, where alone
+        // a name can fold (foldsOnDisk()): every subject is a tail of it,
+        // so where it does not, no name there reads otherwise in NFC, and
+        // a normal reading is skipped - unless a character of the pattern
+        // is in NFC an ASCII one (KELVIN SIGN), which then decides alike
+        // whatever lies above the name. Under a base '/home/José' the
+        // walk's ASCII names are not read at all. Asked once, for the
+        // first normal reading, so a pattern without one never resolves
+        // the base here, and read from the relative path, which is $path
+        // below the base, where there is one.
+        $nonAscii = null;
+        $belowBase = fn (): bool => $relativePath !== null ? preg_match('/[\x80-\xff]/', $relativePath) === 1 : $this->nonAsciiBelowBase($path);
+
+        foreach ($this->foldedExcludePatterns as $reading => [$cased, $normal, $segments, $against]) {
+            $anyName = $normal !== null && $normal[1];
+
+            if ($cased === null && ! $anyName && ! ($nonAscii ??= $belowBase())) {
+                continue;
+            }
+
+            $starLast = $segments[count($segments) - 1][3] === 0;
+
+            // The first segment compiled as written, which is all
+            // dotBaseSubjects() reads.
+            foreach ($against === 'path' ? $asWritten($cased ?? $segments[0][0]) : $subjects[$against] as $subject) {
+                // One regex per subject: the normal reading's filter, which
+                // matches wherever the case-insensitive one does, where a
+                // name may fold its normal form; else that one. A regex
+                // that fails (preg_match() false: the backtrack limit) is
+                // no answer, so the path is judged in full.
+                // The filter reads a segment that folds normalisation as any
+                // name, so it is used only for a path holding a spelling of
+                // each (holdsEvery()); any other can only match as the
+                // case-insensitive regex does.
+                if ($normal !== null && ! self::holdsEvery($subject, $normal[3])) {
+                    continue;
+                }
+
+                $filter = $normal !== null && ($anyName || ($nonAscii ??= $belowBase())) && self::holdsEvery($subject, $normal[2]) ? $normal[0] : $cased;
+
+                if ($filter === null || preg_match($filter, $subject) === 0) {
+                    continue;
+                }
+
+                // Keyed by the reading itself, not its regex, which two
+                // letterless excludes ('*' + '/é/*', '*' + '/ñ/*') share; and
+                // by $path's own directory too, which the disk was asked
+                // about: a relative spelling ('app/Http'), or a subject
+                // under the base '.', is the same string for another path
+                // elsewhere.
+                $cut = $starLast ? strrpos($subject, '/') : false;
+                $key = $cut !== false && ! str_contains(substr($subject, $cut), "\n")
+                    ? $reading."\0".substr($path, 0, (int) strrpos($path, '/'))."\0".substr($subject, 0, $cut) : null;
+
+                if ($key !== null && isset($this->foldedVerdicts[$key])) {
+                    if ($this->foldedVerdicts[$key]) {
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                $covers = $this->foldsOnDisk($path, $subject, $segments, $cased, $normal);
+
+                if ($key !== null) {
+                    if (count($this->foldedVerdicts) >= 4096) {
+                        $this->foldedVerdicts = [];
+                    }
+
+                    $this->foldedVerdicts[$key] = $covers;
+                }
+
+                if ($covers) {
                     return true;
                 }
             }
@@ -3286,86 +3454,310 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     }
 
     /**
-     * Whether $path, which a folded exclude matched in $subject (its own
-     * spelling, or a relative spelling of it, which is always a tail of it)
-     * with $match capturing each of the pattern's folded segments
-     * ($literals, foldedPattern()), names what the pattern spelled (#133):
-     * $path rebuilt with the pattern's spelling of each of those segments
-     * is the same file, segment by segment.
+     * Whether $subject holds, for each list in $needles (foldedPattern()),
+     * one of its byte strings, ASCII case folded (stripos(), which folds
+     * nothing else): a name reads as a segment that folds normalisation
+     * only where it holds the segment as written, in NFC or in NFD (#189).
+     * So the normal reading's filter, which reads such a segment as any
+     * name, and the search behind it, run only for a path that can fold,
+     * and no name is normalised for the rest. A name that is canonically
+     * equivalent yet holds none of them is not folded: one stored mixing
+     * the two forms ('é' + 'a' + U+0308), one holding a singleton (ANGSTROM
+     * SIGN, OHM SIGN), or one with marks out of canonical order.
      *
-     * Only ASCII case is folded: the rebuilt path must equal $path but for
-     * ASCII case (strcasecmp(), which no locale changes), so a segment PCRE
-     * folded through a locale's tables, or a non-ASCII case difference
-     * ('CAFÉ' for 'café'), is a miss. Every segment the rebuild changed
-     * must lie below the base as a string, where the walk's names come
-     * from: one of the base's own segments, or a path that does not start
-     * with the base, is matched as written and stays a miss, as
+     * @param list<list<string>> $needles
+     */
+    private static function holdsEvery(string $subject, array $needles): bool
+    {
+        foreach ($needles as $spellings) {
+            foreach ($spellings as $needle) {
+                if (stripos($subject, $needle) !== false) {
+                    continue 2;
+                }
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether $path starts with the base and holds a non-ASCII byte below
+     * it (matchesExcludePattern(), #189).
+     */
+    private function nonAsciiBelowBase(string $path): bool
+    {
+        $root = rtrim($this->getBasePath(), '/\\');
+
+        return str_starts_with($path, $root) && in_array(substr($path, strlen($root), 1), ['/', DIRECTORY_SEPARATOR], true)
+            && preg_match('/[\x80-\xff]/', substr($path, strlen($root))) === 1;
+    }
+
+    /**
+     * Whether $path, which a folded exclude's regex matched in $subject
+     * (its own spelling, or a relative spelling of it, which is always a
+     * tail of it), names what the pattern spelled (#133): whether some
+     * alignment of the pattern's $segments (foldedPattern()) with
+     * $subject's, each pattern segment over a run of one or more subject
+     * segments as its regex would line it up, has every pattern segment
+     * matched as written, or folded where the volume confirms it
+     * (segmentFolds()).
+     *
+     * A subject ending in a newline is also read without it, as the last
+     * segment's '$' reads it, so a fold applies wherever master's did:
+     * '*' + '/x.js' to '<base>/app/Lib/X.js' followed by a newline.
+     *
+     * Only names below the base as a string fold, where the walk's names
+     * come from: one of the base's own segments, or a path that does not
+     * start with the base, is matched as written and stays a miss, as
      * onDiskPattern() leaves the base alone. A path that starts with the
      * base and leaves it through '..' ('<base>/../other/Http/O.php', as
      * the walk spells an entry '../other') is asked of the disk like any
-     * other, so its segments fold where that volume folds them.
-     * Each changed segment is then asked of its directory (sameName()) -
-     * never decided from the string, since a case-sensitive volume, or a
-     * case-sensitive directory mounted below a case-insensitive one, holds
-     * 'Http' and 'HTTP' as two names, and a hard link 'foo.php' of
-     * 'Foo.php' is a second name. The answers are kept in $foldedNames, so
-     * each pair is probed once per configuration or walk, under fenced(),
-     * so no probe's warning reaches the host's handler. The base is
-     * resolved outside it: getBasePath() may be overridden.
+     * other, so its segments fold where that volume folds them. The base
+     * is resolved here, outside any fence: getBasePath() may be
+     * overridden.
      *
-     * @param array<array{string, int}> $match
-     * @param list<string> $literals
+     * @param list<array{string, string|null, string|null, int|null}> $segments
+     * @param array{string, bool, list<list<string>>, list<list<string>>}|null $normal
      */
-    private function foldsOnDisk(string $path, string $subject, array $match, array $literals): bool
+    private function foldsOnDisk(string $path, string $subject, array $segments, ?string $cased = null, ?array $normal = null): bool
     {
         $root = rtrim($this->getBasePath(), '/\\');
         $at = strlen($path) - strlen($subject);
-        $typed = $path;
-
-        foreach ($literals as $i => $literal) {
-            $typed = substr_replace($typed, $literal, $at + $match[$i + 1][1], strlen($literal));
-        }
 
         // On Windows the relative path reads '\' as '/' (excludeRelativePath()),
         // so the tail is compared that way.
         if (! str_starts_with($path, $root) || ! in_array(substr($path, strlen($root), 1), ['/', DIRECTORY_SEPARATOR], true)
-            || $at < 0 || str_replace('\\', '/', substr($path, $at)) !== str_replace('\\', '/', $subject) || strcasecmp($typed, $path) !== 0) {
+            || $at < 0 || str_replace('\\', '/', substr($path, $at)) !== str_replace('\\', '/', $subject)) {
             return false;
         }
 
-        preg_match_all(DIRECTORY_SEPARATOR === '\\' ? '#[^/\\\\]+#' : '#[^/]+#', $path, $segments, PREG_OFFSET_CAPTURE);
-        $checks = [];
+        return $this->foldsAt($path, $subject, $at, $segments, $cased, $normal, $root)
+            || (str_ends_with($subject, "\n") && $this->foldsAt($path, substr($subject, 0, -1), $at, $segments, $cased, $normal, $root));
+    }
 
-        foreach ($segments[0] as [$name, $offset]) {
-            $typedName = substr($typed, $offset, strlen($name));
+    /**
+     * foldsOnDisk() for $subject at $at in $path.
+     *
+     * Every alignment is tried, not only the one a regex picked (#190):
+     * the greedy '*' lined '*' + '/HTTP/*' up with the last 'http' of
+     * 'app/Http/cs/http/X.php', which a case-sensitive volume linked in at
+     * 'cs' keeps apart from 'HTTP', and never asked about 'Http', which the
+     * volume holding 'app' folds it to. First mayFold() turns away a
+     * subject no name of which can still fold. Then the alignment the
+     * case-insensitive regex ($cased) picks is tried, as before #190, and
+     * the one the normal reading's filter ($normal) picks, each of its
+     * segments captured; on a volume that folds, one of them is almost
+     * always the one. Only where both fail is every alignment
+     * searched, and not enumerated: $known says, for each pattern segment
+     * and subject segment, whether the pattern from the one matches the
+     * subject from the other, filled from the end. A segment that spans a
+     * bounded number of names (a literal spans one) costs that many
+     * checks per cell, and one of nothing but '*' none, since it covers a
+     * run from j exactly where it covers the one from j + 1 or stops at j;
+     * only a segment such as '*Test' tries every run, as its regex would.
+     * So a near miss costs about the pattern's segments times the
+     * subject's, and only such a segment squares the subject's. Each run
+     * is cut from $subject at the offsets of its '/'s, never rebuilt. A
+     * fold is asked of the disk only where the rest of the pattern already
+     * matches what follows it, and each pair of names once per
+     * configuration or walk ($foldedNames). The probes run under fenced(),
+     * so no probe's warning reaches the host's handler.
+     *
+     * @param list<array{string, string|null, string|null, int|null}> $segments
+     * @param array{string, bool, list<list<string>>, list<list<string>>}|null $normal
+     */
+    private function foldsAt(string $path, string $subject, int $at, array $segments, ?string $cased, ?array $normal, string $root): bool
+    {
+        // Where each subject segment starts, and one past the end.
+        $starts = [0];
 
-            if ($typedName !== $name) {
-                if ($offset <= strlen($root)) {
-                    return false;
-                }
-
-                // Keyed by the directory with its runs of '/' folded and no
-                // trailing one, so a consumer's '<base>/app//Http/H.php'
-                // probes and caches 'app' once, as the walk's spelling does
-                // (#183), not as a second directory 'app//'.
-                $checks[] = [rtrim(self::withSlashesFolded(substr($path, 0, $offset - 1)), '/'), $typedName, $name];
-            }
+        for ($slash = strpos($subject, '/'); $slash !== false; $slash = strpos($subject, '/', $slash + 1)) {
+            $starts[] = $slash + 1;
         }
 
-        return $this->fenced(function () use ($checks): bool {
-            foreach ($checks as [$dir, $typedName, $name]) {
-                if (! ($this->foldedNames[$dir.'/'][$typedName.'/'.$name] ??= $this->sameName($dir, $typedName, $name))) {
-                    return false;
+        $names = count($starts);
+        $starts[] = strlen($subject) + 1;
+
+        if (! $this->mayFold($path, $subject, $segments, $starts, $root, $at)) {
+            return false;
+        }
+
+        // '*' compiles to '.*', which stops at a newline.
+        $newline = str_contains($subject, "\n");
+
+        return $this->fenced(function () use ($segments, $subject, $starts, $names, $newline, $path, $root, $at, $cased, $normal): bool {
+            if ($cased !== null && preg_match($cased, $subject, $match, PREG_OFFSET_CAPTURE) === 1) {
+                $lettered = array_values(array_filter($segments, static fn (array $segment): bool => $segment[1] !== null && preg_match('/[A-Za-z]/', $segment[1]) === 1));
+                $aligned = true;
+
+                foreach ($lettered as $g => $segment) {
+                    $aligned = $aligned && $this->segmentFolds($segment, $match[$g + 1][0], $at + $match[$g + 1][1], $path, $root);
+                }
+
+                if ($aligned) {
+                    return true;
                 }
             }
 
-            return true;
+            if ($normal !== null && preg_match($normal[0], $subject, $match, PREG_OFFSET_CAPTURE) === 1) {
+                $aligned = true;
+
+                foreach ($segments as $g => $segment) {
+                    $aligned = $aligned && $this->segmentFolds($segment, $match[$g + 1][0], $at + $match[$g + 1][1], $path, $root);
+                }
+
+                if ($aligned) {
+                    return true;
+                }
+            }
+
+            $known = [count($segments) => [$names => true]];
+
+            for ($i = count($segments) - 1; $i >= 0; $i--) {
+                $span = $segments[$i][3];
+
+                for ($j = $names - 1; $j >= 0; $j--) {
+                    // A cell is set only where the pattern matches from it.
+                    if ($span === 0 && ! $newline) {
+                        if (isset($known[$i + 1][$j + 1]) || isset($known[$i][$j + 1])) {
+                            $known[$i][$j] = true;
+                        }
+
+                        continue;
+                    }
+
+                    $last = $span === null || $span === 0 ? $names : min($names, $j + $span);
+
+                    for ($k = $j + 1; $k <= $last && ! isset($known[$i][$j]); $k++) {
+                        if (isset($known[$i + 1][$k]) && $this->segmentFolds($segments[$i], substr($subject, $starts[$j], $starts[$k] - $starts[$j] - 1), $at + $starts[$j], $path, $root)) {
+                            $known[$i][$j] = true;
+                        }
+                    }
+                }
+            }
+
+            return isset($known[0][0]);
         });
     }
 
     /**
-     * Whether $typed and $name, ASCII case variants of each other, are one
-     * name in $dir (#133). They must reach one file by lstat() dev and
+     * Whether some name of $subject, at $starts, could still fold to what
+     * $segments spell (foldsAt()): a name below the base ($root) that one
+     * of the folding literals spells otherwise but for ASCII case, or,
+     * where it folds normalisation, for case and normal form, and that no
+     * earlier probe already found to be another name ($foldedNames).
+     * Where the volume keeps 'HTTP' and 'http', or the two forms of
+     * 'Café', apart, every file below them then costs a string comparison
+     * per name rather than a search of every alignment (#190).
+     *
+     * @param list<array{string, string|null, string|null, int|null}> $segments
+     * @param list<int> $starts
+     */
+    private function mayFold(string $path, string $subject, array $segments, array $starts, string $root, int $at): bool
+    {
+        $literals = [];
+
+        foreach ($segments as [, $literal, $nfc]) {
+            if ($literal !== null) {
+                $literals[$literal] = $nfc;
+            }
+        }
+
+        foreach (explode('/', $subject) as $j => $name) {
+            $offset = $at + $starts[$j];
+
+            if ($offset <= strlen($root)) {
+                continue;
+            }
+
+            $refused = fn (string $typed): bool => ($this->foldedNames[rtrim(self::withSlashesFolded(substr($path, 0, $offset - 1)), '/').'/'][$typed.'/'.$name] ?? true) === false;
+
+            // The last name is also read without a trailing newline, as
+            // segmentFolds() reads it, the literal then typed with it.
+            $bare = $j === count($starts) - 2 && str_ends_with($name, "\n") ? substr($name, 0, -1) : $name;
+
+            foreach ($literals as $literal => $nfc) {
+                foreach (array_unique([$name, $bare]) as $read) {
+                    $alike = strcasecmp($literal, $read) === 0 || ($nfc !== null && strcasecmp($nfc, self::nfc($read)) === 0);
+
+                    if ($literal !== $read && $alike && ! $refused($literal.substr($name, strlen($read)))) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether $run, the subject segments one pattern segment lines up with
+     * in foldsAt(), starting at $offset in $path, is what $segment names
+     * ([regex, literal, its NFC, span], foldedPattern()): matched as
+     * written, or else, for a folding literal, spelled as the pattern
+     * spells it and confirmed on disk. A regex that fails here (the
+     * backtrack limit, on one run) is taken for no match: that can only
+     * miss.
+     *
+     * A folding literal spells it as written, where the two differ only in
+     * ASCII case (#133; strcasecmp(), which no locale changes) or, where
+     * it folds normalisation, in ASCII case and normal form (#189),
+     * compared in NFC: a non-ASCII case difference ('CAFÉ' for 'café')
+     * stays a miss, and an NFD 'CAFE' + U+0301 reaches an NFC 'café'
+     * through its ASCII 'E' no more than 'CAFÉ' does. It still reaches an
+     * NFD 'cafe' + U+0301, byte for byte an ASCII case variant, as it did
+     * before #189.
+     *
+     * The name must lie below the base ($root) and be one on-disk name
+     * with the spelling in its directory (sameName()) - never decided from
+     * the string, since a case-sensitive volume, or a case-sensitive
+     * directory mounted below a case-insensitive one, holds 'Http' and
+     * 'HTTP' as two names, ext4 holds the two normal forms of 'café' as
+     * two, and a hard link 'foo.php' of 'Foo.php' is a second name. The
+     * answers are kept in $foldedNames, keyed by the directory with its
+     * runs of '/' folded and no trailing one, so a consumer's
+     * '<base>/app//Http/H.php' probes and caches 'app' once, as the walk's
+     * spelling does (#183), not as a second directory 'app//'. Only under
+     * fenced().
+     *
+     * @param array{string, string|null, string|null, int|null} $segment
+     */
+    private function segmentFolds(array $segment, string $run, int $offset, string $path, string $root): bool
+    {
+        [$regex, $literal, $nfc] = $segment;
+
+        if (preg_match($regex, $run) === 1) {
+            return true;
+        }
+
+        // The last segment's '$' also reads a run ending in a newline
+        // without it: the literal is then typed with the newline put back,
+        // as before #190, so an on-disk 'X.js' + newline is asked as that.
+        $newline = ! str_ends_with($regex, 'D') && str_ends_with($run, "\n") ? "\n" : '';
+        $typed = null;
+
+        foreach (array_unique([$run, substr($run, 0, strlen($run) - strlen($newline))]) as $bare) {
+            if ($typed === null && $literal !== null && (strcasecmp($literal, $bare) === 0 || ($nfc !== null && strcasecmp($nfc, self::nfc($bare)) === 0))) {
+                $typed = $literal.($bare === $run ? '' : $newline);
+            }
+        }
+
+        if ($typed === null || $offset <= strlen($root)) {
+            return false;
+        }
+
+        // A literal holds no '/', so neither does the run it reads.
+        $dir = rtrim(self::withSlashesFolded(substr($path, 0, $offset - 1)), '/');
+
+        return $this->foldedNames[$dir.'/'][$typed.'/'.$run] ??= $this->sameName($dir, $typed, $run);
+    }
+
+    /**
+     * Whether $typed and $name, variants of each other in ASCII case (#133)
+     * or Unicode normalisation (#189), are one name in $dir. They must
+     * reach one file by lstat() dev and
      * inode, which a case-sensitive volume answers no to wherever they are
      * two names or one of them is none. A directory, or a file with one
      * link, has one name, so there that settles it, as it does for
@@ -3375,10 +3767,15 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * Windows builds) tells nothing, so there both spellings must come out
      * as one on-disk name from probedSpelling(), the check onDiskPattern()
      * gives the literal prefix, on a listing kept in $foldListings so the
-     * directory is listed once. Where $dir cannot be listed (0111) they are
-     * one name where the volume really holding $dir folds case
-     * (foldsCase(), #129), the rule unlistedSpelling() folds the walk's
-     * spellings of such a file by. Only under fenced().
+     * directory is listed once. Where $dir cannot be listed (0111), such
+     * a file's ASCII case variants are one name where the volume really
+     * holding $dir folds case (foldsCase(), #129), the rule
+     * unlistedSpelling() folds the walk's spellings of such a file by; its
+     * two normal forms are not, since folding case says nothing of
+     * normalisation (NTFS folds one and not the other). A directory or a
+     * file with one link was settled by its inode above, so '*' +
+     * '/café/*' still covers an NFD 'app/café/C.php' below a 0111 'app'.
+     * Only under fenced().
      */
     private function sameName(string $dir, string $typed, string $name): bool
     {
@@ -3400,7 +3797,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             // A listable directory always lists '.' and '..', so [] is one
             // that cannot be listed.
             if (($this->listings[$dir.'/'] ??= self::listing($dir.'/')) === []) {
-                return self::foldsCase($dir);
+                return strcasecmp($typed, $name) === 0 && self::foldsCase($dir);
             }
 
             return ($spelling = $this->probedSpelling($dir, $typed)) !== null && $spelling === $this->probedSpelling($dir, $name);
