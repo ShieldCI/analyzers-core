@@ -10142,11 +10142,11 @@ class AbstractFileAnalyzerTest extends TestCase
         $foldedPattern = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldedPattern');
         $this->assertNull($foldedPattern->invoke(null, '*Test.php'));
         $this->assertNull($foldedPattern->invoke(null, 'app/Http/*.PHP'));
-        $this->assertSame(['#^.*/((?i:http))/.*$#', null, [['#^.*$#D', null, null, 0], ['#^http$#D', 'http', null, 1], ['#^.*$#', null, null, 0]]], $foldedPattern->invoke(null, '*/http/*'));
-        $this->assertSame(['#^app/.*/((?i:H\.PHP))$#', null, [['#^app$#D', null, null, 1], ['#^.*$#D', null, null, 0], ['#^H\.PHP$#', 'H.PHP', null, 1]]], $foldedPattern->invoke(null, 'app/*/H.PHP'));
-        $this->assertSame(['#^.pp/((?i:HTTP))/.*$#', null, [['#^.pp$#D', null, null, 2], ['#^HTTP$#D', 'HTTP', null, 1], ['#^.*$#', null, null, 0]]], $foldedPattern->invoke(null, '?pp/HTTP/*'));
+        $this->assertSame(['#^()(?>.*?/()(?i:http)/()).*$#', null, [['#^.*$#D', null, null, 0], ['#^http$#D', 'http', null, 1], ['#^.*$#', null, null, 0]]], $foldedPattern->invoke(null, '*/http/*'));
+        $this->assertSame(['#^()app/().*/()(?i:H\.PHP)$#', null, [['#^app$#D', null, null, 1], ['#^.*$#D', null, null, 0], ['#^H\.PHP$#', 'H.PHP', null, 1]]], $foldedPattern->invoke(null, 'app/*/H.PHP'));
+        $this->assertSame(['#^().pp/()(?i:HTTP)/().*$#', null, [['#^.pp$#D', null, null, 2], ['#^HTTP$#D', 'HTTP', null, 1], ['#^.*$#', null, null, 0]]], $foldedPattern->invoke(null, '?pp/HTTP/*'));
         // A segment with a '*' that is not all '*' can span any run.
-        $this->assertSame(['#^.*/((?i:HTTP))/.*\.php$#', null, [['#^.*$#D', null, null, 0], ['#^HTTP$#D', 'HTTP', null, 1], ['#^.*\.php$#', null, null, null]]], $foldedPattern->invoke(null, '*/HTTP/*.php'));
+        $this->assertSame(['#^()(?>.*?/()(?i:HTTP)/()).*\.php$#', null, [['#^.*$#D', null, null, 0], ['#^HTTP$#D', 'HTTP', null, 1], ['#^.*\.php$#', null, null, null]]], $foldedPattern->invoke(null, '*/HTTP/*.php'));
     }
 
     public function testAHardLinkedNearMissListsItsDirectoryOncePerConfiguration(): void
@@ -10364,7 +10364,7 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertNull($foldedPattern->invoke(null, "\u{00e4}?p/1/*", false));
         $this->assertNull($foldedPattern->invoke(null, "*/1\u{00e9}/*", false));
         $this->assertSame(
-            ["#^.*/((?i:CAF\u{00e9}))/.*$#", null, [['#^.*$#D', null, null, 0], ["#^CAF\u{00e9}$#D", "CAF\u{00e9}", null, 1], ['#^.*$#', null, null, 0]]],
+            ["#^()(?>.*?/()(?i:CAF\u{00e9})/()).*$#", null, [['#^.*$#D', null, null, 0], ["#^CAF\u{00e9}$#D", "CAF\u{00e9}", null, 1], ['#^.*$#', null, null, 0]]],
             $foldedPattern->invoke(null, "*/CAF\u{00e9}/*", false)
         );
 
@@ -10377,8 +10377,8 @@ class AbstractFileAnalyzerTest extends TestCase
         // not UTF-8 has no form.
         $this->assertSame(
             [
-                "#^.*/((?i:cafe\u{0301}))/.*$#",
-                ['#^(.*)/([^/]*)/(.*)$#', false, [["cafe\u{0301}", "caf\u{00e9}"]], []],
+                "#^()(?>.*?/()(?i:cafe\u{0301})/()).*$#",
+                ['#^()(?>.*?/()[^/' . chr(92) . 'n]*/()).*$#', false, [["cafe\u{0301}", "caf\u{00e9}"]], [], "#^()(?>.*?/()(?i:cafe\u{0301}|caf\u{00e9})/()).*$#"],
                 [['#^.*$#D', null, null, 0], ["#^cafe\u{0301}$#D", "cafe\u{0301}", "caf\u{00e9}", 1], ['#^.*$#', null, null, 0]],
             ],
             $foldedPattern->invoke(null, "*/cafe\u{0301}/*", true)
@@ -10388,7 +10388,7 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame(
             [
                 null,
-                ['#^(.*)/([^/]*)/(.*)$#', false, [["1\u{00e9}", "1e\u{0301}"]], []],
+                ['#^()(?>.*?/()[^/' . chr(92) . 'n]*/()).*$#', false, [["1\u{00e9}", "1e\u{0301}"]], [], "#^()(?>.*?/()(?i:1\u{00e9}|1e\u{0301})/()).*$#"],
                 [['#^.*$#D', null, null, 0], ["#^1\u{00e9}$#D", "1\u{00e9}", "1\u{00e9}", 1], ['#^.*$#', null, null, 0]],
             ],
             $foldedPattern->invoke(null, "*/1\u{00e9}/*", true)
@@ -10400,11 +10400,11 @@ class AbstractFileAnalyzerTest extends TestCase
         // KELVIN SIGN is 'K' in NFC: an ASCII path can match it.
         $kelvin = $foldedPattern->invoke(null, "*/\u{212A}/*", true);
         $this->assertIsArray($kelvin);
-        $this->assertSame(['#^(.*)/([^/]*)/(.*)$#', true, [["\u{212A}", 'K']], []], $kelvin[1]);
+        $this->assertSame(['#^()(?>.*?/()[^/' . chr(92) . 'n]*/()).*$#', true, [["\u{212A}", 'K']], [], "#^()(?>.*?/()(?i:\u{212A}|K)/()).*$#"], $kelvin[1]);
         $this->assertNull($foldedPattern->invoke(null, "caf\u{00e9}/*", true));
         $this->assertNull($foldedPattern->invoke(null, "*/1\xe9/*", true));
         $this->assertSame(
-            ["#^.*/((?i:caf\xe9))/.*$#", null, [['#^.*$#D', null, null, 0], ["#^caf\xe9$#D", "caf\xe9", null, 1], ['#^.*$#', null, null, 0]]],
+            ["#^()(?>.*?/()(?i:caf\xe9)/()).*$#", null, [['#^.*$#D', null, null, 0], ["#^caf\xe9$#D", "caf\xe9", null, 1], ['#^.*$#', null, null, 0]]],
             $foldedPattern->invoke(null, "*/caf\xe9/*", true)
         );
     }
@@ -10491,6 +10491,258 @@ class AbstractFileAnalyzerTest extends TestCase
 
         $this->assertSame([$deep], $analyzer->keptJavaScript([$deep]));
         $this->assertLessThan(5.0, microtime(true) - $start);
+    }
+
+    public function testARunOfStarsExcludesWhatOneStarDoes(): void
+    {
+        // A run of '*' means what one does. Compiled as a run of '.*', it
+        // backtracked through every way of sharing a path among them, hit
+        // PCRE's backtrack limit from about 10 stars (12 with JIT), and the
+        // false preg_match() returned read as no match, so 'vendor' was
+        // walked (#249). Under an absolute base and under '.'.
+        $dir = $this->testDir . '/proj249';
+        mkdir($dir . '/vendor', 0777, true);
+        mkdir($dir . '/app');
+        file_put_contents($dir . '/vendor/V.php', "<?php\n");
+        file_put_contents($dir . '/app/A.php', "<?php\n");
+        $stars = str_repeat('*', 40) . '/vendor/*';
+
+        foreach (['*/vendor/*', $stars] as $pattern) {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($dir)->setPaths(['app', 'vendor'])->setExcludePatterns([$pattern]);
+            $this->assertSame([$dir . '/app/A.php'], $analyzer->getPhpFilesPublic(), $pattern);
+        }
+
+        $cwd = getcwd();
+        $this->assertIsString($cwd);
+        chdir($dir);
+
+        try {
+            foreach (['*/vendor/*', $stars] as $pattern) {
+                $analyzer = new ConcreteFileAnalyzer();
+                $analyzer->setBasePath('.')->setPaths(['.'])->setExcludePatterns([$pattern]);
+                $this->assertSame(['./app/A.php'], $analyzer->getPhpFilesPublic(), $pattern);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testNoCompiledExcludeHitsTheBacktrackLimit(): void
+    {
+        // Every glob compiles so that each fixed piece between two '*'
+        // binds to its earliest place, once (#249, #273): on a subject far
+        // longer than any path, preg_match() answers 1 or 0, never false,
+        // which the exclude loops would read as no match.
+        $compile = new \ReflectionMethod(AbstractFileAnalyzer::class, 'compileExcludePattern');
+        $folded = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldedPattern');
+        $deep = '/srv/dd/dd/app/caf' . "\u{00e9}/" . str_repeat('d/', 5000);
+        $cases = [
+            [str_repeat('*', 500) . '/vendor/*', '/srv/' . str_repeat('x/', 5000) . 'vendor/V.php', 1],
+            [str_repeat('*', 500) . '/vendor/*', '/srv/' . str_repeat('x/', 5000) . 'V.php', 0],
+            ['*' . str_repeat('a*', 300) . 'b', str_repeat('a', 20000) . 'b', 1],
+            ['*' . str_repeat('a*', 300) . 'b', str_repeat('a', 20000), 0],
+            ['*' . str_repeat('?*', 300) . 'b', str_repeat('a', 20000) . 'b', 1],
+            ["*/*d*/*d*/caf\u{00e9}/*/*.php", $deep . 'F.php', 1],
+            ["*/*d*/*d*/caf\u{00e9}/*/*.php", $deep . 'F.js', 0],
+            ["*/*/*/*/\u{00e9}/Zd/*d", "/srv/x/app/\u{00e9}/Zd/" . str_repeat('d/', 5000) . 'xd', 1],
+            ["*/*/*/*/\u{00e9}/Zd/*d", "/srv/x/app/\u{00e9}/Zd/" . str_repeat('d/', 5000) . 'x.php', 0],
+        ];
+
+        foreach ($cases as [$pattern, $subject, $expected]) {
+            $this->assertSame($expected, preg_match($compile->invoke(null, $pattern), $subject), $pattern);
+        }
+
+        // And the folded readings' regexes, which compile their globs alike.
+        foreach ([["*/*d*/*d*/caf\u{00e9}/*/*.php", $deep . 'F.php', 1], ["*/*/*/*/\u{00e9}/Zd/*d", "/srv/x/app/\u{00e9}/Zd/" . str_repeat('d/', 5000) . 'x.php', 0], ['*/*d*/*d*/HTTP/*/*.php', '/srv/dd/dd/app/http/' . str_repeat('d/', 5000) . 'F.php', 1]] as [$pattern, $subject, $expected]) {
+            $reading = $folded->invoke(null, $pattern, true);
+            $this->assertIsArray($reading);
+            $regexes = array_filter([$reading[0], $reading[1][0] ?? null]);
+            $this->assertNotSame([], $regexes);
+
+            foreach ($regexes as $regex) {
+                $this->assertSame($expected, preg_match($regex, $subject), $regex);
+            }
+        }
+
+        // A folding segment holding a newline reads any name in the filter,
+        // newline and all, so its piece is not bound earliest; it still
+        // matches.
+        $newline = $folded->invoke(null, "*/a*/caf\u{00e9}\nx/*/y", true);
+        $this->assertIsArray($newline);
+        $this->assertIsArray($newline[1]);
+        $this->assertSame('#^()(?>.*?/()a).*?/()[^/]*/().*/()(?i:y)$#', $newline[1][0]);
+        $this->assertSame(1, preg_match($newline[1][0], "/srv/ab/cafe\u{0301}\nx/a/y"));
+        $this->assertSame(0, preg_match($newline[1][0], "/srv/ab/cafe\u{0301}\nx/a/z"));
+    }
+
+    public function testACaseFoldUnderABaseHoldingTheLiteralCostsWhatItDoesElsewhere(): void
+    {
+        // Only a name below the base folds (foldsOnDisk()). Bound
+        // earliest, '*/HTTP/*.php' lined 'HTTP' up with the 'http' of a
+        // base such as '/srv/http/proj', which never folds, so every file
+        // fell through to the search of every alignment, at a cost growing
+        // with depth squared (#249 review). A name that cannot fold is
+        // passed over, and the alignment is tried again. CPU time, best of
+        // three.
+        $times = [];
+
+        foreach (['/srv/plain/proj', '/srv/http/proj'] as $at) {
+            $base = $this->testDir . $at;
+            $dir = $base . '/app/Http';
+            mkdir($dir, 0777, true);
+
+            if (! is_dir($base . '/app/HTTP')) {
+                $this->markTestSkipped('needs a case-insensitive volume');
+            }
+
+            for ($i = 0; $i < 100; $i++) {
+                for ($j = 0; $j < 5; $j++) {
+                    touch($dir . "/F{$j}.php");
+                }
+
+                $dir .= '/d';
+                mkdir($dir);
+            }
+
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($base)->setPaths(['app'])->setExcludePatterns(['*/HTTP/*.php']);
+            $this->assertSame([], $analyzer->getPhpFilesPublic(), $at);
+            $times[] = $this->walkSeconds($base, ['app'], ['*/HTTP/*.php']);
+        }
+
+        $this->assertLessThan(3 * $times[0] + 0.01, $times[1], sprintf('plain base %.3fs, base holding "http" %.3fs', ...$times));
+    }
+
+    public function testABlankedNameNeverStandsForALiteralOfThePattern(): void
+    {
+        // A name that cannot fold is blanked to NUL bytes only to line the
+        // pattern up again (foldsAt()); a pattern can hold NUL bytes too.
+        // Here the '\0\0\0\0' segment lined up with the base's own blanked
+        // 'http', 'HTTP' with 'Http', and the alignment was trusted (#249
+        // review): every segment is checked against the path as it is.
+        $base = $this->testDir . '/http';
+        mkdir($base . '/Http', 0777, true);
+
+        if (! is_dir($base . '/HTTP')) {
+            $this->markTestSkipped('needs a case-insensitive volume');
+        }
+
+        $nul = str_repeat(chr(0), 4);
+        $path = $base . '/Http/' . $nul . '/http/x.php';
+        $analyzer = new JavaScriptFileAnalyzer();
+        $analyzer->setBasePath($base)->setExcludePatterns(['*/' . $nul . '/HTTP/*']);
+        $this->assertSame([$path], $analyzer->keptJavaScript([$path]));
+
+        // A literal NUL segment still matches where the path holds one.
+        $analyzer = new JavaScriptFileAnalyzer();
+        $analyzer->setBasePath($base)->setExcludePatterns(['*/' . $nul . '/http/*']);
+        $this->assertSame([], $analyzer->keptJavaScript([$path]));
+    }
+
+    public function testSeveralGlobSegmentsStillExcludeADeepPath(): void
+    {
+        // '*/*d*/*d*/café/*/*.php' covers every file below 'app/café/d' as
+        // its pathname: the base holds the two 'd' segments. Compiled as
+        // greedy '.*'s, its regex backtracked super-linearly with depth and
+        // from about 34 levels hit PCRE's limit, so the deeper files were
+        // kept (#273).
+        $base = $this->testDir . '/dd/dd';
+        $dir = $base . "/app/caf\u{00e9}";
+        mkdir($dir, 0777, true);
+        $top = $dir . '/F.php';
+
+        for ($i = 0; $i < 50; $i++) {
+            file_put_contents($dir . '/F.php', "<?php\n");
+            $dir .= '/d';
+            mkdir($dir);
+        }
+
+        $analyzer = new ConcreteFileAnalyzer();
+        $analyzer->setBasePath($base)->setPaths(['app'])->setExcludePatterns(["*/*d*/*d*/caf\u{00e9}/*/*.php"]);
+        $this->assertSame([$top], $analyzer->getPhpFilesPublic());
+    }
+
+    public function testMatchingAnExcludeGrowsLinearlyWithDepth(): void
+    {
+        // One call on a path twice as deep costs about twice as much: it
+        // grew about eightfold, then at 80 levels hit PCRE's limit and the
+        // matching path was kept (#273).
+        $base = $this->testDir . '/proj273';
+        mkdir($base);
+        $analyzer = new JavaScriptFileAnalyzer();
+        $analyzer->setBasePath($base)->setExcludePatterns(["*/*/*/*/\u{00e9}/Zd/*d"]);
+        $tail = static fn (int $depth): string => $base . "/app/\u{00e9}/Zd/" . str_repeat('d/', $depth);
+
+        $this->assertSame([], $analyzer->keptJavaScript([$tail(80) . 'xd', $base . "/app/k/\u{00e9}/Zd/fd"]));
+        $this->assertSame([$tail(80) . 'x.php'], $analyzer->keptJavaScript([$tail(80) . 'x.php']));
+
+        $seconds = fn (int $depth): float => $this->fastestOfThree(static function () use ($analyzer, $tail, $depth): void {
+            for ($i = 0; $i < 50; $i++) {
+                $analyzer->keptJavaScript([$tail($depth) . 'x.php']);
+            }
+        });
+        $shallow = $seconds(16);
+        $deep = $seconds(32);
+        $this->assertLessThan(3.5 * $shallow + 0.002, $deep, sprintf('16 levels %.4fs, 32 levels %.4fs', $shallow, $deep));
+    }
+
+    public function testAFoldBehindAGlobSegmentCostsAboutWhatTheExactMatchDoes(): void
+    {
+        // The NFC '*/z*/café/*.php' against an NFD 'café': the filter's
+        // greedy 'z.*' swallowed 'z/café/d/...', lining 'café' up with the
+        // last 'd', so every file was confirmed through the search of every
+        // alignment, at a cost growing with depth squared (#272). Lined up
+        // by its spellings, 'café' meets 'café'. CPU time, best of three;
+        // the fold is PHP and the exact match one regex, so a coverage
+        // driver slows the one alone: master was 14 and 20 times.
+        $this->requireIntl();
+        $nfd = "cafe\u{0301}";
+        $base = $this->testDir . '/proj272';
+        $dir = $base . '/app/z/' . $nfd;
+        mkdir($dir, 0777, true);
+
+        if (! is_dir($base . "/app/z/caf\u{00e9}")) {
+            $this->markTestSkipped('needs a normalisation-insensitive filesystem (APFS)');
+        }
+
+        for ($i = 0; $i < 100; $i++) {
+            for ($j = 0; $j < 5; $j++) {
+                touch($dir . "/F{$j}.php");
+            }
+
+            $dir .= '/d';
+            mkdir($dir);
+        }
+
+        foreach (["*/z*/caf\u{00e9}/*.php", "*/z*/{$nfd}/*.php"] as $pattern) {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($base)->setPaths(['app'])->setExcludePatterns([$pattern]);
+            $this->assertSame([], $analyzer->getPhpFilesPublic(), $pattern);
+        }
+
+        $exact = $this->walkSeconds($base, ['app'], ["*/z*/{$nfd}/*.php"]);
+        $folded = $this->walkSeconds($base, ['app'], ["*/z*/caf\u{00e9}/*.php"]);
+        $this->assertLessThan(6 * $exact + 0.02, $folded, sprintf('exact %.3fs, NFC %.3fs', $exact, $folded));
+
+        // And 'app/Modules/café' with 1000 files 30 levels below it.
+        $modules = $this->testDir . '/proj272m';
+        $deep = $modules . '/app/Modules/' . $nfd . str_repeat('/sub', 30);
+        mkdir($deep, 0777, true);
+
+        for ($i = 0; $i < 1000; $i++) {
+            touch($deep . "/F{$i}.php");
+        }
+
+        foreach (["*/M*/caf\u{00e9}/*.php", "*/M*/{$nfd}/*.php"] as $pattern) {
+            $analyzer = new ConcreteFileAnalyzer();
+            $analyzer->setBasePath($modules)->setPaths(['app'])->setExcludePatterns([$pattern]);
+            $this->assertSame([], $analyzer->getPhpFilesPublic(), $pattern);
+        }
+
+        $exact = $this->walkSeconds($modules, ['app'], ["*/M*/{$nfd}/*.php"]);
+        $folded = $this->walkSeconds($modules, ['app'], ["*/M*/caf\u{00e9}/*.php"]);
+        $this->assertLessThan(6 * $exact + 0.02, $folded, sprintf('exact %.3fs, NFC %.3fs', $exact, $folded));
     }
 
     public function testAFoldedSegmentStillAppliesToAPathEndingInANewline(): void

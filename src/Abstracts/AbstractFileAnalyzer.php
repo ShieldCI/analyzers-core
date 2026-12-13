@@ -322,7 +322,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * every other pattern with no such segment get none, so they add no
      * per-file work. Computed and cleared with $respelledExcludePatterns.
      *
-     * @var list<array{string|null, array{string, bool, list<list<string>>, list<list<string>>}|null, list<array{string, string|null, string|null, int|null}>, 'path'|'relative'|'base'}>
+     * @var list<array{string|null, array{string, bool, list<list<string>>, list<list<string>>, string}|null, list<array{string, string|null, string|null, int|null}>, 'path'|'relative'|'base'}>
      */
     private array $foldedExcludePatterns = [];
 
@@ -723,11 +723,101 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
 
     /**
      * The anchored regex an exclude pattern is matched by: '*' any run of
-     * characters, '/' included, '?' one character, everything else literal.
+     * characters but a newline, '/' included, '?' one character but a
+     * newline, everything else literal (globBody()).
      */
     private static function compileExcludePattern(string $pattern): string
     {
-        return '#^'.str_replace(['\*', '\?'], ['.*', '.'], preg_quote($pattern, '#')).'$#';
+        return '#^'.self::globBody(self::globUnits($pattern)).'$#';
+    }
+
+    /**
+     * $text as the units globBody() compiles: each '*' as null, each '?'
+     * as '.', and each run of anything else quoted.
+     *
+     * @return list<array{string, bool}|null>
+     */
+    private static function globUnits(string $text): array
+    {
+        $units = [];
+
+        foreach (preg_split('/([*?])/', $text, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY) ?: [] as $part) {
+            $units[] = match ($part) {
+                '*' => null,
+                '?' => ['.', true],
+                default => [preg_quote($part, '#'), true],
+            };
+        }
+
+        return $units;
+    }
+
+    /**
+     * The regex body of a glob given as $units (globUnits()): null for a
+     * '*', which reads any run of characters but a newline, as '.*' does,
+     * and [regex, bindable] for anything else. Every glob regex is built
+     * here, so none backtracks catastrophically (#249, #273).
+     *
+     * A run of '*' means what one does, and is read as one: a run of '.*'
+     * backtracked through every way of sharing the text among them, and
+     * ten of them hit PCRE's backtrack limit on one path. Then each piece
+     * between two '*' is bound to the earliest place it matches after the
+     * piece before, in an atomic group never re-entered: 'A*B*C*Z'
+     * compiles to 'A(?>.*?B)(?>.*?C).*Z', so a match costs about the
+     * subject's length times the pattern's, where greedy '.*'s tried every
+     * placement of every piece and returned false at the limit. Only the
+     * last piece is left to backtrack, so it lines up with the end.
+     *
+     * Where the glob matches, it matches with each such piece at its
+     * earliest place too. A piece of fixed width (literals and '?', ASCII
+     * case folded or not) placed earlier ends earlier, leaving more text
+     * to what follows; the '.*' before it, cut short, holds no newline
+     * the longer one did not; and the text it now leaves to the next '.*'
+     * is text the longer '.*' or the piece itself covered. That holds no
+     * newline either: a piece matching at two overlapping places repeats
+     * with the distance between them, so a newline it matched in that
+     * text it also matched in the stretch the longer '.*' covered, where
+     * there is none. A piece holding a segment read as one whole name
+     * between two '/' - any name but one holding a newline ('[^/\n]*'),
+     * or one of the segment's spellings (foldedPattern()) - ends at the
+     * first '/' after that name's start, so it too ends no later where it
+     * starts earlier, and holds no newline. A unit that is not bindable
+     * ('[^/]*', a name that may hold a newline) leaves its piece to
+     * backtrack as before. The alignment a regex captures (foldsAt()) is
+     * so the earliest, where greedy '.*'s captured the latest.
+     *
+     * @param list<array{string, bool}|null> $units
+     */
+    private static function globBody(array $units): string
+    {
+        $pieces = [[]];
+        $star = false;
+
+        foreach ($units as $unit) {
+            if ($unit === null && ! $star) {
+                $pieces[] = [];
+            } elseif ($unit !== null) {
+                $pieces[count($pieces) - 1][] = $unit;
+            }
+
+            $star = $unit === null;
+        }
+
+        $last = count($pieces) - 1;
+        $body = '';
+
+        foreach ($pieces as $i => $piece) {
+            $regex = implode('', array_column($piece, 0));
+
+            $body .= match (true) {
+                $i === 0 => $regex,
+                $i === $last => '.*'.$regex,
+                ! in_array(false, array_column($piece, 1), true) => '(?>.*?'.$regex.')',
+                default => '.*?'.$regex,
+            };
+        }
+
+        return $body;
     }
 
     /**
@@ -1209,17 +1299,25 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * alignments multiply with the names it could span. Such a pattern
      * also gets its normal reading (matchesExcludePattern()), as [a filter
      * matched against a path as it is: the case-insensitive regex with
-     * each segment captured and each such segment read as any one name,
-     * so no path is normalised to be turned away and its literals still
-     * have to be there; whether such a segment holds a character that is
-     * in NFC an ASCII one (KELVIN SIGN, GREEK QUESTION MARK), which an
-     * ASCII path can then match; for each such segment the byte strings
-     * one of which a path must hold for a name of it to read as that
-     * segment - the segment as written, in NFC and in NFD, each found with
-     * its ASCII case folded (holdsEvery()); and each other folding literal,
-     * which a path must hold the same way for either regex to match].
+     * each segment's start marked by an empty group and each such segment
+     * read as any one name, so no path is normalised to be turned away and
+     * its literals still have to be there; whether such a segment holds a
+     * character that is in NFC an ASCII one (KELVIN SIGN, GREEK QUESTION
+     * MARK), which an ASCII path can then match; for each such segment the
+     * byte strings one of which a path must hold for a name of it to read
+     * as that segment - the segment as written, in NFC and in NFD, each
+     * found with its ASCII case folded (holdsEvery()); each other folding
+     * literal, which a path must hold the same way for either regex to
+     * match; and the aligner, the filter with each such segment read as
+     * one of those byte strings instead of any name, which foldsAt() lines
+     * the pattern up by (#272): under a base such as '/srv/zone/T',
+     * '*' + '/z*' + '/café/*.php' bound earliest puts 'z*' on 'zone' and
+     * the filter's any-name segment on 'T', never on 'café'].
      *
-     * The regexes are only filters; foldsOnDisk() decides from the
+     * Every regex compiles its globs through globBody(), so none
+     * backtracks catastrophically (#273) and each lines a piece between
+     * two '*' up with its earliest place. The regexes are only filters;
+     * foldsOnDisk() decides from the
      * segments, each as [its anchored regex, the literal as written where
      * it folds, its NFC where it folds normalisation, how many names it
      * can span: 1 for a literal, one more per '?' for a segment with no
@@ -1230,14 +1328,14 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * 'app/Http/*.PHP', '?pp/HTT?/*', '*' + '/é*' and 'café/*' get none
      * and add no per-file work.
      *
-     * @return array{string|null, array{string, bool, list<list<string>>, list<list<string>>}|null, list<array{string, string|null, string|null, int|null}>}|null
+     * @return array{string|null, array{string, bool, list<list<string>>, list<list<string>>, string}|null, list<array{string, string|null, string|null, int|null}>}|null
      */
     private static function foldedPattern(string $pattern, ?bool $intl = null): ?array
     {
         $intl ??= class_exists(\Normalizer::class);
-        $glob = static fn (string $text): string => str_replace(['\*', '\?'], ['.*', '.'], preg_quote($text, '#'));
-        $cased = '';
-        $filter = '';
+        $cased = [];
+        $filter = [];
+        $aligner = [];
         $segments = [];
         $wildcard = false;
         $folds = [];
@@ -1246,20 +1344,35 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $parts = explode('/', $pattern);
 
         foreach ($parts as $i => $segment) {
-            $separator = $i > 0 ? '/' : '';
+            $separator = $i > 0 ? [['/', true]] : [];
             $globbed = strpbrk($segment, '*?') !== false;
             $wildcard = $wildcard || $globbed;
             $whole = $wildcard && ! $globbed;
             $lettered = $whole && preg_match('/[A-Za-z]/', $segment) === 1;
             $forms = $whole && $intl && preg_match('/[\x80-\xff]/', $segment) === 1 && preg_match('//u', $segment) === 1;
-            $cased .= $separator.($lettered ? '((?i:'.preg_quote($segment, '#').'))' : $glob($segment));
-            $filter .= $separator.'('.match (true) {
-                $forms => '[^/]*',
-                $lettered => '(?i:'.preg_quote($segment, '#').')',
-                default => $glob($segment),
-            }.')';
+            $last = $i === count($parts) - 1;
+            $spellings = $forms ? array_values(array_unique([$segment, self::nfc($segment), (string) \Normalizer::normalize($segment, \Normalizer::FORM_D)])) : [];
+            $cased = [...$cased, ...$separator, ['()', true], ...($lettered ? [['(?i:'.preg_quote($segment, '#').')', true]] : self::globUnits($segment))];
+            // Each segment of every regex starts with an empty group, which
+            // foldsAt() reads its place from: a group around a segment
+            // holding a '*' would straddle the atomic groups globBody()
+            // binds its pieces in. In the filter a
+            // segment that folds normalisation is any one name: any run of
+            // bytes but '/' and a newline, as a name holding a newline
+            // reads as none of its spellings unless the segment holds one
+            // too, and then the name cannot be bound earliest (globBody()).
+            // In the aligner it is one of its spellings, ASCII case folded.
+            // The last segment's name keeps a trailing newline, which its
+            // '$' reads.
+            $bindable = $last || ! str_contains($segment, "\n");
+            $own = $lettered ? [['(?i:'.preg_quote($segment, '#').')', true]] : self::globUnits($segment);
+            $filter = [...$filter, ...$separator, ['()', true], ...($forms ? [[$bindable && ! $last ? '[^/\n]*' : '[^/]*', $bindable]] : $own)];
+            $aligner = [...$aligner, ...$separator, ['()', true], ...($forms ? [[
+                '(?i:'.implode('|', array_map(static fn (string $spelling): string => preg_quote($spelling, '#'), $spellings)).')'.($last ? '\n?' : ''),
+                $bindable,
+            ]] : $own)];
             $segments[] = [
-                '#^'.$glob($segment).'$#'.($i < count($parts) - 1 ? 'D' : ''),
+                '#^'.self::globBody(self::globUnits($segment)).'$#'.($last ? '' : 'D'),
                 $lettered || $forms ? $segment : null,
                 $forms ? self::nfc($segment) : null,
                 match (true) {
@@ -1275,15 +1388,15 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             $folds += array_filter(['cased' => $lettered, 'forms' => $forms, 'ascii' => $ascii]);
 
             if ($forms) {
-                $needles[] = array_values(array_unique([$segment, self::nfc($segment), (string) \Normalizer::normalize($segment, \Normalizer::FORM_D)]));
+                $needles[] = $spellings;
             } elseif ($lettered) {
                 $letters[] = [$segment];
             }
         }
 
         return $folds === [] ? null : [
-            isset($folds['cased']) ? '#^'.$cased.'$#' : null,
-            isset($folds['forms']) ? ['#^'.$filter.'$#', isset($folds['ascii']), $needles, $letters] : null,
+            isset($folds['cased']) ? '#^'.self::globBody($cased).'$#' : null,
+            isset($folds['forms']) ? ['#^'.self::globBody($filter).'$#', isset($folds['ascii']), $needles, $letters, '#^'.self::globBody($aligner).'$#'] : null,
             $segments,
         ];
     }
@@ -3771,12 +3884,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
 
             // The first segment compiled as written, which is all
             // dotBaseSubjects() reads.
-            foreach ($against === 'path' ? $asWritten($cased ?? $segments[0][0]) : $subjects[$against] as $subject) {
+            foreach ($against === 'path' ? $asWritten($segments[0][0]) : $subjects[$against] as $subject) {
                 // One regex per subject: the normal reading's filter, which
                 // matches wherever the case-insensitive one does, where a
                 // name may fold its normal form; else that one. A regex
-                // that fails (preg_match() false: the backtrack limit) is
-                // no answer, so the path is judged in full.
+                // that fails (preg_match() false: the backtrack limit, which
+                // only a filter piece left to backtrack can reach, globBody())
+                // is no answer, so the path is judged in full.
                 // The filter reads a segment that folds normalisation as any
                 // name, so it is used only for a path holding a spelling of
                 // each (holdsEvery()); any other can only match as the
@@ -3894,7 +4008,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * overridden.
      *
      * @param list<array{string, string|null, string|null, int|null}> $segments
-     * @param array{string, bool, list<list<string>>, list<list<string>>}|null $normal
+     * @param array{string, bool, list<list<string>>, list<list<string>>, string}|null $normal
      */
     private function foldsOnDisk(string $path, string $subject, array $segments, ?string $cased = null, ?array $normal = null): bool
     {
@@ -3916,15 +4030,21 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * foldsOnDisk() for $subject at $at in $path.
      *
      * Every alignment is tried, not only the one a regex picked (#190):
-     * the greedy '*' lined '*' + '/HTTP/*' up with the last 'http' of
+     * a greedy '*' lined '*' + '/HTTP/*' up with the last 'http' of
      * 'app/Http/cs/http/X.php', which a case-sensitive volume linked in at
      * 'cs' keeps apart from 'HTTP', and never asked about 'Http', which the
-     * volume holding 'app' folds it to. First mayFold() turns away a
-     * subject no name of which can still fold. Then the alignment the
-     * case-insensitive regex ($cased) picks is tried, as before #190, and
-     * the one the normal reading's filter ($normal) picks, each of its
-     * segments captured; on a volume that folds, one of them is almost
-     * always the one. Only where both fail is every alignment
+     * volume holding 'app' folds it to; bound earliest (globBody()), it
+     * misses the same way on 'app/http/cs/Http/X.php'. First foldableNames()
+     * turns away a subject no name of which can still fold. Then the
+     * alignment the case-insensitive regex ($cased) picks is tried, as
+     * before #190, and the one the normal reading's aligner ($normal[4])
+     * picks, each read from the empty groups that start the segments and
+     * every segment checked against $subject itself; each
+     * puts a folding segment on the earliest name spelling it. Where both
+     * fail, both are tried again with every name that cannot fold blanked,
+     * so that earliest name is one below the base and not yet refused (#249
+     * review). On a volume that folds, one of them is almost always the
+     * one (#272). Only where all fail is every alignment
      * searched, and not enumerated: $known says, for each pattern segment
      * and subject segment, whether the pattern from the one matches the
      * subject from the other, filled from the end. A segment that spans a
@@ -3941,7 +4061,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * so no probe's warning reaches the host's handler.
      *
      * @param list<array{string, string|null, string|null, int|null}> $segments
-     * @param array{string, bool, list<list<string>>, list<list<string>>}|null $normal
+     * @param array{string, bool, list<list<string>>, list<list<string>>, string}|null $normal
      */
     private function foldsAt(string $path, string $subject, int $at, array $segments, ?string $cased, ?array $normal, string $root): bool
     {
@@ -3955,36 +4075,61 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $names = count($starts);
         $starts[] = strlen($subject) + 1;
 
-        if (! $this->mayFold($path, $subject, $segments, $starts, $root, $at)) {
+        if (! in_array(true, $this->foldableNames($path, $subject, $segments, $starts, $root, $at, false), true)) {
             return false;
         }
 
-        // '*' compiles to '.*', which stops at a newline.
-        $newline = str_contains($subject, "\n");
+        // The subject with each name that cannot fold (foldableNames())
+        // blanked to NUL bytes, which '*' and '?' still read: lined up in
+        // it, a folding segment passes over the base's own 'http' in
+        // '/srv/http/proj', and a name already refused, for a later one
+        // (#249 review). Its offsets are the subject's, and it only picks
+        // an alignment, checked against the subject itself. Built only
+        // where the subject's own alignments fail.
+        $blank = function () use ($path, $subject, $segments, $starts, $root, $at, $names): string {
+            $blanked = $subject;
 
-        return $this->fenced(function () use ($segments, $subject, $starts, $names, $newline, $path, $root, $at, $cased, $normal): bool {
-            if ($cased !== null && preg_match($cased, $subject, $match, PREG_OFFSET_CAPTURE) === 1) {
-                $lettered = array_values(array_filter($segments, static fn (array $segment): bool => $segment[1] !== null && preg_match('/[A-Za-z]/', $segment[1]) === 1));
-                $aligned = true;
+            foreach ($this->foldableNames($path, $subject, $segments, $starts, $root, $at) as $j => $can) {
+                $length = $starts[$j + 1] - 1 - $starts[$j];
+                $length -= $j === $names - 1 && str_ends_with($subject, "\n") ? 1 : 0;
 
-                foreach ($lettered as $g => $segment) {
-                    $aligned = $aligned && $this->segmentFolds($segment, $match[$g + 1][0], $at + $match[$g + 1][1], $path, $root);
-                }
-
-                if ($aligned) {
-                    return true;
+                if ($can === false) {
+                    $blanked = substr_replace($blanked, str_repeat("\0", $length), $starts[$j], $length);
                 }
             }
 
-            if ($normal !== null && preg_match($normal[0], $subject, $match, PREG_OFFSET_CAPTURE) === 1) {
-                $aligned = true;
+            return $blanked;
+        };
 
-                foreach ($segments as $g => $segment) {
-                    $aligned = $aligned && $this->segmentFolds($segment, $match[$g + 1][0], $at + $match[$g + 1][1], $path, $root);
-                }
+        // '*' reads as '.*' does (globBody()), stopping at a newline.
+        $newline = str_contains($subject, "\n");
 
-                if ($aligned) {
-                    return true;
+        return $this->fenced(function () use ($segments, $subject, $blank, $starts, $names, $newline, $path, $root, $at, $cased, $normal): bool {
+            // Each regex marks where every segment starts with an empty
+            // group; a segment ends a '/' before the next one starts, the
+            // last at the end, a trailing newline its '$' read included.
+            // Every segment is then checked against the subject itself, so
+            // a blanked name never stands for a literal, a NUL byte one
+            // included (#249 review).
+            foreach ([false, true] as $blanked) {
+                $read = $blanked ? $blank() : $subject;
+
+                foreach ([$cased, $normal === null ? null : $normal[4]] as $regex) {
+                    if ($regex === null || preg_match($regex, $read, $match, PREG_OFFSET_CAPTURE) !== 1) {
+                        continue;
+                    }
+
+                    $aligned = true;
+
+                    foreach ($segments as $g => $segment) {
+                        $from = $match[$g + 1][1];
+                        $to = isset($match[$g + 2]) ? $match[$g + 2][1] - 1 : strlen($subject);
+                        $aligned = $aligned && $this->segmentFolds($segment, substr($subject, $from, $to - $from), $at + $from, $path, $root);
+                    }
+
+                    if ($aligned) {
+                        return true;
+                    }
                 }
             }
 
@@ -4018,19 +4163,24 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     }
 
     /**
-     * Whether some name of $subject, at $starts, could still fold to what
-     * $segments spell (foldsAt()): a name below the base ($root) that one
-     * of the folding literals spells otherwise but for ASCII case, or,
-     * where it folds normalisation, for case and normal form, and that no
-     * earlier probe already found to be another name ($foldedNames).
-     * Where the volume keeps 'HTTP' and 'http', or the two forms of
-     * 'Café', apart, every file below them then costs a string comparison
-     * per name rather than a search of every alignment (#190).
+     * For each name of $subject, at $starts, whether it could still fold
+     * to what $segments spell (foldsAt()): null for a name none of the
+     * folding literals spells otherwise but for ASCII case, or, where it
+     * folds normalisation, for case and normal form; true for such a name
+     * below the base ($root) that no earlier probe already found to be
+     * another name ($foldedNames); false for any other such name, one of
+     * the base's own or one refused. Where no name is true, and the
+     * volume keeps 'HTTP' and 'http', or the two forms of 'Café', apart,
+     * every file below them costs a string comparison per name rather
+     * than a search of every alignment (#190); a false name is passed over
+     * when the pattern is lined up again (#249 review). Not $whole, the
+     * list stops at the first true name.
      *
      * @param list<array{string, string|null, string|null, int|null}> $segments
      * @param list<int> $starts
+     * @return list<bool|null>
      */
-    private function mayFold(string $path, string $subject, array $segments, array $starts, string $root, int $at): bool
+    private function foldableNames(string $path, string $subject, array $segments, array $starts, string $root, int $at, bool $whole = true): array
     {
         $literals = [];
 
@@ -4040,31 +4190,36 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             }
         }
 
+        $foldable = [];
+
         foreach (explode('/', $subject) as $j => $name) {
             $offset = $at + $starts[$j];
-
-            if ($offset <= strlen($root)) {
-                continue;
-            }
-
-            $refused = fn (string $typed): bool => ($this->foldedNames[rtrim(self::withSlashesFolded(substr($path, 0, $offset - 1)), '/').'/'][$typed.'/'.$name] ?? true) === false;
+            $below = $offset > strlen($root);
+            $refused = fn (string $typed): bool => ! $below || ($this->foldedNames[rtrim(self::withSlashesFolded(substr($path, 0, $offset - 1)), '/').'/'][$typed.'/'.$name] ?? true) === false;
 
             // The last name is also read without a trailing newline, as
             // segmentFolds() reads it, the literal then typed with it.
             $bare = $j === count($starts) - 2 && str_ends_with($name, "\n") ? substr($name, 0, -1) : $name;
+            $can = null;
 
             foreach ($literals as $literal => $nfc) {
                 foreach (array_unique([$name, $bare]) as $read) {
                     $alike = strcasecmp($literal, $read) === 0 || ($nfc !== null && strcasecmp($nfc, self::nfc($read)) === 0);
 
-                    if ($literal !== $read && $alike && ! $refused($literal.substr($name, strlen($read)))) {
-                        return true;
+                    if ($literal !== $read && $alike) {
+                        $can = $can === true || ! $refused($literal.substr($name, strlen($read)));
                     }
                 }
             }
+
+            $foldable[] = $can;
+
+            if ($can === true && ! $whole) {
+                break;
+            }
         }
 
-        return false;
+        return $foldable;
     }
 
     /**
@@ -4072,9 +4227,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * in foldsAt(), starting at $offset in $path, is what $segment names
      * ([regex, literal, its NFC, span], foldedPattern()): matched as
      * written, or else, for a folding literal, spelled as the pattern
-     * spells it and confirmed on disk. A regex that fails here (the
-     * backtrack limit, on one run) is taken for no match: that can only
-     * miss.
+     * spells it and confirmed on disk. The regex is one segment's glob
+     * compiled by globBody(), which never reaches the backtrack limit.
      *
      * A folding literal spells it as written, where the two differ only in
      * ASCII case (#133; strcasecmp(), which no locale changes) or, where
@@ -4571,11 +4725,12 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      *   its '/', the base included, and needs at least one character
      *   there, which the './' gives it as an absolute base's pathname
      *   does and the rooted '/' does not. It is read from the compiled
-     *   regex - a '*' wildcard compiles to '.*' and a '?' to '.', while a
-     *   literal '.' or '*' is escaped - so the folded readings, which
-     *   compile their first segment the same way, are read alike. '.*',
-     *   '?' + '/*', '?app/*' and '?R.php' have a literal or no '*' there,
-     *   and keep meeting only the path below the base.
+     *   regex (globBody()) - a '*' wildcard compiles to '.*', '.*?' or an
+     *   atomic group's '(?>.*?' and its ')', and a '?' to '.', while a
+     *   literal '.', '*', '?', '(', ')' or '>' is escaped - so the folded
+     *   readings, which compile their first segment the same way, are read
+     *   alike. '.*', '?' + '/*', '?app/*' and '?R.php' have a literal or no
+     *   '*' there, and keep meeting only the path below the base.
      *
      * Both are tails of $path, so foldsOnDisk() can place a match in either.
      *
@@ -4584,8 +4739,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     private static function dotBaseSubjects(string $regex, string $path, string $below): array
     {
         return [
-            ...(str_starts_with($regex, '#^.*') ? ['/'.$below] : []),
-            ...(preg_match('~^#\^[.*]*\*[.*]*(?:/|\$#)~', $regex) === 1 ? [$path] : []),
+            ...(preg_match('~^#\^(?:\(\?>)?\.\*~', $regex) === 1 ? ['/'.$below] : []),
+            ...(preg_match('~^#\^[.*?()>]*\*[.*?()>]*(?:/|\$#)~', $regex) === 1 ? [$path] : []),
         ];
     }
 
