@@ -44,7 +44,8 @@ use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
  *
  * Separate from ConfigFileHelper by subject, not by accident: that class answers path, line and
  * text questions and touches no AST, and this one only ever reads one. Keeping the split means
- * ConfigFileHelper imports no php-parser at all.
+ * ConfigFileHelper imports no php-parser at all: where its text scan needs to know which array
+ * the file returns, it asks returnedArrayLinesInCode() for plain line numbers.
  */
 final class ConfigFileParser
 {
@@ -188,6 +189,26 @@ final class ConfigFileParser
     }
 
     /**
+     * First and last line of the array literal this code returns, by returnedArray()'s
+     * reading, or null when there is not one to read.
+     *
+     * Reads code the caller already holds rather than a path, so nothing is read twice and
+     * nothing goes into the parser's per-path AST cache. Null covers the same three
+     * situations as returnedArray(); a parse failure is on the parser's failure log.
+     *
+     * @internal For ConfigFileHelper, whose text scan prefers a key inside these lines over
+     *           one in code above the return. Not part of the public API.
+     *
+     * @return array{int, int}|null
+     */
+    public function returnedArrayLinesInCode(string $code): ?array
+    {
+        $array = self::returnedArrayIn($this->parser->parseCode($code));
+
+        return $array instanceof Array_ ? [$array->getStartLine(), $array->getEndLine()] : null;
+    }
+
+    /**
      * The array literal a config file returns, or null when there is not one to read.
      *
      * Read in two stages, both confined to the file's own scope. A return inside a closure,
@@ -223,8 +244,16 @@ final class ConfigFileParser
      */
     private function returnedArray(string $filePath): ?Array_
     {
-        $ast = $this->parser->parseFile($filePath);
+        return self::returnedArrayIn($this->parser->parseFile($filePath));
+    }
 
+    /**
+     * returnedArray() over a tree already parsed.
+     *
+     * @param  array<Node>  $ast
+     */
+    private static function returnedArrayIn(array $ast): ?Array_
+    {
         /** @var \SplObjectStorage<Node\Stmt, int> $escapes */
         $escapes = new \SplObjectStorage();
         $returnNode = self::pathEnd($ast, $escapes);

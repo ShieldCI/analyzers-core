@@ -1062,4 +1062,506 @@ PHP;
             $this->removeOpenBasedirFixture($root);
         }
     }
+
+    // =========================================================================
+    // The array the file returns is preferred over code above it
+    // =========================================================================
+
+    public function test_find_key_line_reads_the_returned_array_not_a_closure_above_it(): void
+    {
+        $configFile = $this->tempDir.'/config/octane.php';
+        file_put_contents($configFile, "<?php\n\$fallback = function () {\n    return ['server' => 'octane'];\n};\n\nreturn [\n    'server' => 'swoole',\n];\n");
+
+        $this->assertSame(7, ConfigFileHelper::findKeyLine($configFile, 'server'));
+    }
+
+    /**
+     * Code above the file's own return that holds an array of the same shape. None of it is
+     * the config the file returns.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function codeAboveTheReturn(): array
+    {
+        $array = "[\n    'stores' => [\n        'redis' => [\n            'driver' => 'octane',\n        ],\n    ],\n]";
+        $indented = static fn (int $by): string => str_replace("\n", "\n".str_repeat(' ', $by), $array);
+
+        return [
+            'a closure' => ["\$fallback = function () {\n    return ".$indented(4).";\n};"],
+            'a named function' => ["function fallback(): array\n{\n    return ".$indented(4).";\n}"],
+            'a class method' => ["class Fallback\n{\n    public function get(): array\n    {\n        return ".$indented(8).";\n    }\n}"],
+            'an arrow function' => ["\$fallback = fn () => ".$array.';'],
+            'a variable' => ['$fallback = '.$array.';'],
+        ];
+    }
+
+    private function writeConfigWithCodeAbove(string $above): string
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\n\n".$above."\n\nreturn [\n    'stores' => [\n        'redis' => [\n            'driver' => 'swoole',\n        ],\n    ],\n];\n");
+
+        return $configFile;
+    }
+
+    private function lineContaining(string $file, string $needle): int
+    {
+        $lines = file($file, FILE_IGNORE_NEW_LINES);
+        $this->assertIsArray($lines);
+
+        foreach ($lines as $index => $line) {
+            if (str_contains($line, $needle)) {
+                return $index + 1;
+            }
+        }
+
+        $this->fail("No line contains {$needle}");
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('codeAboveTheReturn')]
+    public function test_find_key_line_prefers_the_returned_array(string $above): void
+    {
+        $configFile = $this->writeConfigWithCodeAbove($above);
+
+        $this->assertSame($this->lineContaining($configFile, "'swoole'"), ConfigFileHelper::findKeyLine($configFile, 'driver'));
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('codeAboveTheReturn')]
+    public function test_find_key_line_with_a_parent_prefers_the_returned_array(string $above): void
+    {
+        $configFile = $this->writeConfigWithCodeAbove($above);
+
+        $this->assertSame($this->lineContaining($configFile, "'swoole'"), ConfigFileHelper::findKeyLine($configFile, 'driver', 'stores'));
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('codeAboveTheReturn')]
+    public function test_locate_config_key_prefers_the_returned_array(string $above): void
+    {
+        $configFile = $this->writeConfigWithCodeAbove($above);
+
+        $this->assertSame(
+            $this->lineContaining($configFile, "'swoole'"),
+            ConfigFileHelper::locateConfigKey($this->tempDir, 'cache', 'driver', 'stores')?->line
+        );
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('codeAboveTheReturn')]
+    public function test_find_nested_key_line_prefers_the_returned_array(string $above): void
+    {
+        $configFile = $this->writeConfigWithCodeAbove($above);
+
+        $this->assertSame(
+            $this->lineContaining($configFile, "'swoole'"),
+            ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis')
+        );
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('codeAboveTheReturn')]
+    public function test_locate_nested_config_key_prefers_the_returned_array(string $above): void
+    {
+        $configFile = $this->writeConfigWithCodeAbove($above);
+
+        $this->assertSame(
+            $this->lineContaining($configFile, "'swoole'"),
+            ConfigFileHelper::locateNestedConfigKey($this->tempDir, 'cache', 'stores', 'driver', 'redis')?->line
+        );
+    }
+
+    /**
+     * A nested item the returned array lacks still falls back to the parent's line in that
+     * array, not to a parent of the same name in code above it.
+     */
+    public function test_find_nested_key_line_falls_back_to_the_parent_in_the_returned_array(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\n\n\$fallback = [\n    'stores' => [],\n];\n\nreturn [\n    'stores' => [\n        'file' => [],\n    ],\n];\n");
+
+        $this->assertSame(8, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * A key the returned array only reaches through a variable is not in its lines, so the
+     * whole file is read and the variable's array answers, as before.
+     */
+    public function test_a_key_the_returned_array_reaches_through_a_variable_is_still_located(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\n\n\$redis = ['driver' => 'redis'];\n\nreturn [\n    'stores' => [\n        'redis' => \$redis,\n    ],\n];\n");
+
+        $this->assertSame(3, ConfigFileHelper::findKeyLine($configFile, 'driver'));
+        $this->assertSame(3, ConfigFileHelper::locateConfigKey($this->tempDir, 'cache', 'driver')?->line);
+        $this->assertSame(6, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    public function test_a_file_that_does_not_parse_is_read_whole_as_before(): void
+    {
+        $configFile = $this->tempDir.'/config/octane.php';
+        file_put_contents($configFile, "<?php\n\$fallback = function () {\n    return ['server' => 'octane'];\n};\n\nreturn [\n    'server' => \n];\n");
+
+        $this->assertSame(3, ConfigFileHelper::findKeyLine($configFile, 'server'));
+    }
+
+    public function test_a_file_without_an_array_return_is_read_whole_as_before(): void
+    {
+        $configFile = $this->tempDir.'/config/octane.php';
+        file_put_contents($configFile, "<?php\n\n\$config = [\n    'server' => 'swoole',\n];\n\nreturn \$config;\n");
+
+        $this->assertSame(4, ConfigFileHelper::findKeyLine($configFile, 'server'));
+    }
+
+    // =========================================================================
+    // A key-like string inside a value is not a key
+    // =========================================================================
+
+    public function test_find_key_line_skips_a_key_written_inside_a_quoted_value(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\nreturn [\n    'help' => \"set 'default' => 'redis' to enable\",\n    'default' => 'file',\n];\n");
+
+        $this->assertSame(4, ConfigFileHelper::findKeyLine($configFile, 'default'));
+    }
+
+    public function test_find_key_line_skips_a_key_written_inside_a_single_quoted_value(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\nreturn [\n    'help' => 'set \"default\" => redis to enable',\n    'default' => 'file',\n];\n");
+
+        $this->assertSame(4, ConfigFileHelper::findKeyLine($configFile, 'default'));
+    }
+
+    public function test_find_key_line_skips_a_key_written_inside_an_interpolated_value(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\nreturn [\n    'help' => \"set 'default' => '{\$store}' to enable\",\n    'default' => 'file',\n];\n");
+
+        $this->assertSame(4, ConfigFileHelper::findKeyLine($configFile, 'default'));
+    }
+
+    public function test_find_key_line_skips_a_key_written_inside_a_nowdoc_value(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\nreturn [\n    'help' => <<<'TXT'\n    'default' => 'redis'\n    TXT,\n    'default' => 'file',\n];\n");
+
+        $this->assertSame(6, ConfigFileHelper::findKeyLine($configFile, 'default'));
+    }
+
+    public function test_find_key_line_skips_a_key_written_inside_a_heredoc_value(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\nreturn [\n    'help' => <<<TXT\n    'default' => 'redis'\n    TXT,\n    'default' => 'file',\n];\n");
+
+        $this->assertSame(6, ConfigFileHelper::findKeyLine($configFile, 'default'));
+    }
+
+    public function test_find_nested_key_line_skips_an_item_written_inside_a_value(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\n\nreturn [\n    'stores' => [\n        'note' => \"add 'redis' => [ 'driver' => 'redis' ] here\",\n        'redis' => [\n            'driver' => 'phpredis',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(7, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * Only a value is blanked: a key keeps its text when a comment sits before its arrow,
+     * and its name in comments or values does not move the answer.
+     */
+    public function test_keys_are_still_found_beside_values_and_comments_that_name_them(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, <<<'PHP'
+            <?php
+
+            return [
+                // 'default' => 'redis',
+                'note' => 'default',
+                'default' /* the store */ => 'file',
+                'stores' => [
+                    'redis' => [
+                        'driver' => 'redis',
+                    ],
+                ],
+            ];
+            PHP);
+
+        $this->assertSame(6, ConfigFileHelper::findKeyLine($configFile, 'default'));
+        $this->assertSame(9, ConfigFileHelper::findKeyLine($configFile, 'driver', 'stores'));
+        $this->assertSame(9, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    // =========================================================================
+    // A top-level key ends the parent scope before anything on its line is read
+    // =========================================================================
+
+    public function test_a_top_level_key_ends_the_parent_scope_before_its_own_line_is_searched(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\n\nreturn [\n    'stores' => ['file' => []],\n    'queue' => ['connection' => 'redis'],\n];\n");
+
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+        $location = ConfigFileHelper::locateConfigKey($this->tempDir, 'cache', 'connection', 'stores');
+        $this->assertNotNull($location);
+        $this->assertNull($location->line);
+    }
+
+    /**
+     * In a file indented by two spaces, a child of the parent sits at column 4. It is deeper
+     * than the parent, so the target on its line is still found.
+     */
+    public function test_a_child_line_of_a_shallow_indented_parent_is_still_searched(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\n\nreturn [\n  'stores' => [\n    'redis' => ['connection' => 'cache'],\n  ],\n  'queue' => ['connection' => 'redis'],\n];\n");
+
+        $this->assertSame(5, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+    }
+
+    /**
+     * A parent written on the `return [` line sits at column 0, so its siblings at column 4
+     * are deeper than it. Such a sibling still ends the scope once its own line is searched.
+     */
+    public function test_a_sibling_deeper_than_its_parent_still_ends_the_parent_scope(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\n\nreturn ['stores' => [\n        'file' => [],\n    ],\n    'queue' => [\n        'connection' => 'redis',\n    ],\n];\n");
+
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+    }
+
+    // =========================================================================
+    // Review round 1
+    // =========================================================================
+
+    private function writeConfig(string $contents): string
+    {
+        $configFile = $this->tempDir.'/config/fixture.php';
+        file_put_contents($configFile, $contents);
+
+        return $configFile;
+    }
+
+    /**
+     * A blanked multi-line value keeps its closing quote, so its last line does not start
+     * with the `]` after it and read as the item closing.
+     */
+    public function test_a_blanked_multi_line_value_does_not_close_the_nested_item(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'connections' => [\n        'redis' => [\n            'cert' => implode(PHP_EOL, ['-----BEGIN\nabc\n-----END-----']),\n            'driver' => 'redis',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(8, ConfigFileHelper::findNestedKeyLine($configFile, 'connections', 'driver', 'redis'));
+    }
+
+    /**
+     * A parent written flush left has its children at its own column. They are inside its
+     * brackets, so the scope runs on through them.
+     */
+    public function test_a_flush_left_parent_scope_holds_its_children(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n'stores' => [\n'file' => ['driver' => 'file'],\n],\n];\n");
+
+        $this->assertSame(4, ConfigFileHelper::findKeyLine($configFile, 'driver', 'stores'));
+    }
+
+    /**
+     * A file that does not parse is read as before: an unbalanced quote does not turn every
+     * key after it into a blanked value.
+     */
+    public function test_keys_after_an_unbalanced_quote_are_still_found(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'name' => 'foo,\n    'default' => 'file',\n    'other' => 'x',\n];\n");
+
+        $this->assertSame(5, ConfigFileHelper::findKeyLine($configFile, 'other'));
+    }
+
+    /**
+     * In a file that does not parse, the parent scope still ends at a top-level key.
+     */
+    public function test_a_parent_scope_in_a_file_that_does_not_parse_ends_at_a_top_level_key(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        'file' => 'foo,\n    ],\n    'queue' => [\n        'connection' => 'redis',\n    ],\n    'host' => 'x',\n];\n");
+
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'missing', 'stores'));
+    }
+
+    /**
+     * PHP counts a lone carriage return as a line break, the line scan only "\n", so the
+     * returned array's lines cannot be lined up with the scan's and are not used.
+     */
+    public function test_a_lone_carriage_return_does_not_shift_the_returned_array(): void
+    {
+        $configFile = $this->writeConfig("<?php\n// a\r// b\r// c\rreturn [\n    'server' => 's',\n    'nested' => [\n        'server' => 'n',\n    ],\n];\n");
+
+        $this->assertSame(3, ConfigFileHelper::findKeyLine($configFile, 'server'));
+    }
+
+    /**
+     * The returned array decides the whole answer when it holds the parent: an item it lacks
+     * answers its parent's line there, not the item in code above the return.
+     */
+    public function test_the_parent_in_the_returned_array_beats_the_item_in_code_above(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\$f = fn () => ['stores' => [\n    'redis' => ['driver' => 'a'],\n]];\nreturn [\n    'stores' => [\n        'file' => ['driver' => 'file'],\n    ],\n];\n");
+
+        $this->assertSame(6, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * Once the parent's brackets close, its scope is over, also when the next key follows a
+     * block comment that closes on its line and so is indented past column 4 as written.
+     */
+    public function test_a_top_level_key_after_a_multi_line_comment_close_ends_the_parent_scope(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\nreturn [\n    'stores' => [\n        'file' => [],\n    ],\n    /*\n     * moved */ 'queue' => ['connection' => 'redis'],\n];\n");
+
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+    }
+
+    /**
+     * A parent whose value opens no bracket has no brackets to follow, so its scope ends at
+     * the next top-level key, before anything on that key's line is read.
+     */
+    public function test_a_parent_without_an_array_ends_at_the_next_top_level_key(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\nreturn [\n    'stores' => \$stores,\n    'queue' => ['connection' => 'redis'],\n];\n");
+
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+    }
+
+    /**
+     * A parent whose array opens on the line after its key is followed into that array.
+     */
+    public function test_a_parent_whose_bracket_opens_on_the_next_line_is_followed(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\nreturn [\n    'stores' =>\n        [\n            'connection' => 'cache',\n        ],\n    'queue' => ['connection' => 'redis'],\n];\n");
+
+        $this->assertSame(6, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+    }
+
+    /**
+     * Repeated lookups in one file give the same answers as the first, and a changed file
+     * is read afresh.
+     */
+    public function test_repeated_lookups_follow_the_file_contents(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\$f = ['server' => 'a'];\nreturn [\n    'server' => 'b',\n];\n");
+
+        $this->assertSame(4, ConfigFileHelper::findKeyLine($configFile, 'server'));
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'absent'));
+        $this->assertSame(4, ConfigFileHelper::findKeyLine($configFile, 'server'));
+
+        file_put_contents($configFile, "<?php\n\$f = ['server' => 'a'];\n\nreturn [\n    'server' => 'b',\n];\n");
+        $this->assertSame(5, ConfigFileHelper::findKeyLine($configFile, 'server'));
+    }
+
+    // =========================================================================
+    // Review round 2
+    // =========================================================================
+
+    /**
+     * A parent key written more than once: when the first copy's brackets close without the
+     * key, the search goes on to the next copy.
+     */
+    public function test_the_search_moves_on_to_a_later_copy_of_the_parent_key(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\nreturn [\n    'connections' => [\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ],\n    'redis' => [\n        'default' => [\n            'host' => '127.0.0.1',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(11, ConfigFileHelper::findKeyLine($configFile, 'host', 'redis'));
+    }
+
+    /**
+     * As in Laravel's broadcasting.php, where 'options' appears under several connections
+     * and only a later one holds 'cluster'.
+     */
+    public function test_a_key_under_the_second_of_two_same_named_parents_is_found(): void
+    {
+        $configFile = $this->writeConfig(<<<'PHP'
+            <?php
+
+            return [
+                'connections' => [
+                    'reverb' => [
+                        'options' => [
+                            'host' => env('REVERB_HOST'),
+                        ],
+                    ],
+                    'pusher' => [
+                        'options' => [
+                            'cluster' => env('PUSHER_APP_CLUSTER'),
+                        ],
+                    ],
+                ],
+            ];
+            PHP);
+
+        $this->assertSame(12, ConfigFileHelper::findKeyLine($configFile, 'cluster', 'options'));
+    }
+
+    /**
+     * A bracket inside a key is text, not code, so it neither opens nor closes the scope.
+     */
+    public function test_a_bracket_inside_a_key_does_not_keep_the_parent_scope_open(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        'a[' => 'x',\n    ],\n    'queue' => [\n        'connection' => 'redis',\n    ],\n];\n");
+
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+    }
+
+    /**
+     * When the returned array holds the parent, a parent-scoped key it lacks is absent: a
+     * same-named parent in code above the return does not answer for it, as with
+     * findNestedKeyLine().
+     */
+    public function test_a_parent_in_the_returned_array_without_the_key_does_not_fall_back_to_code_above(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\$f = fn () => [\n'stores' => [\n'connection' => 'x',\n],\n];\nreturn [\n'stores' => [\n'file' => [],\n],\n];\n");
+
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+        $this->assertNull(ConfigFileHelper::locateConfigKey($this->tempDir, 'fixture', 'connection', 'stores')?->line);
+    }
+
+    /**
+     * A parent the returned array does not hold is still looked for in the whole file.
+     */
+    public function test_a_parent_only_in_code_above_the_return_is_still_searched(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\$stores = ['stores' => [\n    'redis' => ['connection' => 'cache'],\n]];\n\nreturn [\n    'cache' => \$stores,\n];\n");
+
+        $this->assertSame(3, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+    }
+
+    // =========================================================================
+    // Review round 3
+    // =========================================================================
+
+    /**
+     * A later copy of the parent whose value opens no bracket holds nothing, so the keys
+     * after it on later lines are its siblings, not its children.
+     */
+    public function test_later_scalar_copy_of_parent_does_not_take_in_its_siblings(): void
+    {
+        file_put_contents($this->tempDir.'/config/plans.php', "<?php\nreturn [\n    'stores' => [\n        'file' => ['driver' => 'file'],\n    ],\n    'limiter' => [\n        'stores' => 'redis',\n        'connection' => 'x',\n    ],\n];\n");
+
+        $this->assertNull(ConfigFileHelper::locateConfigKey($this->tempDir, 'plans', 'connection', 'stores')?->line);
+    }
+
+    /**
+     * In a file that does not parse, the parent scope ends at the first top-level key after
+     * the first copy, as it always did: no later copy is searched.
+     */
+    public function test_a_file_that_does_not_parse_searches_only_the_first_copy_of_the_parent(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        'file' => ['driver' => 'file'],\n        'bad' => ,\n    ],\n    'limiter' => [\n        'stores' => 'redis',\n        'connection' => 'x',\n    ],\n];\n");
+
+        $this->assertSame(1, ConfigFileHelper::findKeyLine($configFile, 'connection', 'stores'));
+    }
+
+    /**
+     * A nested parent whose value is a variable ends on its own line, so the items after it
+     * inside the same array are not its children.
+     */
+    public function test_a_nested_parent_without_an_array_holds_nothing(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'cache' => [\n        'stores' => \$s,\n        'redis' => [\n            'connection' => 'q',\n        ],\n    ],\n];\n");
+
+        $this->assertNull(ConfigFileHelper::locateConfigKey($this->tempDir, 'fixture', 'connection', 'stores')?->line);
+    }
 }

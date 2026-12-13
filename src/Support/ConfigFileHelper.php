@@ -12,6 +12,28 @@ use ShieldCI\AnalyzersCore\ValueObjects\Location;
 class ConfigFileHelper
 {
     /**
+     * A key that starts a line, as a top-level key of a config array does.
+     */
+    private const TOP_LEVEL_KEY = '/^\s*[\'"][a-zA-Z_][a-zA-Z0-9_]*[\'"]\s*=>/';
+
+    /**
+     * The last config file read, by contents: its lines with comments stripped and strings
+     * kept, the stripped text, and -- once a lookup needed it -- readConfig()'s reading of
+     * it. One file at a time, so memory stays flat however many files are looked up, while
+     * the several lookups an analyzer makes in one file parse it once.
+     *
+     * @var array{contents: string, stripped: string, lines: array<int, array{string, string, string}>, read: array{array<int, array{string, string, string}>, array{int, int}|null, bool}|null}|null
+     */
+    private static ?array $lastRead = null;
+
+    /**
+     * The parser readConfig() reads the returned array with, built on first use and kept.
+     * Its failure log is read after every parse -- a failure means the file is read as text
+     * alone -- and emptied, and it caches nothing, because it is only given code, never a path.
+     */
+    private static ?AstParser $parser = null;
+
+    /**
      * Get the path to a config file.
      *
      * @param  string  $basePath  Base path of the application
@@ -129,7 +151,31 @@ class ConfigFileHelper
 
     /**
      * Find the line number where a specific key is defined in a config file.
-     * Keys inside any kind of comment, block and docblock included, are not matches.
+     * Keys inside any kind of comment, block and docblock included, are not matches, and
+     * neither is key-like text inside a string value (`'help' => "set 'default' => 'x'"`).
+     *
+     * A key inside the array the file returns is preferred, as ConfigFileParser reads it, so
+     * `'key' => ...` in a closure, function, method or variable above the `return` does not
+     * win. With a parent key, the parent has to be inside that array too, and when it is,
+     * that array alone answers: a key it lacks is absent. Otherwise -- no parent key and no
+     * match in that array, a parent that array does not hold, or a file that does not parse
+     * or returns no array literal -- the whole file is read, so a key the config reaches
+     * through a variable is still found.
+     *
+     * The returned array is the one ConfigFileParser reads, so a conditional array return
+     * above an always-reached one loses to it, and the line answered is that of the value
+     * consumers read.
+     *
+     * With a parent key, the search follows the parent's brackets: once the brackets its
+     * value opened have all closed, nothing on a later line is in it (a bracket inside a
+     * string, key or value, is not counted), so
+     * `'queue' => ['connection' => ...]` after the parent is not a match. A parent whose
+     * value opens no bracket (`'stores' => $stores,`) holds nothing and ends with the line
+     * its value is on. When one copy of the parent key ends without the key, the next copy
+     * is searched. A file that does not parse is read as plain text: string values are not
+     * blanked, and the parent scope ends just after the next top-level key's line (one at
+     * column 4 or less, other than the parent or the key itself) is searched, with no later
+     * copy looked at, as it always did.
      *
      * Answers 1 both when the file cannot be read and when the key is absent.
      * Use locateConfigKey() when those two need telling apart.
@@ -153,54 +199,84 @@ class ConfigFileHelper
      */
     private static function findKeyLineOrNull(string $configFile, string $key, ?string $parentKey = null): ?int
     {
-        $lines = self::readLinesWithoutComments($configFile);
+        $read = self::readConfig($configFile, $key);
 
-        if ($lines === null) {
+        if ($read === null) {
             return null;
         }
 
+        [$lines, $range, $parsed] = $read;
+
+        // A returned array that holds the parent answers for it, also with no match: a parent
+        // of the same name above the return is not the config's.
+        if ($parentKey !== null && $range !== null
+            && preg_grep(self::keyPattern($parentKey), array_column(self::linesWithin($lines, $range), 1)) !== []
+        ) {
+            return self::scanForKey($lines, $key, $parentKey, $range, $parsed);
+        }
+
+        return self::inRangeFirst($range, static fn (?array $within): ?int => self::scanForKey($lines, $key, $parentKey, $within, $parsed));
+    }
+
+    /**
+     * The findKeyLine() text scan over the lines from $within's first to its last, or over
+     * the whole file when $within is null.
+     *
+     * $followBrackets says the lines are of a file that parsed, with every string blanked
+     * in their third column, so the brackets left there are code and can be counted. When
+     * one copy of the parent ends without the key, the search goes on to the next copy. A
+     * copy whose value opens no bracket holds nothing and ends with the line its value
+     * starts on. Without $followBrackets, the search ends at the first top-level key after
+     * the first copy, as it always did.
+     *
+     * @param  array<int, array{string, string, string}>  $lines
+     * @param  array{int, int}|null  $within
+     */
+    private static function scanForKey(array $lines, string $key, ?string $parentKey, ?array $within, bool $followBrackets): ?int
+    {
         $inParentArray = $parentKey === null;
+        $depth = 0;
+        $opened = false;
+        $valueSeen = false;
 
-        foreach ($lines as $lineNumber => [$line, $lineWithoutComments]) {
-            // If we have a parent key, detect when we enter that array
-            if ($parentKey !== null && ! $inParentArray) {
-                $parentPattern = '/[\'"](?:'.preg_quote($parentKey, '/').')[\'"]\s*=>/';
-                $match = preg_match($parentPattern, $lineWithoutComments);
-                if (is_int($match) && $match === 1) {
-                    $inParentArray = true;
-
-                    continue;
-                }
+        foreach (self::linesWithin($lines, $within) as $lineNumber => [$line, $lineWithoutComments, $lineWithoutStrings]) {
+            // The parent's brackets have closed, or its value has begun on an earlier line
+            // without opening one, so it holds nothing: that copy of the parent is over
+            // before this line, which may itself start the next copy
+            if ($parentKey !== null && $inParentArray && $followBrackets && ($opened ? $depth <= 0 : $valueSeen)) {
+                $inParentArray = false;
             }
 
-            // Only search within the parent array if specified
-            if (! $inParentArray) {
+            // If we have a parent key, detect when we enter that array, counting the brackets
+            // its value opens after the key
+            if ($parentKey !== null && ! $inParentArray) {
+                if (preg_match(self::keyPattern($parentKey), $lineWithoutComments, $match, PREG_OFFSET_CAPTURE) === 1) {
+                    $inParentArray = true;
+                    $value = substr($lineWithoutStrings, $match[0][1] + strlen($match[0][0]));
+                    [$depth, $opened] = self::countBrackets($value, 0, false);
+                    $valueSeen = trim($value) !== '';
+                }
+
                 continue;
             }
 
             // Look for array key pattern: 'key' => or "key" => or 'key'=> (with optional spaces)
-            // This ensures we match actual array keys, not strings in comments
-            $pattern = '/[\'"](?:'.preg_quote($key, '/').')[\'"]\s*=>/';
-            $match = preg_match($pattern, $lineWithoutComments);
-            if (is_int($match) && $match === 1) {
+            // This ensures we match actual array keys, not strings in comments or values
+            if (preg_match(self::keyPattern($key), $lineWithoutComments) === 1) {
                 return $lineNumber + 1;
             }
 
-            // If we have a parent key and hit another top-level key, we've left the parent array
-            if ($parentKey !== null) {
-                // Check if this is a top-level key (not nested)
-                $topLevelPattern = '/^\s*[\'"][a-zA-Z_][a-zA-Z0-9_]*[\'"]\s*=>/';
-                $match = preg_match($topLevelPattern, $lineWithoutComments);
-                if (is_int($match) && $match === 1) {
-                    // Verify it's not the parent key or the target key
-                    if (! preg_match('/^\s*[\'"](?:'.preg_quote($parentKey, '/').'|'.preg_quote($key, '/').')[\'"]\s*=>/', $lineWithoutComments)) {
-                        // Check indentation level (top-level keys are usually at column 0-4)
-                        $indentLevel = strlen($line) - strlen(ltrim($line));
-                        if ($indentLevel <= 4) {
-                            break;
-                        }
-                    }
-                }
+            if ($parentKey === null) {
+                continue;
+            }
+
+            if ($followBrackets) {
+                [$depth, $opened] = self::countBrackets($lineWithoutStrings, $depth, $opened);
+                $valueSeen = $valueSeen || trim($lineWithoutStrings) !== '';
+            } elseif (self::isTopLevelKey($line, $lineWithoutComments, $parentKey, $key)) {
+                // Text alone: a top-level key ends the parent array, and with brackets that
+                // cannot be counted, a later copy of it cannot be told from a sibling's key
+                break;
             }
         }
 
@@ -208,8 +284,26 @@ class ConfigFileHelper
     }
 
     /**
+     * The bracket depth after $text, starting from $depth, and whether any bracket has opened.
+     *
+     * @return array{int, bool}
+     */
+    private static function countBrackets(string $text, int $depth, bool $opened): array
+    {
+        $opens = substr_count($text, '[') + substr_count($text, '(') + substr_count($text, '{');
+        $closes = substr_count($text, ']') + substr_count($text, ')') + substr_count($text, '}');
+
+        return [$depth + $opens - $closes, $opened || $opens > 0];
+    }
+
+    /**
      * Find the line number where a nested key is defined within a parent array.
      * For example, find 'driver' within a specific 'store' in the 'stores' array.
+     *
+     * Read as findKeyLine() reads: comments and string values are not keys, and the array
+     * the file returns is searched first. When it holds the parent, it gives the answer:
+     * the key, the named item's own line, or failing both the parent's line there. The whole
+     * file is read only when the returned array does not hold the parent.
      *
      * Answers 1 both when the file cannot be read and when the parent key is absent.
      * Use locateNestedConfigKey() when those two need telling apart.
@@ -235,37 +329,49 @@ class ConfigFileHelper
      */
     private static function findNestedKeyLineOrNull(string $configFile, string $parentKey, string $nestedKey, string $nestedValue): ?int
     {
-        $lines = self::readLinesWithoutComments($configFile);
+        // Every answer but null needs the parent key somewhere, so it decides whether the
+        // returned array is worth a parse.
+        $read = self::readConfig($configFile, $parentKey);
 
-        if ($lines === null) {
+        if ($read === null) {
             return null;
         }
 
+        [$lines, $range] = $read;
+
+        // Fallback: the parent key's own line.
+        return self::inRangeFirst(
+            $range,
+            static fn (?array $within): ?int => self::scanForNestedKey($lines, $parentKey, $nestedKey, $nestedValue, $within)
+                ?? self::scanForKey($lines, $parentKey, null, $within, false)
+        );
+    }
+
+    /**
+     * The findNestedKeyLine() text scan over the lines from $within's first to its last, or
+     * over the whole file when $within is null. Null when the named item was not found.
+     *
+     * @param  array<int, array{string, string, string}>  $lines
+     * @param  array{int, int}|null  $within
+     */
+    private static function scanForNestedKey(array $lines, string $parentKey, string $nestedKey, string $nestedValue, ?array $within): ?int
+    {
         $inParentArray = false;
         $inNestedArray = false;
         $nestedArrayStartLine = 1; // Default to line 1 (never 0, as line numbers are 1-indexed)
 
-        foreach ($lines as $lineNumber => [$line, $lineWithoutComments]) {
+        foreach (self::linesWithin($lines, $within) as $lineNumber => [$line, $lineWithoutComments]) {
             // Detect when we enter the parent array
             if (! $inParentArray) {
-                $parentPattern = '/[\'"](?:'.preg_quote($parentKey, '/').')[\'"]\s*=>/';
-                $match = preg_match($parentPattern, $lineWithoutComments);
-                if (is_int($match) && $match === 1) {
-                    $inParentArray = true;
+                $inParentArray = preg_match(self::keyPattern($parentKey), $lineWithoutComments) === 1;
 
-                    continue;
-                }
-            }
-
-            if (! $inParentArray) {
                 continue;
             }
 
             // Look for the nested value as an array key (e.g., 'redis' => [)
             if (! $inNestedArray) {
                 $nestedPattern = '/[\'"](?:'.preg_quote($nestedValue, '/').')[\'"]\s*=>\s*\[/';
-                $match = preg_match($nestedPattern, $lineWithoutComments);
-                if (is_int($match) && $match === 1) {
+                if (preg_match($nestedPattern, $lineWithoutComments) === 1) {
                     $inNestedArray = true;
                     $nestedArrayStartLine = $lineNumber + 1;
 
@@ -286,40 +392,95 @@ class ConfigFileHelper
                 }
 
                 // Look for the nested key (e.g., 'driver' =>)
-                $nestedKeyPattern = '/[\'"](?:'.preg_quote($nestedKey, '/').')[\'"]\s*=>/';
-                $match = preg_match($nestedKeyPattern, $lineWithoutComments);
-                if (is_int($match) && $match === 1) {
+                if (preg_match(self::keyPattern($nestedKey), $lineWithoutComments) === 1) {
                     return $lineNumber + 1;
                 }
             }
 
             // If we hit another top-level key, we've left the parent array
-            $topLevelPattern = '/^\s*[\'"][a-zA-Z_][a-zA-Z0-9_]*[\'"]\s*=>/';
-            $match = preg_match($topLevelPattern, $lineWithoutComments);
-            if (is_int($match) && $match === 1) {
-                $indentLevel = strlen($line) - strlen(ltrim($line));
-                if ($indentLevel <= 4) {
-                    break;
-                }
+            if (preg_match(self::TOP_LEVEL_KEY, $lineWithoutComments) === 1 && self::indentOf($line) <= 4) {
+                break;
             }
         }
 
-        // Fallback: try to find the parent key
-        return self::findKeyLineOrNull($configFile, $parentKey);
+        return null;
     }
 
     /**
-     * Read a config file as pairs of each line as written and the same line with its comments removed.
+     * Whether a line starts with a top-level key other than the parent or the target.
      *
+     * Top-level keys are usually at column 0-4, and the indentation is measured on the line
+     * as written, so a comment in front of the key does not shift it.
+     */
+    private static function isTopLevelKey(string $line, string $lineWithoutComments, string $parentKey, string $key): bool
+    {
+        return preg_match(self::TOP_LEVEL_KEY, $lineWithoutComments) === 1
+            && preg_match('/^\s*[\'"](?:'.preg_quote($parentKey, '/').'|'.preg_quote($key, '/').')[\'"]\s*=>/', $lineWithoutComments) !== 1
+            && self::indentOf($line) <= 4;
+    }
+
+    private static function indentOf(string $line): int
+    {
+        return strlen($line) - strlen(ltrim($line));
+    }
+
+    /**
+     * The pattern of an array key: 'key' => or "key" => or 'key'=> (with optional spaces).
+     */
+    private static function keyPattern(string $key): string
+    {
+        return '/[\'"](?:'.preg_quote($key, '/').')[\'"]\s*=>/';
+    }
+
+    /**
+     * The answer of $scan over the lines of the returned array, or over the whole file when
+     * those lines give none or there is no returned array to read.
+     *
+     * @param  array{int, int}|null  $range
+     * @param  callable(array{int, int}|null): ?int  $scan
+     */
+    private static function inRangeFirst(?array $range, callable $scan): ?int
+    {
+        return ($range !== null ? $scan($range) : null) ?? $scan(null);
+    }
+
+    /**
+     * The lines from $within's first to its last, keyed by 0-indexed line number, or every
+     * line when $within is null.
+     *
+     * @param  array<int, array{string, string, string}>  $lines
+     * @param  array{int, int}|null  $within
+     * @return array<int, array{string, string, string}>
+     */
+    private static function linesWithin(array $lines, ?array $within): array
+    {
+        return $within === null ? $lines : array_slice($lines, $within[0] - 1, $within[1] - $within[0] + 1, true);
+    }
+
+    /**
+     * Read a config file for a lookup of $key, as [lines, range, parsed], or null when the
+     * file cannot be read.
+     *
+     * Lines are pairs of each line as written and the same line with its comments removed.
      * The comments come out of the whole file through the tokenizer rather than line by
      * line, so a key inside a block or docblock comment is hidden too, and a '//' or '#'
      * inside a string is left alone. Line numbering survives because a comment is replaced
      * with as many newlines as it spanned. The line as written is kept for measuring
      * indentation, which a comment in front of a key would otherwise shift.
      *
-     * @return array<int, array{string, string}>|null  Null when the file cannot be read
+     * When the file parses, its string values are blanked too (see blankStrings()), so
+     * key-like text inside a value, or a heredoc or nowdoc body, is not read as a key, and
+     * range is the first and last line of the array it returns, as ConfigFileParser reads
+     * it, or null when it returns none. A file that does not parse keeps its strings -- an
+     * unbalanced quote would otherwise blank every key after it -- and has no range.
+     *
+     * When no line holds $key as a key even with the strings kept, blanking can only take
+     * matches away, so the file is not parsed: the lookup is answered from the lines as
+     * they are, with no range.
+     *
+     * @return array{array<int, array{string, string, string}>, array{int, int}|null, bool}|null
      */
-    private static function readLinesWithoutComments(string $configFile): ?array
+    private static function readConfig(string $configFile, string $key): ?array
     {
         $contents = FileParser::readFile($configFile);
 
@@ -327,14 +488,136 @@ class ConfigFileHelper
             return null;
         }
 
-        $linesWithoutComments = explode("\n", FileParser::stripAllComments($contents));
+        if (self::$lastRead === null || self::$lastRead['contents'] !== $contents) {
+            $stripped = FileParser::stripAllComments($contents);
+            self::$lastRead = ['contents' => $contents, 'stripped' => $stripped, 'lines' => self::pairLines($contents, $stripped), 'read' => null];
+        }
+
+        $lastRead = self::$lastRead;
+
+        if ($lastRead['read'] !== null) {
+            return $lastRead['read'];
+        }
+
+        if (preg_grep(self::keyPattern($key), array_column($lastRead['lines'], 1)) === []) {
+            return [$lastRead['lines'], null, false];
+        }
+
+        return self::$lastRead['read'] = self::readParsed($contents, $lastRead['stripped'], $lastRead['lines']);
+    }
+
+    /**
+     * readConfig()'s reading of a file it has decided to parse.
+     *
+     * @param  array<int, array{string, string, string}>  $lines
+     * @return array{array<int, array{string, string, string}>, array{int, int}|null, bool}
+     */
+    private static function readParsed(string $contents, string $stripped, array $lines): array
+    {
+        $parser = self::$parser ??= new AstParser();
+        $range = (new ConfigFileParser($parser))->returnedArrayLinesInCode($contents);
+        $parsed = $parser->failures() === [];
+        $parser->resetFailures();
+
+        if (! $parsed) {
+            return [$lines, null, false];
+        }
+
+        // stripAllComments() prepends an open tag when the file has none; the blanking pass
+        // decides the same way, on the same contents, so both lex the text alike.
+        $needsOpenTag = ! str_contains($contents, '<?php') && ! str_contains($contents, '<?=');
+
+        // PHP counts a lone "\r" as a line break and these lines only "\n", so a range from
+        // a file holding one would not line up with them.
+        $lineUp = preg_match('/\r(?!\n)/', $contents) !== 1;
+
+        [$valuesBlanked, $allBlanked] = self::blankStrings($stripped, $needsOpenTag);
+
+        return [self::pairLines($contents, $valuesBlanked, $allBlanked), $lineUp ? $range : null, true];
+    }
+
+    /**
+     * Each line of $contents with the same line of $stripped, and of $withoutStrings, which
+     * defaults to $stripped.
+     *
+     * @return array<int, array{string, string, string}>
+     */
+    private static function pairLines(string $contents, string $stripped, ?string $withoutStrings = null): array
+    {
+        $linesWithoutComments = explode("\n", $stripped);
+        $linesWithoutStrings = explode("\n", $withoutStrings ?? $stripped);
         $lines = [];
 
         foreach (explode("\n", $contents) as $index => $line) {
-            $lines[] = [$line, $linesWithoutComments[$index] ?? ''];
+            $lines[] = [$line, $linesWithoutComments[$index] ?? '', $linesWithoutStrings[$index] ?? ''];
         }
 
         return $lines;
+    }
+
+    /**
+     * $code twice: with every string literal that is not an array key blanked, and with
+     * every string literal blanked, keys too. Both keep the newlines and the length.
+     *
+     * Blanked are the inside of a quoted string -- in the first, only one not followed by
+     * `=>` (whitespace between allowed) -- and the literal text of an interpolated string,
+     * heredoc or nowdoc. A quoted string keeps its quotes, so the last line of a multi-line
+     * value does not start with the bracket after it and read as one closing.
+     *
+     * The first is what the key patterns read: a key is a quoted string followed by `=>`, so
+     * every key pattern in this class still matches it, and a value string is the only thing
+     * that changes. Nothing here matches a value: findNestedKeyLine()'s named item is a key
+     * too (`'redis' => [`). The second is where brackets are counted, so a bracket in a key
+     * (`'a['`) is not taken for code.
+     *
+     * @return array{string, string}
+     */
+    private static function blankStrings(string $code, bool $needsOpenTag): array
+    {
+        $tokens = @\PhpToken::tokenize($needsOpenTag ? '<?php '.$code : $code);
+        $valuesBlanked = '';
+        $allBlanked = '';
+
+        foreach ($tokens as $i => $token) {
+            $text = $token->text;
+            $blanked = $text;
+
+            if ($token->is(T_ENCAPSED_AND_WHITESPACE)) {
+                $text = $blanked = self::blank($text);
+            } elseif ($token->is(T_CONSTANT_ENCAPSED_STRING)) {
+                $blanked = $text[0].self::blank(substr($text, 1, -1)).substr($text, -1);
+                $text = self::isFollowedByArrow($tokens, $i) ? $text : $blanked;
+            }
+
+            $valuesBlanked .= $text;
+            $allBlanked .= $blanked;
+        }
+
+        $openTag = $needsOpenTag ? strlen('<?php ') : 0;
+
+        return [substr($valuesBlanked, $openTag), substr($allBlanked, $openTag)];
+    }
+
+    /**
+     * $text with every character but a newline turned into a space.
+     */
+    private static function blank(string $text): string
+    {
+        return (string) preg_replace('/[^\n]/', ' ', $text);
+    }
+
+    /**
+     * @param  array<int, \PhpToken>  $tokens
+     */
+    private static function isFollowedByArrow(array $tokens, int $i): bool
+    {
+        $next = $i + 1;
+
+        while (isset($tokens[$next]) && $tokens[$next]->isIgnorable()) {
+            $next++;
+        }
+
+        return isset($tokens[$next]) && $tokens[$next]->is(T_DOUBLE_ARROW);
     }
 
     /**
