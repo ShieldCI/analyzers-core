@@ -12,7 +12,9 @@ use PHPUnit\Framework\TestCase;
  * A parser constructed inside a helper records its failures into an object that is discarded
  * when the call returns, so an unreadable file and an absent key become the same answer. The
  * package now offers instance classes that take a parser instead, and the only remaining
- * throwaways are the deprecated delegates kept for released callers.
+ * throwaways are the deprecated delegates kept for released callers. The one other parser a
+ * helper builds is ConfigFileHelper's held one, which is kept rather than thrown away and
+ * whose failure log is read after every parse.
  *
  * Nothing in the language stops the next parsing helper from being written the old way, and a
  * @deprecated docblock is an IDE strikethrough rather than a signal. This is the signal: add a
@@ -24,16 +26,21 @@ use PHPUnit\Framework\TestCase;
 class NoThrowawayParsersTest extends TestCase
 {
     /**
-     * Files permitted to construct their own AstParser, and how many times each may do so.
+     * Files permitted to construct their own AstParser, and how many times each may do so:
+     * the deprecated delegates, and ConfigFileHelper's one held parser.
      *
      * @var array<string, int>
      */
     private const ALLOWED = [
-        'ConfigFileHelper.php' => 2,  // parseConfigArray(), findNestedArrayKeyLine() -- @deprecated
+        // parseConfigArray(), findNestedArrayKeyLine() -- @deprecated; and readParsed()'s one
+        // held parser, which is not a throwaway: it is built once and kept, its failure log is
+        // read after every parse (a failure means the file is read as text alone), and it is
+        // only given code, so it caches nothing.
+        'ConfigFileHelper.php' => 3,
         'PackageDetector.php' => 1,   // isFilamentConfigured() -- @deprecated
     ];
 
-    public function test_only_the_deprecated_delegates_build_their_own_parser(): void
+    public function test_only_the_allowlisted_helpers_build_their_own_parser(): void
     {
         $counts = [];
 

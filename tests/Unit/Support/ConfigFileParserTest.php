@@ -1216,6 +1216,24 @@ PHP);
     }
 
     /**
+     * The lines of the array returnedArray() reads, for ConfigFileHelper's text scan: the
+     * code's own return, not a closure above it, and nothing when no array is returned or
+     * the code does not parse -- which the parser's failure log then says.
+     */
+    public function test_returned_array_lines_span_the_array_the_code_returns(): void
+    {
+        $astParser = new AstParser();
+        $parser = new ConfigFileParser($astParser);
+
+        $this->assertSame([6, 8], $parser->returnedArrayLinesInCode("<?php\n\$fallback = function () {\n    return ['server' => 'octane'];\n};\n\nreturn [\n    'server' => 'swoole',\n];\n"));
+        $this->assertNull($parser->returnedArrayLinesInCode("<?php\n\n\$config = ['server' => 'swoole'];\n\nreturn \$config;\n"));
+        $this->assertSame([], $astParser->failures());
+
+        $this->assertNull($parser->returnedArrayLinesInCode("<?php\nreturn [\n    'server' => \n];\n"));
+        $this->assertCount(1, $astParser->failures());
+    }
+
+    /**
      * @return array<string, array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool, isLiteral: bool, envDefaultIsLiteral: bool}>
      */
     private function parseSource(string $source): array
