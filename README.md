@@ -415,9 +415,10 @@ Four things worth knowing:
 
 `AstParser` reads each file as the PHP it is running on first, so valid code means what that PHP
 says it means: a parser targeting a newer version would, for one, take `(void)` for a cast on
-PHP 8.4, where it is a constant in parentheses. Only a file that fails there is tried again at the
+PHP 8.4, where it is a constant in parentheses. Only a file that fails there is read at the
 newest PHP the installed nikic/php-parser supports, so syntax newer than your PHP (a pipe operator
-on 8.4) still parses. But php-parser can only read a PHP it has a grammar for. When a project
+on 8.4) still parses -- in one parse, since a file your PHP itself rejects goes to the newest
+version first. But php-parser can only read a PHP it has a grammar for. When a project
 runs on a *newer* PHP than the installed nikic/php-parser supports, nothing throws — every file using current syntax quietly becomes a
 `ParseFailure` with cause `UnsupportedSyntax` instead of an AST, and a whole project can be
 reported clean because nothing in it was read. `UnsupportedSyntax` only says so once a file has
