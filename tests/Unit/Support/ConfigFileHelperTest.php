@@ -1564,4 +1564,70 @@ PHP;
 
         $this->assertNull(ConfigFileHelper::locateConfigKey($this->tempDir, 'fixture', 'connection', 'stores')?->line);
     }
+
+    /**
+     * php-parser releases below the newest raise deprecations on newer PHP (5.6.0 calls
+     * SplObjectStorage::attach() on PHP 8.5). The parse runs inside the lookup, so a host
+     * handler that throws for every notice must not see one.
+     */
+    public function test_a_notice_raised_while_parsing_never_reaches_a_host_handler_that_throws(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\n\$fallback = ['default' => 'redis'];\n\nreturn [\n    'default' => 'file',\n];\n");
+
+        $noisy = new class () extends AstParser {
+            public function parseCode(string $code, ?string $origin = null, ?callable $translateLine = null): array
+            {
+                trigger_error('deprecated inside the parser', E_USER_DEPRECATED);
+
+                return parent::parseCode($code, $origin, $translateLine);
+            }
+        };
+
+        $this->assertSame([6, 6], $this->lookUpWithParser($noisy, $configFile));
+    }
+
+    public function test_a_parser_that_throws_leaves_the_file_read_as_text(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\n\$fallback = ['default' => 'redis'];\n\nreturn [\n    'default' => 'file',\n];\n");
+
+        $throwing = new class () extends AstParser {
+            public function parseCode(string $code, ?string $origin = null, ?callable $translateLine = null): array
+            {
+                throw new \RuntimeException('parser broke');
+            }
+        };
+
+        $this->assertSame([3, 3], $this->lookUpWithParser($throwing, $configFile));
+    }
+
+    /**
+     * findKeyLine() and locateConfigKey() for 'default', with $parser held in place of the
+     * helper's own and a host handler that throws for every notice.
+     *
+     * @return array{int, int|null}
+     */
+    private function lookUpWithParser(AstParser $parser, string $configFile): array
+    {
+        $held = new \ReflectionProperty(ConfigFileHelper::class, 'parser');
+        $memo = new \ReflectionProperty(ConfigFileHelper::class, 'lastRead');
+        $previous = $held->getValue();
+        $held->setValue(null, $parser);
+        $memo->setValue(null, null);
+
+        set_error_handler(static function (int $severity, string $message): never {
+            throw new \ErrorException($message, 0, $severity);
+        });
+
+        try {
+            $line = ConfigFileHelper::findKeyLine($configFile, 'default');
+            $memo->setValue(null, null);
+            $location = ConfigFileHelper::locateConfigKey($this->tempDir, 'fixture', 'default');
+        } finally {
+            restore_error_handler();
+            $held->setValue(null, $previous);
+            $memo->setValue(null, null);
+        }
+
+        return [$line, $location?->line];
+    }
 }

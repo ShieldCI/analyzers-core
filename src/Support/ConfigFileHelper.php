@@ -515,9 +515,21 @@ class ConfigFileHelper
     private static function readParsed(string $contents, string $stripped, array $lines): array
     {
         $parser = self::$parser ??= new AstParser();
-        $range = (new ConfigFileParser($parser))->returnedArrayLinesInCode($contents);
-        $parsed = $parser->failures() === [];
-        $parser->resetFailures();
+
+        // The parse runs inside a lookup that never parsed before it learnt which array the
+        // file returns, so nothing it raises may reach the host: php-parser releases below the
+        // newest raise deprecations on newer PHP, and a host handler that throws on every
+        // notice would turn them into a failed lookup. A parser that throws reads as a file
+        // that did not parse.
+        try {
+            $range = QuietProbe::run(static fn (): ?array => (new ConfigFileParser($parser))->returnedArrayLinesInCode($contents));
+            $parsed = $parser->failures() === [];
+        } catch (\Throwable) {
+            $range = null;
+            $parsed = false;
+        } finally {
+            $parser->resetFailures();
+        }
 
         if (! $parsed) {
             return [$lines, null, false];
