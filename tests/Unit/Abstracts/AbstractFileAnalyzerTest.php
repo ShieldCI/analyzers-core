@@ -12802,7 +12802,8 @@ class AbstractFileAnalyzerTest extends TestCase
             $this->assertExcludesAgree('proj', ['app'], ['/app/Http/*'], ['proj/app/P.php'], [
                 'app/Http/x.js' => true,
                 'proj/app/Http/x.js' => true,
-                $t . '/proj/app/Http/x.js' => false,
+                // Placed under the base made absolute (#246).
+                $t . '/proj/app/Http/x.js' => true,
             ], 'cwd-relative');
 
             // With the base the working directory, '//app/Http/x.js' relativises
@@ -13213,6 +13214,456 @@ class AbstractFileAnalyzerTest extends TestCase
         sort($files);
 
         return $files;
+    }
+
+    // =========================================================================
+    // Every spelling of a file under the base gets the walk's answer -
+    // ShieldCI/analyzers-core#245, #246, #274
+    //
+    // An absolute exclude was read under a relative base only where its
+    // literal part spelled the whole base, and a folded exclude was confirmed
+    // on disk only for a path starting with the base as stored, so the same
+    // file got another answer from the walk, from isExcludedPath() and from
+    // an absolute base; and a folded exclude under the base '.' kept the
+    // on-disk answer it got before a chdir().
+    // =========================================================================
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function absoluteExcludesAboveTheBase(): array
+    {
+        return [
+            'literal part above the base' => ['%T/*', []],
+            'wildcard in a segment of the base' => ['%T/pr?j/app/Http/*', ['app/P.php']],
+            'wildcard before the base' => ['%T/*/app/Http/*', ['app/P.php']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $kept
+     */
+    #[DataProvider('absoluteExcludesAboveTheBase')]
+    public function testAnAbsoluteExcludeAboveARelativeBaseExcludesWhatItDoesUnderTheAbsoluteBase(string $pattern, array $kept): void
+    {
+        $t = $this->resolvedProject();
+        $pattern = str_replace('%T', $t, $pattern);
+        $prefixed = static fn (string $prefix): array => array_map(static fn (string $file): string => $prefix . $file, $kept);
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree($t . '/proj', ['app'], [$pattern], $prefixed($t . '/proj/'), [
+                $t . '/proj/app/Http/H.php' => true,
+                $t . '/proj/app/P.php' => $kept === [],
+            ], 'absolute base');
+            $this->assertExcludesAgree('proj', ['app'], [$pattern], $prefixed('proj/'), [
+                'proj/app/Http/H.php' => true,
+                $t . '/proj/app/Http/H.php' => true,
+                'proj/app/P.php' => $kept === [],
+            ], 'relative base');
+
+            chdir($t . '/proj');
+            $this->assertExcludesAgree('.', ['app'], [$pattern], $prefixed('./'), [
+                './app/Http/H.php' => true,
+                'app/Http/H.php' => true,
+                './app/P.php' => $kept === [],
+            ], 'the base .');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteExcludeAboveARelativeBaseFollowsAChdir(): void
+    {
+        $t = $this->resolvedProject();
+        $outside = (string) realpath(sys_get_temp_dir());
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns([$t . '/*']);
+            $this->assertSame([], $analyzer->keptJavaScript(['proj/app/P.php']));
+
+            // 'proj' now names '<tmp>/proj', which '<T>/*' does not cover.
+            chdir($outside);
+            $fresh = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns([$t . '/*']);
+            $this->assertSame(['proj/app/P.php'], $fresh->keptJavaScript(['proj/app/P.php']), 'fresh');
+            $this->assertSame(['proj/app/P.php'], $analyzer->keptJavaScript(['proj/app/P.php']), 'same instance');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteExcludeAboveARelativeBaseIsMatchedAgainstTheBaseResolved(): void
+    {
+        // A relative base holding '..' made absolute against the working
+        // directory keeps it ('<T>/other/../proj'): matched there, an exclude
+        // naming the working directory or a sibling of the base read its
+        // '*' over the '..' and covered every file of the base.
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj/tools');
+        file_put_contents($t . '/proj/tools/T.php', "<?php\n");
+        mkdir($t . '/other');
+        $paths = ['app', 'tools', 'vendor'];
+        $cwd = (string) getcwd();
+
+        try {
+            chdir($t . '/other');
+            $this->assertExcludesAgree('../proj', $paths, [$t . '/other/*'], ['../proj/app/Http/H.php', '../proj/app/P.php', '../proj/tools/T.php', '../proj/vendor/V.php'], [
+                '../proj/app/P.php' => false,
+            ], 'a sibling of the base');
+            // Above the base, as under the absolute base '<T>/proj'.
+            $this->assertExcludesAgree('../proj', $paths, [$t . '/pr?j/app/Http/*'], ['../proj/app/P.php', '../proj/tools/T.php', '../proj/vendor/V.php'], [
+                '../proj/app/Http/H.php' => true,
+            ], 'above the base');
+
+            chdir($t . '/proj/tools');
+            $this->assertExcludesAgree('..', $paths, [$t . '/proj/tools/*'], ['../app/Http/H.php', '../app/P.php', '../vendor/V.php'], [
+                '../vendor/V.php' => false,
+                '../tools/T.php' => true,
+            ], 'the working directory below the base');
+
+            chdir($t . '/proj/app');
+            $this->assertExcludesAgree('..', $paths, [$t . '/./proj/app/*'], ['../tools/T.php', '../vendor/V.php'], [
+                '../vendor/V.php' => false,
+            ], 'a dot segment');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function absoluteExcludesWithADotSegmentAboveTheBase(): array
+    {
+        return [
+            'out of the base and up' => ['%T/proj/../*'],
+            'out of a sibling' => ['%T/other/../*'],
+            'two levels' => ['%T/proj/app/../../*'],
+            'before a wildcard in the base' => ['%T/proj/../pr?j/app/*'],
+        ];
+    }
+
+    #[DataProvider('absoluteExcludesWithADotSegmentAboveTheBase')]
+    public function testAnAbsoluteExcludeWithADotSegmentAboveTheBaseIsMatchedAsUnderTheAbsoluteBase(string $pattern): void
+    {
+        // Master matches an absolute base's pathnames lexically, so a '..'
+        // in the literal prefix meets none of them; resolved, '<T>/proj/../*'
+        // read '<T>/*' and covered every file under a relative base.
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj/tools');
+        file_put_contents($t . '/proj/tools/T.php', "<?php\n");
+        mkdir($t . '/other');
+        $pattern = str_replace('%T', $t, $pattern);
+        $paths = ['app', 'tools', 'vendor'];
+        $tails = function (string $base) use ($paths, $pattern): array {
+            $analyzer = (new ConcreteFileAnalyzer())->setBasePath($base)->setPaths($paths)->setExcludePatterns([$pattern]);
+
+            return array_map(static fn (string $file): string => substr($file, strlen(rtrim($base, '/')) + 1), $this->sortedPhpFiles($analyzer));
+        };
+        $expected = $tails($t . '/proj');
+        $cwd = (string) getcwd();
+
+        try {
+            $this->assertSame(['app/Http/H.php', 'app/P.php', 'tools/T.php', 'vendor/V.php'], $expected);
+
+            foreach (['proj' => $t, '.' => $t . '/proj', '..' => $t . '/proj/app', '../proj' => $t . '/other'] as $base => $dir) {
+                chdir($dir);
+                $this->assertSame($expected, $tails($base), $base);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteSpellingOfAFileUnderABaseHoldingADotDotIsPlacedUnderIt(): void
+    {
+        $t = $this->resolvedProject();
+        mkdir($t . '/other');
+        $cwd = (string) getcwd();
+
+        try {
+            chdir($t . '/other');
+            $this->assertExcludesAgree('../proj', ['app', 'vendor'], ['vendor/*'], ['../proj/app/Http/H.php', '../proj/app/P.php'], [
+                $t . '/proj/vendor/V.php' => true,
+                $t . '/proj/app/P.php' => false,
+                $t . '/other/vendor/V.php' => false,
+            ]);
+            $this->assertExcludesAgree('../proj', ['app'], ['/app/Http/*'], ['../proj/app/P.php'], [
+                $t . '/proj/app/Http/H.php' => true,
+                $t . '/proj/app/P.php' => false,
+            ]);
+
+            chdir($t . '/proj/app');
+            $this->assertExcludesAgree('..', ['app', 'vendor'], ['vendor/*'], ['../app/Http/H.php', '../app/P.php'], [
+                $t . '/proj/vendor/V.php' => true,
+                $t . '/proj/app/P.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testABareSpellingUnderTheDotBaseIsJudgedAsTheWalkSpellsIt(): void
+    {
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj/other/vendor', 0777, true);
+        $cwd = (string) getcwd();
+        chdir($t . '/proj');
+
+        try {
+            $this->assertExcludesAgree('.', ['app', 'vendor'], ['*/vendor/*'], ['./app/Http/H.php', './app/P.php'], [
+                './vendor/V.php' => true,
+                'vendor/V.php' => true,
+                'app/P.php' => false,
+            ]);
+            $this->assertExcludesAgree('.', ['app'], ['*/app/Http/*'], ['./app/P.php'], [
+                'app/Http/H.php' => true,
+                'app/P.php' => false,
+            ]);
+            // Only the spelling changes, never the pattern.
+            $this->assertExcludesAgree('.', ['app', 'vendor'], ['vendor/*'], ['./app/Http/H.php', './app/P.php'], [
+                'vendor/V.php' => true,
+                'other/vendor/x.php' => false,
+                '../vendor/x.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnAbsoluteExcludeThroughALinkInsideARelativeBaseToAnAncestorIsNotWidened(): void
+    {
+        // '<T>/proj/up' links to '<T>': resolved, '<T>/proj/up/*' would read
+        // '<T>/*', every file, where the walk never yields a pathname
+        // through the link.
+        $t = $this->resolvedProject();
+        symlink('..', $t . '/proj/up');
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree($t . '/proj', ['app', 'vendor'], [$t . '/proj/up/*'], [$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php', $t . '/proj/vendor/V.php'], [
+                $t . '/proj/app/P.php' => false,
+            ], 'absolute base');
+            $this->assertExcludesAgree('proj', ['app', 'vendor'], [$t . '/proj/up/*'], ['proj/app/Http/H.php', 'proj/app/P.php', 'proj/vendor/V.php'], [
+                $t . '/proj/app/P.php' => false,
+                'proj/app/P.php' => false,
+            ], 'relative base');
+
+            chdir($t . '/proj/app');
+            $this->assertExcludesAgree('..', ['app', 'vendor'], [$t . '/proj/up/*'], ['../app/Http/H.php', '../app/P.php', '../vendor/V.php'], [
+                $t . '/proj/app/P.php' => false,
+            ], 'a base holding ..');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function excludesThroughAnInBaseLinkToAnAncestor(): array
+    {
+        return [
+            'a double slash before the base' => ['%T//proj/up/*'],
+            'a leading double slash' => ['/%T/proj/up/*'],
+            'through a link to the base' => ['%T/projlink/up/*'],
+            'the base miscased' => ['%T/PROJ/up/*'],
+        ];
+    }
+
+    #[DataProvider('excludesThroughAnInBaseLinkToAnAncestor')]
+    public function testAnExcludeThroughAnInBaseLinkToAnAncestorIsNotWidenedWhateverTheBaseSpelling(string $pattern): void
+    {
+        // However the base is spelled, '<base>/up/*' names the link, which
+        // the walk never yields a pathname through, never '<T>/*'.
+        $t = $this->resolvedProject();
+        symlink('..', $t . '/proj/up');
+        $pattern = str_replace('%T', $t, $pattern);
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree($t . '/proj', ['app', 'vendor'], [$pattern], [$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php', $t . '/proj/vendor/V.php'], [
+                $t . '/proj/app/P.php' => false,
+            ], 'absolute base');
+            $this->assertExcludesAgree('proj', ['app', 'vendor'], [$pattern], ['proj/app/Http/H.php', 'proj/app/P.php', 'proj/vendor/V.php'], [
+                $t . '/proj/app/P.php' => false,
+                'proj/app/P.php' => false,
+            ], 'relative base');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testABaseRelativeSpellingUnderAnAbsoluteBaseIsJudgedAsTheWalkSpellsIt(): void
+    {
+        // The walk matches '*' + '/vendor/*' and '<T>/*' against the
+        // pathname '<base>/...', which a consumer's 'vendor/V.php' did not
+        // spell.
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj/other/vendor', 0777, true);
+        mkdir($t . '/other/vendor', 0777, true);
+        $base = $t . '/proj';
+
+        $this->assertExcludesAgree($base, ['app', 'vendor'], ['*/vendor/*'], [$base . '/app/Http/H.php', $base . '/app/P.php'], [
+            './vendor/V.php' => true,
+            'vendor/V.php' => true,
+            'app/P.php' => false,
+        ]);
+        // Only the spelling changes, never the pattern, and only for a path
+        // under the base.
+        $this->assertExcludesAgree($base, ['app', 'vendor'], ['vendor/*'], [$base . '/app/Http/H.php', $base . '/app/P.php'], [
+            'vendor/V.php' => true,
+            'other/vendor/x.php' => false,
+            '../vendor/x.php' => false,
+            $t . '/other/vendor/V.php' => false,
+        ]);
+        $this->assertExcludesAgree($base, ['app'], [$t . '/proj/*/vendor/*'], [$base . '/app/Http/H.php', $base . '/app/P.php'], [
+            'other/vendor/x.php' => true,
+            '../vendor/x.php' => false,
+            $t . '/other/vendor/V.php' => false,
+        ]);
+    }
+
+    public function testABaseRelativeSpellingUnderAnAbsoluteBaseMeetsAnExcludeAboveTheBase(): void
+    {
+        $t = $this->resolvedProject();
+        $base = $t . '/proj';
+
+        $this->assertExcludesAgree($base, ['app'], [$t . '/*'], [], [
+            $base . '/app/P.php' => true,
+            'app/P.php' => true,
+        ]);
+        $this->assertExcludesAgree($base, ['app'], [$t . '/pr?j/app/Http/*'], [$base . '/app/P.php'], [
+            'app/Http/H.php' => true,
+            'app/P.php' => false,
+        ]);
+    }
+
+    public function testOnlyAnAbsoluteExcludeIsMatchedAgainstTheBaseMadeAbsolute(): void
+    {
+        // A relative exclude led by '*' meets every segment of an absolute
+        // base's pathname, so '*/<T's name>/*' covers every file under the
+        // base '<T>/proj'. Under the relative base 'proj' it never met the
+        // working directory's segments, and still does not; nor does an
+        // absolute exclude naming somewhere else.
+        $t = $this->resolvedProject();
+        $all = ['proj/app/Http/H.php', 'proj/app/P.php'];
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            foreach (['*/' . basename($t) . '/*', $t . '/other/*', $t . '/proj/routes/*', $t . '/pro/*'] as $pattern) {
+                $this->assertExcludesAgree('proj', ['app'], [$pattern], $all, [
+                    'proj/app/Http/H.php' => false,
+                    $t . '/proj/app/Http/H.php' => str_starts_with($pattern, '*'),
+                ], $pattern);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testALeadingSlashExcludeCoversAnAbsoluteSpellingUnderARelativeBase(): void
+    {
+        $t = $this->resolvedProject();
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            $this->assertExcludesAgree('proj', ['app'], ['/app/Http/*'], ['proj/app/P.php'], [
+                'proj/app/Http/H.php' => true,
+                $t . '/proj/app/Http/H.php' => true,
+                $t . '/proj/app/P.php' => false,
+                $t . '/other/app/Http/H.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAFoldedExcludeCoversEverySpellingOfAFileUnderTheBase(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $t = $this->resolvedProject();
+        mkdir($t . '/proj/app/Http/sub');
+        file_put_contents($t . '/proj/app/Http/sub/S.php', "<?php\n");
+        $cwd = (string) getcwd();
+        chdir($t);
+
+        try {
+            // As written, and read project-relative (#131).
+            foreach (['app/?ttp/SUB/*', '/app/?ttp/SUB/*'] as $pattern) {
+                $this->assertExcludesAgree('proj', ['app'], [$pattern], ['proj/app/Http/H.php', 'proj/app/P.php'], [
+                    'proj/app/Http/sub/S.php' => true,
+                    $t . '/proj/app/Http/sub/S.php' => true,
+                    $t . '/proj/app/Http/H.php' => false,
+                ], $pattern . ' under a relative base');
+            }
+
+            $this->assertExcludesAgree($t . '/proj', ['app'], ['app/?ttp/SUB/*'], [$t . '/proj/app/Http/H.php', $t . '/proj/app/P.php'], [
+                $t . '/proj/app/Http/sub/S.php' => true,
+                'app/Http/sub/S.php' => true,
+                'app/Http/H.php' => false,
+            ], 'absolute base');
+
+            chdir($t . '/proj');
+
+            foreach (['?pp/HTTP/*', $t . '/projlink/*/HTTP/*'] as $pattern) {
+                $this->assertExcludesAgree('.', ['app'], [$pattern], ['./app/P.php'], [
+                    './app/Http/H.php' => true,
+                    'app/Http/H.php' => true,
+                    'app/Http/sub/S.php' => true,
+                    'app/P.php' => false,
+                ], $pattern . ' under the base .');
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function foldedExcludesUnderTheDotBase(): array
+    {
+        return [
+            'directory' => ['*/HTTP/*'],
+            'file' => ['*/HTTP/x.php'],
+        ];
+    }
+
+    #[DataProvider('foldedExcludesUnderTheDotBase')]
+    public function testAFoldedExcludeUnderTheDotBaseFollowsAChdir(string $pattern): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $t = (string) realpath($this->testDir);
+        mkdir($t . '/without/other', 0777, true);
+        file_put_contents($t . '/without/other/y.php', "<?php\n");
+        mkdir($t . '/with/app/Http', 0777, true);
+        file_put_contents($t . '/with/app/Http/x.php', "<?php\n");
+        $judged = ['./app/http/x.php'];
+        $cwd = (string) getcwd();
+        chdir($t . '/without');
+
+        try {
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('.')->setExcludePatterns([$pattern]);
+            $this->assertSame($judged, $analyzer->keptJavaScript($judged));
+
+            chdir($t . '/with');
+            $fresh = (new JavaScriptFileAnalyzer())->setBasePath('.')->setExcludePatterns([$pattern]);
+            $this->assertSame([], $fresh->keptJavaScript($judged), 'fresh');
+            $this->assertSame([], $analyzer->keptJavaScript($judged), 'same instance');
+
+            chdir($t . '/without');
+            $this->assertSame($judged, $analyzer->keptJavaScript($judged), 'same instance, back');
+        } finally {
+            chdir($cwd);
+        }
     }
 
     // =========================================================================
