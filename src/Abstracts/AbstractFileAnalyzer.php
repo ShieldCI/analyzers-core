@@ -2805,14 +2805,17 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      *   small letters, which HFS+'s table keeps apart, so below 0111 those
      *   pairs were walked twice and a literal exclude in the other spelling
      *   missed. Case-insensitive HFS+ ignores ZERO WIDTH NON-JOINER in
-     *   every name it compares (as mayBeSpelledOtherwise() relies on),
-     *   and no other volume does, as images of APFS show: where the name
-     *   reaches the file with one in front, the volume is HFS+, and its
-     *   table alone decides. So it does where that probe is longer than
-     *   255 bytes and reaches nothing, which may be its length alone, as
-     *   mayBeSpelledOtherwise() reads it (#155): a 255-unit name on HFS+
-     *   has a 256-unit probe, and simple folding walked its two links once. APFS folds case fully ('ß' and 'ss' are one
-     *   name there), so simple folding is narrower than it, never wider.
+     *   every name it compares (as mayBeSpelledOtherwise() relies on), and
+     *   APFS does not, as images of it show: where the name reaches the
+     *   file with one in front, the volume is taken for HFS+, and its
+     *   table alone decides. An ext4 casefold directory on a kernel that
+     *   drops default-ignorable code points is taken for HFS+ too, which
+     *   only keeps those pairs apart there. HFS+'s table also decides where
+     *   that probe is longer than 255 bytes and reaches nothing, which may
+     *   be its length alone, as mayBeSpelledOtherwise() reads it (#155): a
+     *   255-unit name on HFS+ has a 256-unit probe, and simple folding
+     *   walked its two links once. APFS folds case fully ('ß' and 'ss' are
+     *   one name there), so simple folding is narrower than it, never wider.
      *
      * $folds stands in for volumeFoldsCase() and $mbstring is false in tests only;
      * $darwin is the host's family.

@@ -14655,14 +14655,17 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertTrue($method->invoke(null, $dir, 'X.php', 'x.php', $stat, $yes, true, false));
 
         // Where case folds: simple case folding, beyond HFS+'s table (#279),
-        // but not where the volume ignores ZERO WIDTH NON-JOINER (HFS+).
-        $this->assertTrue($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $yes, false));
+        // but not where the volume ignores ZERO WIDTH NON-JOINER (HFS+, or
+        // an ext4 casefold directory on a kernel that drops it, as CI's
+        // may), where HFS+'s table alone decides.
+        $simple = ! file_exists($dir . "/\u{200C}\u{3A3}1.php");
+        $this->assertSame($simple, $method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $yes, false));
         $this->assertFalse($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $no, false));
         $this->assertFalse($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $yes, false, false));
         // Simple folding keeps 'ß' and 'ss' apart, and so names APFS folds
         // too stay apart: narrower than the volume, never wider.
         $this->assertFalse($method->invoke(null, $dir, "\u{DF}.php", 'ss.php', $stat, $yes, false));
-        $this->assertTrue($method->invoke(null, $dir, "\u{1E9E}.php", "\u{DF}.php", $stat, $yes, false));
+        $this->assertSame($simple, $method->invoke(null, $dir, "\u{1E9E}.php", "\u{DF}.php", $stat, $yes, false));
         // HFS+'s own table still folds there.
         $this->assertTrue($method->invoke(null, $dir, "\u{C9}x.php", "\u{E9}x.php", $stat, $yes, false));
 
