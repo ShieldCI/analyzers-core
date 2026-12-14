@@ -10002,19 +10002,23 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame([], $this->wildcardCaseAnalyzer()->setExcludePatterns(['*/Http/*'])->keptJavaScript([$elsewhere]));
     }
 
-    public function testANonAsciiOnlyCaseDifferenceAfterAWildcardDoesNotApply(): void
+    public function testANonAsciiOnlyCaseDifferenceAfterAWildcardAppliesWhereTheVolumeFoldsIt(): void
     {
-        // Only ASCII case is folded: 'É' is not 'é' here, though APFS folds
-        // it, while the ASCII-only 'CAFé' still applies there.
+        // 'É' is 'é' where the volume folds it, as the walk and a literal
+        // exclude take it (#281; only ASCII case before), given ext-intl and
+        // mbstring to tell them alike; the ASCII-only 'CAFé' applies there
+        // in any case.
         $base = $this->wildcardCaseProject();
         mkdir($base . "/app/caf\u{00e9}");
         file_put_contents($base . "/app/caf\u{00e9}/C.php", "<?php\n");
         // As the volume stores it: NFD on HFS+ (#213).
         $all = ['app/Http/H.php', 'app/M.php', 'app/' . $this->onDiskName($base . '/app', "caf\u{00e9}") . '/C.php'];
 
+        $unicode = $this->isCaseInsensitiveFilesystem() && class_exists(\Normalizer::class) && function_exists('mb_convert_case');
+
         $analyzer = $this->wildcardCaseAnalyzer();
         $analyzer->setExcludePatterns(["*/caf\u{00c9}/*"]);
-        $this->assertSame($all, $this->wildcardCaseFiles($analyzer));
+        $this->assertSame($unicode ? ['app/Http/H.php', 'app/M.php'] : $all, $this->wildcardCaseFiles($analyzer));
 
         $analyzer->setExcludePatterns(["*/CAF\u{00e9}/*"]);
         $this->assertSame($this->isCaseInsensitiveFilesystem() ? ['app/Http/H.php', 'app/M.php'] : $all, $this->wildcardCaseFiles($analyzer));
@@ -10330,25 +10334,26 @@ class AbstractFileAnalyzerTest extends TestCase
         }
     }
 
-    public function testANonAsciiCaseDifferenceStillDoesNotApplyAfterAWildcardInEitherNormalForm(): void
+    public function testANonAsciiCaseDifferenceAppliesAfterAWildcardInEitherNormalFormWhereTheVolumeFoldsIt(): void
     {
         $this->requireIntl();
-        // 'É' is not 'é' after a wildcard (#133), typed NFC or NFD: the
-        // NFD 'E' + U+0301 holds an ASCII 'E', which must not fold it into
-        // an NFC 'é'. Into an NFD one (HFS+) it is byte for byte an ASCII
-        // case variant, which #133 folded already, and still does.
+        // 'É' is 'é' after a wildcard where the volume folds it (#281),
+        // typed NFC or NFD, into either stored form. Another letter ('Á'
+        // for 'a') is not, and a segment holding a wildcard is matched
+        // byte for byte (#271), so neither 'É' nor NFD 'E' + U+0301 next
+        // to a '*' names 'é'.
         $base = $this->wildcardCaseProject();
         mkdir($base . "/app/caf\u{00e9}");
         file_put_contents($base . "/app/caf\u{00e9}/C.php", "<?php\n");
         $cafe = $this->onDiskName($base . '/app', "caf\u{00e9}");
         $all = ['app/Http/H.php', 'app/M.php', 'app/' . $cafe . '/C.php'];
         sort($all);
-        $asciiVariant = $cafe === "cafe\u{0301}" && $this->isCaseInsensitiveFilesystem();
+        $folds = $this->isCaseInsensitiveFilesystem() && function_exists('mb_convert_case');
 
         foreach (["*/CAF\u{00c9}/*", "*/CAFE\u{0301}/*", "*/cafE\u{0301}/*", "*/caf\u{00c9}/C.php", "*/C\u{00c1}F\u{00e9}/*", "app/*E\u{0301}/*", "app/*\u{00c9}/*"] as $pattern) {
             $analyzer = $this->wildcardCaseAnalyzer();
             $analyzer->setExcludePatterns([$pattern]);
-            $expected = $asciiVariant && in_array($pattern, ["*/CAFE\u{0301}/*", "*/cafE\u{0301}/*"], true) ? ['app/Http/H.php', 'app/M.php'] : $all;
+            $expected = $folds && in_array($pattern, ["*/CAF\u{00c9}/*", "*/CAFE\u{0301}/*", "*/cafE\u{0301}/*", "*/caf\u{00c9}/C.php"], true) ? ['app/Http/H.php', 'app/M.php'] : $all;
 
             $this->assertSame($expected, $this->wildcardCaseFiles($analyzer), bin2hex($pattern));
         }
@@ -10378,7 +10383,7 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame(
             [
                 "#^()(?>.*?/()(?i:cafe\u{0301})/()).*$#",
-                ['#^()(?>.*?/()[^/' . chr(92) . 'n]*/()).*$#', false, [["cafe\u{0301}", "caf\u{00e9}"]], [], "#^()(?>.*?/()(?i:cafe\u{0301}|caf\u{00e9})/()).*$#"],
+                ['#^()(?>.*?/()[^/' . chr(92) . 'n]*/()).*$#', false, [["cafe\u{0301}", "caf\u{00e9}"]], [], "#^()(?>.*?/()(?i:cafe\u{0301}|caf\u{00e9}|caf(?:\u{00e9}|e\u{0301}|\u{00c9}))/()).*$#"],
                 [['#^.*$#D', null, null, 0], ["#^cafe\u{0301}$#D", "cafe\u{0301}", "caf\u{00e9}", 1], ['#^.*$#', null, null, 0]],
             ],
             $foldedPattern->invoke(null, "*/cafe\u{0301}/*", true)
@@ -10388,7 +10393,7 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertSame(
             [
                 null,
-                ['#^()(?>.*?/()[^/' . chr(92) . 'n]*/()).*$#', false, [["1\u{00e9}", "1e\u{0301}"]], [], "#^()(?>.*?/()(?i:1\u{00e9}|1e\u{0301})/()).*$#"],
+                ['#^()(?>.*?/()[^/' . chr(92) . 'n]*/()).*$#', false, [["1\u{00e9}", "1e\u{0301}"]], [], "#^()(?>.*?/()(?i:1\u{00e9}|1e\u{0301}|1(?:\u{00e9}|e\u{0301}|\u{00c9}))/()).*$#"],
                 [['#^.*$#D', null, null, 0], ["#^1\u{00e9}$#D", "1\u{00e9}", "1\u{00e9}", 1], ['#^.*$#', null, null, 0]],
             ],
             $foldedPattern->invoke(null, "*/1\u{00e9}/*", true)
@@ -14169,6 +14174,236 @@ class AbstractFileAnalyzerTest extends TestCase
         } finally {
             @chmod($mount . '/proj/app', 0755);
             exec('/usr/bin/hdiutil detach -quiet -force ' . escapeshellarg($mount) . ' 2>&1');
+        }
+    }
+
+    // =========================================================================
+    // A wildcard exclude differing only in non-ASCII case -
+    // ShieldCI/analyzers-core#281
+    //
+    // A whole literal segment after a wildcard folded ASCII case (#133) and
+    // normal form (#189) only, so '*' + '/éx.php' kept an on-disk 'Éx.php'
+    // that the walk and the literal 'app/éx.php' take for the same name.
+    // =========================================================================
+
+    /**
+     * @return array<string, array{string, string, int, bool, bool}>
+     */
+    public static function nonAsciiCaseWildcardExcludes(): array
+    {
+        return [
+            'É, directory entry, linked' => ["\u{c9}x.php", "*/\u{e9}x.php", 0755, false, true],
+            'É, file entry, linked' => ["\u{c9}x.php", "*/\u{e9}x.php", 0755, true, true],
+            'É, file entry below 0111, linked' => ["\u{c9}x.php", "*/\u{e9}x.php", 0111, true, true],
+            'NFC café, NFD CAFE, directory entry, linked' => ["caf\u{e9}.php", "*/CAFE\u{301}.php", 0755, false, true],
+            'NFC café, NFD CAFE, file entry below 0111, linked' => ["caf\u{e9}.php", "*/CAFE\u{301}.php", 0111, true, true],
+            'É, directory entry' => ["\u{c9}x.php", "*/\u{e9}x.php", 0755, false, false],
+            'É, file entry below 0111' => ["\u{c9}x.php", "*/\u{e9}x.php", 0111, true, false],
+            'NFC café, NFD CAFE, directory entry' => ["caf\u{e9}.php", "*/CAFE\u{301}.php", 0755, false, false],
+        ];
+    }
+
+    #[DataProvider('nonAsciiCaseWildcardExcludes')]
+    public function testAWildcardExcludeFoldsANonAsciiCaseDifferenceAsALiteralOneDoes(string $name, string $pattern, int $mode, bool $fileEntry, bool $linked): void
+    {
+        // Where the volume folds Unicode case and normal form, a whole
+        // literal segment after a wildcard names the file as the literal
+        // exclude, and the walk, already do (#281).
+        $this->requireIntl();
+        $project = $this->unreadableProject();
+        $app = $project . '/app';
+        $typed = substr($pattern, 2);
+        file_put_contents($app . '/' . $name, "<?php\n");
+        // As the volume stores it, NFD on HFS+; asked before the link exists.
+        $stored = $this->onDiskName($app, $name);
+
+        if (! file_exists($app . '/' . $typed)) {
+            $this->markTestSkipped('needs a volume that folds Unicode case and normalisation (APFS)');
+        }
+
+        if ($linked && ! @link($app . '/' . $name, $app . '/l2.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        if ($mode !== 0755) {
+            $this->lock($app, $mode);
+        }
+
+        $file = $app . '/' . ($mode === 0755 ? $stored : $name);
+        $analyzer = static fn (array $patterns): JavaScriptFileAnalyzer => (new JavaScriptFileAnalyzer())->setBasePath($project)->setPaths([$fileEntry ? 'app/' . $name : 'app'])->setExcludePatterns($patterns);
+
+        $this->assertContains($file, $analyzer([])->getPhpFilesPublic());
+        $this->assertNotContains($file, $analyzer(['app/' . $typed])->getPhpFilesPublic());
+
+        $walked = $analyzer([$pattern])->getPhpFilesPublic();
+        $this->assertNotContains($file, $walked);
+        $this->assertSame([], $analyzer([$pattern])->keptJavaScript([$file]));
+
+        if ($linked && ! $fileEntry) {
+            // The other link is a name of its own.
+            $this->assertContains($app . '/l2.php', $walked);
+        }
+    }
+
+    public function testAWildcardExcludeFoldsNoOtherNonAsciiName(): void
+    {
+        // Only a name the volume confirms is the literal folds: another
+        // letter, another stem, or a segment holding a wildcard, which is
+        // matched byte for byte (#271), keeps 'Éx.php'.
+        $this->requireIntl();
+        $project = $this->unreadableProject();
+        $app = $project . '/app';
+        file_put_contents($app . "/\u{c9}x.php", "<?php\n");
+        $file = $app . '/' . $this->onDiskName($app, "\u{c9}x.php");
+
+        if (! file_exists($app . "/\u{e9}x.php")) {
+            $this->markTestSkipped('needs a volume that folds Unicode case (APFS)');
+        }
+
+        if (! @link($app . "/\u{c9}x.php", $app . '/l2.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        foreach (["*/\u{eb}x.php", "*/\u{e9}y.php", "*/\u{e9}*.php", "*/\u{e9}?.php", "*/\u{e9}x.php/*", "*/x\u{e9}x.php"] as $pattern) {
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath($project)->setPaths(['app'])->setExcludePatterns([$pattern]);
+
+            $this->assertContains($file, $analyzer->getPhpFilesPublic(), bin2hex($pattern));
+            $this->assertSame([$file], $analyzer->keptJavaScript([$file]), bin2hex($pattern));
+        }
+    }
+
+    public function testAWildcardExcludeKeepsANonAsciiCaseVariantWhereNamesKeepCase(): void
+    {
+        // The true positive: on a case-sensitive volume 'Éx.php' and its
+        // link 'éx.php' are two names, so '*' + '/éx.php' drops one only.
+        $this->requireIntl();
+        $project = $this->caseSensitiveHardLinks("\u{c9}x.php", "\u{e9}x.php");
+        $upper = $project . "/app/\u{c9}x.php";
+        $analyzer = (new JavaScriptFileAnalyzer())->setBasePath($project)->setPaths(["app/\u{c9}x.php", "app/\u{e9}x.php"])->setExcludePatterns(["*/\u{e9}x.php"]);
+
+        $this->assertSame([$upper], $analyzer->getPhpFilesPublic());
+        $this->assertSame([$upper], $analyzer->keptJavaScript([$upper]));
+
+        chmod($project . '/app', 0755);
+
+        $this->assertSame([$upper], $analyzer->getPhpFilesPublic());
+        $this->assertSame([$upper], $analyzer->keptJavaScript([$upper]));
+    }
+
+    public function testAUnicodeCaseFoldAfterAWildcardOnADeepChainCostsAboutWhatTheStoredSpellingDoes(): void
+    {
+        // '*' + '/éd/*.php' against an on-disk 'Éd' lined up by neither
+        // quick attempt, whose aligner admitted only the literal's own
+        // spellings, so every file below it was confirmed through the
+        // search of every alignment, growing with depth squared (#281
+        // review: 0.101 s at 200 levels, 0.566 s at 400, against 0.015 s
+        // and 0.048 s for an NFD 'e' + U+0301 'd'). CPU time, best of three.
+        $this->requireIntl();
+        $chain = function (string $base, int $depth): void {
+            $dir = $base . "/app/z/\u{c9}d";
+            mkdir($dir, 0777, true);
+
+            for ($i = 0; $i < $depth; $i++) {
+                touch($dir . '/F.php');
+                $dir .= '/d';
+                mkdir($dir);
+            }
+        };
+        $chain($this->testDir . '/proj281s', 150);
+        $chain($this->testDir . '/proj281d', 300);
+
+        if (! is_dir($this->testDir . "/proj281s/app/z/\u{e9}d")) {
+            $this->markTestSkipped('needs a volume that folds Unicode case (APFS)');
+        }
+
+        foreach (["*/\u{e9}d/*.php", "*/z*/\u{e9}d/*.php", "*/E\u{301}D/*.php"] as $pattern) {
+            $this->assertSame([], (new ConcreteFileAnalyzer())->setBasePath($this->testDir . '/proj281s')->setPaths(['app'])->setExcludePatterns([$pattern])->getPhpFilesPublic(), bin2hex($pattern));
+
+            // The walk itself grows with depth squared (each level's path
+            // is longer), so the fold is bounded by the same exclude typed
+            // as stored, at both depths, not by its own growth.
+            foreach (['/proj281s', '/proj281d'] as $tree) {
+                $folded = $this->walkSeconds($this->testDir . $tree, ['app'], [$pattern]);
+                $exact = $this->walkSeconds($this->testDir . $tree, ['app'], [str_replace(["\u{e9}d", "E\u{301}D"], "\u{c9}d", $pattern)]);
+
+                $this->assertLessThan(6 * $exact + 0.02, $folded, sprintf('%s%s: folded %.3fs, as stored %.3fs', bin2hex($pattern), $tree, $folded, $exact));
+            }
+        }
+    }
+
+    public function testADottedCapitalIFoldBehindAnAsciiDecoyCostsWhatItDoesWithoutOne(): void
+    {
+        // '*' + '/İd/*.php' against an NFD 'I' + U+0307 'D' below an ASCII
+        // 'id': lowercased one code point at a time 'İ' is 'i', so the
+        // aligner, reading 'İ' as any of its cases, bound earliest on 'id',
+        // which no volume folds into 'İd'; every file then fell to the
+        // search of every alignment (#281 review: 0.583 s at 300 levels
+        // against 0.041 s on master). A case that folds otherwise than the
+        // character is no reading of it. CPU time, best of three.
+        $this->requireIntl();
+        $chain = function (string $base, string $top, int $depth): void {
+            $dir = $base . '/app/' . $top;
+            mkdir($dir, 0777, true);
+
+            for ($i = 0; $i < $depth; $i++) {
+                touch($dir . '/F.php');
+                $dir .= '/d';
+                mkdir($dir);
+            }
+        };
+        $chain($this->testDir . '/proj281decoy', "id/I\u{307}D", 300);
+        $chain($this->testDir . '/proj281plain', "q/I\u{307}D", 300);
+        $pattern = "*/\u{130}d/*.php";
+
+        if (! is_dir($this->testDir . "/proj281plain/app/q/\u{130}d")) {
+            $this->markTestSkipped('needs a volume that folds Unicode case and normalisation (APFS)');
+        }
+
+        $this->assertSame([], (new ConcreteFileAnalyzer())->setBasePath($this->testDir . '/proj281decoy')->setPaths(['app'])->setExcludePatterns([$pattern])->getPhpFilesPublic());
+
+        $decoy = $this->walkSeconds($this->testDir . '/proj281decoy', ['app'], [$pattern]);
+        $plain = $this->walkSeconds($this->testDir . '/proj281plain', ['app'], [$pattern]);
+        $this->assertLessThan(3 * $plain + 0.03, $decoy, sprintf('decoy %.3fs, none %.3fs', $decoy, $plain));
+    }
+
+    public function testAFoldingLiteralsCaseVariantsAreReadFromItsFirstNonAsciiCharacter(): void
+    {
+        // The filter's further needles: the first non-ASCII character of
+        // the literal's NFC in its other cases, between its ASCII runs, less
+        // those stripos() already finds through a spelling (#281).
+        $this->requireIntl();
+        $variants = new \ReflectionMethod(AbstractFileAnalyzer::class, 'caseVariantNeedles');
+        $holds = new \ReflectionMethod(AbstractFileAnalyzer::class, 'holdsEvery');
+        $kept = new \ReflectionProperty(AbstractFileAnalyzer::class, 'caseVariantNeedles');
+
+        $this->assertSame(["\u{c9}x.php"], $variants->invoke(null, ["\u{e9}x.php", "e\u{301}x.php"]));
+        $this->assertSame(["CAF\u{e9}.php"], $variants->invoke(null, ["CAFE\u{301}.php", "CAF\u{c9}.php"]));
+        // KELVIN SIGN is 'K' in NFC, which the spellings already hold.
+        $this->assertSame([], $variants->invoke(null, ["\u{212A}1", 'K1']));
+        $this->assertSame([], $variants->invoke(null, ["\u{e9}x.php", "e\u{301}x.php"], false));
+        // A variant with no non-ASCII byte names no folding name: 'Sd' for 'ſd'.
+        $this->assertSame([], $variants->invoke(null, ["\u{17f}d"]));
+
+        $this->assertTrue($holds->invoke(null, "app/\u{c9}x.php", [["\u{e9}x.php", "e\u{301}x.php"]], true));
+        $this->assertFalse($holds->invoke(null, "app/\u{c9}x.php", [["\u{e9}x.php", "e\u{301}x.php"]]));
+        $this->assertFalse($holds->invoke(null, "app/Se\u{301}rvice1/F1.php", [["\u{e9}1", "e\u{301}1"]], true));
+
+        // The aligner reads each non-ASCII character as any of its cases.
+        $aligned = new \ReflectionMethod(AbstractFileAnalyzer::class, 'caseFormsPattern');
+        $this->assertSame(["(?:\u{e9}|e\u{301}|\u{c9})d"], $aligned->invoke(null, "e\u{301}d"));
+        $this->assertSame([], $aligned->invoke(null, "\u{212A}1"));
+        $this->assertSame([], $aligned->invoke(null, "\u{e9}d", false));
+        // Only cases that fold as the character does: not 'i' for 'İ'.
+        $this->assertSame(["(?:\u{130}|I\u{307})d"], $aligned->invoke(null, "\u{130}d"));
+        $this->assertSame(["(?:\u{17f}|S)x"], $aligned->invoke(null, "\u{17f}x"));
+
+        // Kept for the process, and dropped once it holds 4096 literals.
+        try {
+            $kept->setValue(null, array_fill_keys(array_map(static fn (int $i): string => "\u{e9}{$i}", range(1, 4096)), []));
+            $this->assertTrue($holds->invoke(null, "app/\u{c9}x.php", [["\u{e9}x.php", "e\u{301}x.php"]], true));
+            $this->assertSame(["\u{e9}x.php" => ["\u{c9}x.php"]], $kept->getValue());
+        } finally {
+            $kept->setValue(null, []);
         }
     }
 }
