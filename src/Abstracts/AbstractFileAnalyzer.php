@@ -283,7 +283,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * the relative base 'p', 'p/' names '<base>/p', not every pathname
      * 'p/...' under the base. Matched against the relative path
      * excludeRelativePath() answers, outside the base or not, as before
-     * #185. Computed and cleared with $respelledExcludePatterns.
+     * #185, and against the path's spelling under the base
+     * (baseRelativePath()), so '<cwd>/proj/app/Http/H.php' under the base
+     * 'proj' is covered by '/app/Http/*' as the walk's 'proj/app/Http/H.php'
+     * is (#246). Computed and cleared with $respelledExcludePatterns.
      *
      * @var list<string>
      */
@@ -304,6 +307,41 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * @var list<string>
      */
     private array $resolvedExcludePatterns = [];
+
+    /**
+     * Under a relative base, each compiled exclude pattern with a leading
+     * '/' and a literal prefix (literalPrefix()) of at least one segment,
+     * as written: '<T>/*' and '<T>/pr?j/app/Http/*' under the base 'proj'
+     * (#245). Matched only against a path's spelling under the base
+     * (baseRelativePath()) joined onto the base resolved ($realBase): the
+     * pathname the walk gets under an absolute base spelled as the base's
+     * real path, which such a pattern matches as written there, so the
+     * answer is always that base's. Its other readings need its literal
+     * prefix to spell the whole base, so one stopping above the base, or
+     * with a wildcard before or among the base's segments, excluded
+     * nothing under a relative base. Nothing of the pattern is resolved:
+     * a '..' in it, or a link inside the base ('<base>/up/*' through 'up'
+     * to the base's parent), meets no real path, as it meets none of that
+     * base's pathnames; a pattern spelled through a link to an ancestor of
+     * the base (a symlinked working directory) is not read either. A
+     * pattern with no literal segment ('/*', '/*' + '/app/*') is left out,
+     * as under the base '.' '/*' covers nothing; so is every relative
+     * pattern, which never met the working directory's segments under a
+     * relative base and still does not. Computed with
+     * $resolvedExcludePatterns, so it follows the working directory, and
+     * empty under an absolute base, whose pathnames the patterns as
+     * written already meet.
+     *
+     * @var list<string>
+     */
+    private array $absoluteSpellingExcludePatterns = [];
+
+    /**
+     * The base resolved by realpath(), where it is relative and resolves
+     * to a path starting with '/', that $absoluteSpellingExcludePatterns is
+     * matched against (#245); null otherwise. Computed with them.
+     */
+    private ?string $realBase = null;
 
     /**
      * A folded reading of each exclude reading above that has a whole
@@ -474,6 +512,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
         $this->resolvedExcludePatterns = [];
+        $this->absoluteSpellingExcludePatterns = [];
         $this->foldedExcludePatterns = [];
         $this->foldedNames = [];
         $this->foldedVerdicts = [];
@@ -543,6 +582,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
         $this->resolvedExcludePatterns = [];
+        $this->absoluteSpellingExcludePatterns = [];
         $this->foldedExcludePatterns = [];
         $this->foldedNames = [];
         $this->foldedVerdicts = [];
@@ -576,6 +616,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
         $this->resolvedExcludePatterns = [];
+        $this->absoluteSpellingExcludePatterns = [];
         $this->foldedExcludePatterns = [];
         $this->foldedNames = [];
         $this->foldedVerdicts = [];
@@ -926,6 +967,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
         $this->resolvedExcludePatterns = [];
+        $this->absoluteSpellingExcludePatterns = [];
         $this->foldedExcludePatterns = [];
         $this->foldedNames = [];
         $this->foldedVerdicts = [];
@@ -1202,15 +1244,20 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * pattern with a leading '/' that resolves to somewhere under the base,
      * its bare reading (resolvedPatternReadings()), respelled
      * (onDiskPattern()), in $resolvedExcludePatterns unless an identical
-     * one is already there, with its folded reading ('base'); and the base
+     * one is already there, with its folded reading ('base'); the base
      * made absolute ($absoluteBase), which baseRelativePath() places paths
-     * by. Each depends on what the base names, which for a relative base,
-     * or the working directory a base never set falls back to, changes
+     * by; and the absolute patterns matched against a path spelled under
+     * the base resolved ($absoluteSpellingExcludePatterns, $realBase,
+     * #245). Each depends on what the base names, which for a relative
+     * base, or the working directory a base never set falls back to, changes
      * with the working directory: ensureExcludeReadings() calls this again
      * when it does ($resolvedBase), replacing these readings and nothing
-     * else. The pattern as written, its respelling and its #131 reading are
-     * computed once per configuration or walk, exactly as master computes
-     * and keeps them, so a change of directory never loses one. Only
+     * else but the names the folded readings probed ($foldedNames and the
+     * listings beside it), which are keyed by their directory as spelled,
+     * relative under a relative base or '.', and so name other directories
+     * after a chdir() (#274). The pattern as written, its respelling and
+     * its #131 reading are computed once per configuration or walk,
+     * exactly as master computes and keeps them, so a change of directory never loses one. Only
      * under fenced().
      */
     private function resolvedReadings(string $basePath): void
@@ -1220,10 +1267,24 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->resolvedBase = self::absoluteBaseOf($basePath);
         $this->absoluteBase = self::isAbsolutePath($basePath) ? null : $this->resolvedBase;
         $this->resolvedExcludePatterns = [];
+        $this->absoluteSpellingExcludePatterns = [];
+        // The names a folded reading probed are keyed by their directory as
+        // spelled, relative under a relative base or '.', so they name other
+        // directories once the base does (#274).
+        $this->foldedNames = [];
         $this->foldedVerdicts = [];
+        $this->foldListings = [];
+        $this->foldNormalForms = [];
         $this->foldedExcludePatterns = array_values(array_filter($this->foldedExcludePatterns, static fn (array $folded): bool => $folded[3] !== 'base'));
 
-        foreach ($this->compiledExcludeSources as $pattern) {
+        $realBase = $this->absoluteBase === null || str_contains($basePath, "\0") ? false : @realpath($basePath);
+        $this->realBase = is_string($realBase) && str_starts_with($realBase, '/') ? $realBase : null;
+
+        foreach ($this->compiledExcludeSources as $i => $pattern) {
+            if ($this->realBase !== null && str_starts_with($pattern, '/') && self::literalPrefix($pattern) !== '') {
+                $this->absoluteSpellingExcludePatterns[] = $this->compiledExcludePatterns[$i];
+            }
+
             foreach (self::resolvedPatternReadings($basePath, $pattern) as $resolved) {
                 $resolved = $this->onDiskPattern($basePath, $resolved);
                 $regex = self::compileExcludePattern($resolved);
@@ -3550,10 +3611,32 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         // reading resolved under the base (#185-#187) is matched only
         // against the path's spelling under the base (baseRelativePath()),
         // or '<link to base>/*', read '*', covered every path anywhere.
-        foreach ([$path, ...$this->typedSpellings($path)] as $spelling) {
-            $underBase = self::baseRelativePath($spelling, $basePath, $this->absoluteBase);
+        // The base made absolute is lexical, so under a base holding '..'
+        // ('../proj') an absolute path is also placed by the base resolved
+        // ($realBase), as the walk's spelling of the same file is (#246).
+        $underBase = fn (string $spelling, string $base, ?string $absolute): ?string => self::baseRelativePath($spelling, $base, $absolute)
+            ?? ($this->realBase === null ? null : self::baseRelativePath($spelling, $base, $this->realBase));
 
-            if ($this->matchesExcludePattern(ltrim(self::excludeRelativePath($spelling, $basePath), '/'), $spelling, $underBase, $basePath)) {
+        foreach ([$path, ...$this->typedSpellings($path)] as $spelling) {
+            $under = $underBase($spelling, $basePath, $this->absoluteBase);
+
+            if ($this->matchesExcludePattern(ltrim(self::excludeRelativePath($spelling, $basePath), '/'), $spelling, $under, $basePath)) {
+                return true;
+            }
+
+            // Under the base '.' or an absolute base, a spelling under it
+            // that does not start with the base as stored is also judged as
+            // the walk spells it, the base and all: 'vendor/V.php' as
+            // './vendor/V.php' or '<base>/vendor/V.php', which '*' +
+            // '/vendor/*' and '<T>/*' meet as they meet the walk's (#246).
+            // Under any other base an absolute spelling is already placed
+            // ($absoluteSpellingExcludePatterns) and a relative one is the
+            // working directory's.
+            $root = rtrim($basePath, '/\\');
+            $walked = ($basePath === '.' ? '.' : $root).'/'.$under;
+
+            if ($under !== null && ($basePath === '.' || self::isAbsolutePath($basePath)) && ! self::startsWithBase($spelling, $root)
+                && $this->matchesExcludePattern(ltrim(self::excludeRelativePath($walked, $basePath), '/'), $walked, self::baseRelativePath($walked, $basePath, $this->absoluteBase), $basePath)) {
                 return true;
             }
         }
@@ -3568,9 +3651,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $foldedAbsoluteBase = $this->absoluteBase === null ? null : self::withSlashesFolded($this->absoluteBase);
 
         foreach ([$folded, ...$this->typedSpellings($folded)] as $spelling) {
-            $underBase = self::baseRelativePath($spelling, $foldedBase, $foldedAbsoluteBase);
-
-            if ($this->matchesExcludePattern(self::foldedRelativePath($spelling, $basePath, $foldedBase), $spelling, $underBase, $basePath)) {
+            if ($this->matchesExcludePattern(self::foldedRelativePath($spelling, $basePath, $foldedBase), $spelling, $underBase($spelling, $foldedBase, $foldedAbsoluteBase), $basePath)) {
                 return true;
             }
         }
@@ -3585,8 +3666,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * isExcludedPath()'s passes alike, and so by the walk. The patterns as
      * written and respelled are matched against it too, which only adds:
      * '<cwd>/proj/app/H.php' under the base 'proj' matches 'app/*' as the
-     * walk's 'proj/app/H.php' does. The #131 readings are not: they match
-     * the relative path excludeRelativePath() answers, exactly as before.
+     * walk's 'proj/app/H.php' does, and so are the #131 readings, beside
+     * the relative path excludeRelativePath() answers (#246).
      *
      * - A path that starts with the base as stored, on a segment boundary,
      *   is the part after it, as the walk's pathnames are. On POSIX the
@@ -3808,10 +3889,14 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * $underBase is $path's spelling under the base (baseRelativePath()),
      * null where it does not lie under it. Only it is matched by the
      * readings under the base ($resolvedExcludePatterns: #185, #186, #187)
-     * and their folded readings. The #131 readings and theirs are matched
-     * against $relativePath, as they always were. The patterns as written
-     * and respelled are matched against both, so the walk's and a
-     * consumer's spelling of one file agree.
+     * and their folded readings, and, joined onto the base resolved,
+     * by the absolute patterns $absoluteSpellingExcludePatterns holds
+     * (#245). The #131 readings and theirs, and the patterns as written and
+     * respelled, are matched against both, so the walk's and a consumer's
+     * spelling of one file agree (#246). A folded reading's match is asked
+     * of the disk for $path, and, where $path does not start with the base
+     * as stored, for its spelling under the base as the walk spells it:
+     * 'app/Http/H.php' under the base '.' as './app/Http/H.php'.
      */
     private function matchesExcludePattern(?string $relativePath, string $path, ?string $underBase, string $basePath): bool
     {
@@ -3843,7 +3928,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         }
 
         foreach ($this->projectRelativeExcludePatterns as $regex) {
-            foreach ($relativePaths as $relative) {
+            foreach ($everyRelative as $relative) {
                 if (preg_match($regex, $relative) === 1) {
                     return true;
                 }
@@ -3858,7 +3943,23 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             }
         }
 
-        $subjects = ['relative' => $relativePaths, 'base' => $baseRelatives];
+        if ($underBase !== null && $this->realBase !== null && $this->absoluteSpellingExcludePatterns !== []) {
+            $absolute = rtrim($this->realBase, '/').'/'.($below ?? $underBase);
+
+            foreach ($this->absoluteSpellingExcludePatterns as $regex) {
+                if (preg_match($regex, $absolute) === 1) {
+                    return true;
+                }
+            }
+        }
+
+        $subjects = ['relative' => $everyRelative, 'base' => $baseRelatives];
+        // $path as the walk spells it below the base, for a spelling of it
+        // that does not start with the base as stored (#246): only a path
+        // that does can be asked of the disk (foldsOnDisk()), and every
+        // subject under the base is a tail of this one.
+        $root = rtrim($basePath, '/\\');
+        $anchored = $underBase === null || self::startsWithBase($path, $root) ? null : $root.'/'.$underBase;
 
         // Whether $path holds a non-ASCII byte below the base, where alone
         // a name can fold (foldsOnDisk()): every subject is a tail of it,
@@ -3923,7 +4024,8 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
                     continue;
                 }
 
-                $covers = $this->foldsOnDisk($path, $subject, $segments, $cased, $normal);
+                $covers = $this->foldsOnDisk($path, $subject, $segments, $cased, $normal)
+                    || ($anchored !== null && $this->foldsOnDisk($anchored, $subject, $segments, $cased, $normal));
 
                 if ($key !== null) {
                     if (count($this->foldedVerdicts) >= 4096) {
@@ -3979,8 +4081,17 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     {
         $root = rtrim($this->getBasePath(), '/\\');
 
-        return str_starts_with($path, $root) && in_array(substr($path, strlen($root), 1), ['/', DIRECTORY_SEPARATOR], true)
-            && preg_match('/[\x80-\xff]/', substr($path, strlen($root))) === 1;
+        return self::startsWithBase($path, $root) && preg_match('/[\x80-\xff]/', substr($path, strlen($root))) === 1;
+    }
+
+    /**
+     * Whether $path starts with $root, the base as stored with its trailing
+     * separators trimmed, on a segment boundary: where alone a name can be
+     * asked of the disk (foldsOnDisk()). Pure string work.
+     */
+    private static function startsWithBase(string $path, string $root): bool
+    {
+        return str_starts_with($path, $root) && in_array(substr($path, strlen($root), 1), ['/', DIRECTORY_SEPARATOR], true);
     }
 
     /**
@@ -4000,8 +4111,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * Only names below the base as a string fold, where the walk's names
      * come from: one of the base's own segments, or a path that does not
      * start with the base, is matched as written and stays a miss, as
-     * onDiskPattern() leaves the base alone. A path that starts with the
-     * base and leaves it through '..' ('<base>/../other/Http/O.php', as
+     * onDiskPattern() leaves the base alone; matchesExcludePattern() asks
+     * again for such a path's spelling under the base (#246). A path that
+     * starts with the base and leaves it through '..' ('<base>/../other/Http/O.php', as
      * the walk spells an entry '../other') is asked of the disk like any
      * other, so its segments fold where that volume folds them. The base
      * is resolved here, outside any fence: getBasePath() may be
@@ -4017,8 +4129,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
 
         // On Windows the relative path reads '\' as '/' (excludeRelativePath()),
         // so the tail is compared that way.
-        if (! str_starts_with($path, $root) || ! in_array(substr($path, strlen($root), 1), ['/', DIRECTORY_SEPARATOR], true)
-            || $at < 0 || str_replace('\\', '/', substr($path, $at)) !== str_replace('\\', '/', $subject)) {
+        if (! self::startsWithBase($path, $root) || $at < 0 || str_replace('\\', '/', substr($path, $at)) !== str_replace('\\', '/', $subject)) {
             return false;
         }
 
