@@ -327,6 +327,16 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     private array $foldedExcludePatterns = [];
 
     /**
+     * The first non-ASCII byte of every case variant (caseVariantNeedles(),
+     * #281) of a folding literal in $foldedExcludePatterns, each once: a
+     * path holding none of them holds no variant, and is searched for none
+     * (matchesExcludePattern()). Added to by foldReading(), cleared by
+     * excludeReadings(); one left over from a reading since dropped only
+     * costs a search.
+     */
+    private string $variantLeads = '';
+
+    /**
      * For each directory below the base a folded exclude probed (sameName(),
      * #133), keyed by it with a trailing '/' and then by '<as typed in the
      * pattern>/<as in the path>', whether the two are one on-disk name, so
@@ -405,6 +415,15 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * @var array<string, array{names: list<string>, forms: array<string, string>, folds?: array<string, string>}>
      */
     private static array $keptForms = [];
+
+    /**
+     * caseVariantNeedles() for each folding literal it was asked about
+     * (#281), a pure function of the literal, so kept for the process.
+     * Dropped once it holds 4096 literals.
+     *
+     * @var array<string, list<string>>
+     */
+    private static array $caseVariantNeedles = [];
 
     /**
      * Whether $respelledExcludePatterns, $projectRelativeExcludePatterns
@@ -1171,6 +1190,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $this->respelledExcludePatterns = [];
         $this->projectRelativeExcludePatterns = [];
         $this->foldedExcludePatterns = [];
+        $this->variantLeads = '';
         $fold = $this->foldReading(...);
 
         foreach ($this->compiledExcludeSources as $pattern) {
@@ -1266,6 +1286,14 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
 
         if ($folded !== null) {
             $this->foldedExcludePatterns[] = [...$folded, $against];
+
+            foreach ($folded[1][2] ?? [] as $spellings) {
+                foreach (self::$caseVariantNeedles[$spellings[0]] ??= self::caseVariantNeedles($spellings) as $needle) {
+                    // Every variant holds one (caseVariantNeedles()).
+                    preg_match('/[\x80-\xff]/', $needle, $lead);
+                    $this->variantLeads .= str_contains($this->variantLeads, $lead[0] ?? '') ? '' : ($lead[0] ?? '');
+                }
+            }
         }
     }
 
@@ -1293,9 +1321,12 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * that holds a non-ASCII byte and is valid UTF-8 also folds its
      * Unicode normalisation (#189): NFC 'café' in '*' + '/café/*' names an
      * NFD 'café' on disk, as the literal prefix already does through
-     * onDiskPattern(). Only normalisation: 'CAFÉ' still does not name
-     * 'café' (#133). A segment holding a wildcard is matched byte for
-     * byte, in either form, as before: read in a normal form, a glob's
+     * onDiskPattern(), and its Unicode case (#281): 'CAFÉ' and NFD
+     * 'CAFE' + U+0301 name 'café' where the volume folds them, as the walk
+     * and a literal exclude already take them for one name (the filter
+     * finds such a name through caseVariantNeedles(), segmentFolds()
+     * through caselessAlike()). A segment holding a wildcard is matched
+     * byte for byte, in either form, as before: read in a normal form, a glob's
      * alignments multiply with the names it could span. Such a pattern
      * also gets its normal reading (matchesExcludePattern()), as [a filter
      * matched against a path as it is: the case-insensitive regex with
@@ -1368,7 +1399,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             $own = $lettered ? [['(?i:'.preg_quote($segment, '#').')', true]] : self::globUnits($segment);
             $filter = [...$filter, ...$separator, ['()', true], ...($forms ? [[$bindable && ! $last ? '[^/\n]*' : '[^/]*', $bindable]] : $own)];
             $aligner = [...$aligner, ...$separator, ['()', true], ...($forms ? [[
-                '(?i:'.implode('|', array_map(static fn (string $spelling): string => preg_quote($spelling, '#'), $spellings)).')'.($last ? '\n?' : ''),
+                '(?i:'.implode('|', [...array_map(static fn (string $spelling): string => preg_quote($spelling, '#'), $spellings), ...self::caseFormsPattern($segment)]).')'.($last ? '\n?' : ''),
                 $bindable,
             ]] : $own)];
             $segments[] = [
@@ -1399,6 +1430,38 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             isset($folds['forms']) ? ['#^'.self::globBody($filter).'$#', isset($folds['ascii']), $needles, $letters, '#^'.self::globBody($aligner).'$#'] : null,
             $segments,
         ];
+    }
+
+    /**
+     * The aligner's further reading of $segment, a folding literal that
+     * holds a non-ASCII byte and is valid UTF-8 (foldedPattern()), as a
+     * one-item list: its NFC with each non-ASCII character read as any of
+     * its caseForms() (#281), so an on-disk 'Éd' or 'E' + U+0301 'd' lines
+     * '*' + '/éd/*' up as 'éd' does, and the file is not confirmed through
+     * the search of every alignment, which grows with depth squared (#281
+     * review). Only an alignment: segmentFolds() still checks each name,
+     * so a name mixing cases no volume folds is turned away there. None
+     * where the NFC holds no non-ASCII character (KELVIN SIGN, read as 'K'
+     * by its spellings already), or without IntlChar or mbstring ($mbstring
+     * is false in tests only).
+     *
+     * @return list<string>
+     */
+    private static function caseFormsPattern(string $segment, ?bool $mbstring = null): array
+    {
+        $nfc = self::nfc($segment);
+
+        if (! class_exists(\IntlChar::class) || ! ($mbstring ?? function_exists('mb_ord')) || preg_match('/[\x80-\xff]/', $nfc) !== 1) {
+            return [];
+        }
+
+        $pattern = '';
+
+        foreach (preg_split('//u', $nfc, -1, PREG_SPLIT_NO_EMPTY) ?: [] as $char) {
+            $pattern .= strlen($char) === 1 ? preg_quote($char, '#') : '(?:'.implode('|', array_map(static fn (string $form): string => preg_quote($form, '#'), self::caseForms($char))).')';
+        }
+
+        return [$pattern];
     }
 
     /**
@@ -3871,6 +3934,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         // the base here, and read from the relative path, which is $path
         // below the base, where there is one.
         $nonAscii = null;
+        // Whether $path holds a byte a case variant starts its non-ASCII
+        // part with ($variantLeads), asked once for every reading.
+        $leads = null;
         $belowBase = fn (): bool => $relativePath !== null ? preg_match('/[\x80-\xff]/', $relativePath) === 1 : $this->nonAsciiBelowBase($path);
 
         foreach ($this->foldedExcludePatterns as $reading => [$cased, $normal, $segments, $against]) {
@@ -3881,6 +3947,14 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             }
 
             $starLast = $segments[count($segments) - 1][3] === 0;
+            // Whether $path holds the case variants of every folding literal
+            // it lacks a spelling of (caseVariantNeedles(), #281): asked once
+            // per reading, of $path, which holds every subject's names, and
+            // only where $path holds a byte one of them leads with and a
+            // non-ASCII byte lies below the base, which every variant holds;
+            // then a subject is searched for them only where $path holds
+            // them, so a miss costs what it did before.
+            $variants = null;
 
             // The first segment compiled as written, which is all
             // dotBaseSubjects() reads.
@@ -3899,7 +3973,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
                     continue;
                 }
 
-                $filter = $normal !== null && ($anyName || ($nonAscii ??= $belowBase())) && self::holdsEvery($subject, $normal[2]) ? $normal[0] : $cased;
+                $held = $normal !== null && ($anyName || ($nonAscii ??= $belowBase())) && (self::holdsEvery($subject, $normal[2])
+                    || (($variants ??= ($leads ??= $this->variantLeads !== '' && strpbrk($path, $this->variantLeads) !== false) && ($nonAscii ??= $belowBase()) && self::holdsEvery($path, $normal[2], true))
+                        && self::holdsEvery($subject, $normal[2], true)));
+                $filter = $held ? $normal[0] : $cased;
 
                 if ($filter === null || preg_match($filter, $subject) === 0) {
                     continue;
@@ -3949,17 +4026,30 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * only where it holds the segment as written, in NFC or in NFD (#189).
      * So the normal reading's filter, which reads such a segment as any
      * name, and the search behind it, run only for a path that can fold,
-     * and no name is normalised for the rest. A name that is canonically
+     * and no name is normalised for the rest. With $caseless, a list none
+     * of whose byte strings is there is still held where the subject holds
+     * one of the first one's case variants (caseVariantNeedles(), #281), so
+     * an 'Éx.php' reads as 'éx.php'; else a name that is canonically
      * equivalent yet holds none of them is not folded: one stored mixing
      * the two forms ('é' + 'a' + U+0308), one holding a singleton (ANGSTROM
      * SIGN, OHM SIGN), or one with marks out of canonical order.
      *
      * @param list<list<string>> $needles
      */
-    private static function holdsEvery(string $subject, array $needles): bool
+    private static function holdsEvery(string $subject, array $needles, bool $caseless = false): bool
     {
         foreach ($needles as $spellings) {
             foreach ($spellings as $needle) {
+                if (stripos($subject, $needle) !== false) {
+                    continue 2;
+                }
+            }
+
+            if (! $caseless) {
+                return false;
+            }
+
+            foreach (self::$caseVariantNeedles[$spellings[0]] ??= self::caseVariantNeedles($spellings) as $needle) {
                 if (stripos($subject, $needle) !== false) {
                     continue 2;
                 }
@@ -3969,6 +4059,125 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         }
 
         return true;
+    }
+
+    /**
+     * The byte strings one of which, ASCII case folded, a name holds that
+     * differs from a folding literal holding a non-ASCII byte only in
+     * Unicode case and normal form (#281), where it holds none of the
+     * literal's $spellings (foldedPattern(), the literal as written
+     * first): the first non-ASCII character of the literal's NFC in each
+     * of its cases (IntlChar's lowercase, uppercase, titlecase and case
+     * fold, one code point each), each in NFC and in NFD, between the
+     * ASCII runs on either side of it, less those with no non-ASCII byte,
+     * which no folding name is ('Sd' for 'ſd'), and those stripos() would
+     * find alike with a spelling or an earlier one. So 'éx.php' gives 'Éx.php'
+     * and NFD 'CAFE' + U+0301 '.php' gives 'CAFé.php', which an NFC
+     * 'café.php' holds; the filter costs one stripos() more per variant,
+     * and a tree of 'Se' + U+0301 + 'rvice1' names under '*' + '/é1/*.php'
+     * is still not read for a fold. Only a filter: caselessAlike() and the
+     * volume decide (segmentFolds()), and confirm every fold. The needles
+     * come from the first non-ASCII character alone, so whether a name
+     * reaching the literal's case only through more than one code point
+     * folds depends on what that character admits: '*' + '/Éß.php' drops
+     * an on-disk 'ÉSS.php', whose 'É' a needle holds, while '*' + '/ßa.php'
+     * keeps 'SSa.php' and '*' + '/ÉSS.php' keeps 'Éß.php', which hold none.
+     * A name stored mixing the normal forms holds none either and is not
+     * folded, as before. None without ext-intl's IntlChar or mbstring
+     * ($mbstring is false in tests only). Kept for the process in
+     * $caseVariantNeedles.
+     *
+     * @param list<string> $spellings
+     * @return list<string>
+     */
+    private static function caseVariantNeedles(array $spellings, ?bool $mbstring = null): array
+    {
+        if (count(self::$caseVariantNeedles) >= 4096) {
+            self::$caseVariantNeedles = [];
+        }
+
+        if (! class_exists(\IntlChar::class) || ! ($mbstring ?? function_exists('mb_ord')) || preg_match('/^([\x00-\x7f]*)([^\x00-\x7f])([\x00-\x7f]*)/u', self::nfc($spellings[0]), $parts) !== 1) {
+            return [];
+        }
+
+        $needles = [];
+
+        foreach (self::caseForms($parts[2]) as $form) {
+            $needle = $parts[1] . $form . $parts[3];
+
+            // A name with no non-ASCII byte never folds (caselessAlike()).
+            if (preg_match('/[\x80-\xff]/', $needle) !== 1) {
+                continue;
+            }
+
+            foreach ($spellings as $seen) {
+                if (strcasecmp($seen, $needle) === 0) {
+                    continue 2;
+                }
+            }
+
+            $needles[] = $needle;
+        }
+
+        return $needles;
+    }
+
+    /**
+     * $char, one code point, in each of its cases (itself, then IntlChar's
+     * lowercase, uppercase, titlecase and case fold, one code point each),
+     * each in NFC and in NFD, less those strcasecmp() finds alike with an
+     * earlier one (#281): 'é' gives 'é', 'e' + U+0301 and 'É'. Only a case
+     * whose caselessForm() is the character's own: 'İ' lowercases to an
+     * ASCII 'i' one code point at a time, but folds to 'i' + U+0307, so no
+     * name folds 'id' into 'İd', and read as one the aligner bound '*' +
+     * '/İd/*' earliest on an ASCII 'id' above the real name, sending every
+     * file below to the search of every alignment (#281 review); 'ı' keeps
+     * no 'I' alike. 'ſ' keeps 's' and 'S', which fold as it does. Called
+     * only with ext-intl and mbstring loaded.
+     *
+     * @return list<string>
+     */
+    private static function caseForms(string $char): array
+    {
+        $code = (int) mb_ord($char, 'UTF-8');
+        $caseless = self::caselessForm($char);
+        $forms = [];
+
+        // FOLD_CASE_DEFAULT spelled out: PHP 8.1 requires the argument.
+        foreach ([$code, \IntlChar::tolower($code), \IntlChar::toupper($code), \IntlChar::totitle($code), \IntlChar::foldCase($code, \IntlChar::FOLD_CASE_DEFAULT)] as $case) {
+            $cased = (string) mb_chr((int) $case, 'UTF-8');
+
+            if (self::caselessForm($cased) !== $caseless) {
+                continue;
+            }
+
+            foreach ([$cased, (string) \Normalizer::normalize($cased, \Normalizer::FORM_D)] as $form) {
+                foreach ($forms as $seen) {
+                    if (strcasecmp($seen, $form) === 0) {
+                        continue 2;
+                    }
+                }
+
+                $forms[] = $form;
+            }
+        }
+
+        return $forms;
+    }
+
+    /**
+     * Whether $name and $literal, a folding literal that holds a non-ASCII
+     * byte and is valid UTF-8 (foldedPattern()), differ only in Unicode
+     * case and normal form (caselessForm(), #281): 'Éx.php' for 'éx.php',
+     * NFC 'café.php' for NFD 'CAFE' + U+0301 '.php'. Only from the string,
+     * which says no more than that the volume may hold them as one name
+     * (segmentFolds()). A name with no non-ASCII byte is left to
+     * strcasecmp(), as its NFC is. Only with mbstring loaded.
+     */
+    private static function caselessAlike(string $literal, string $name): bool
+    {
+        return preg_match('/[\x80-\xff]/', $name) === 1 && function_exists('mb_convert_case') && preg_match('//u', $name) === 1
+            && self::caselessForm($literal) === self::caselessForm($name);
     }
 
     /**
@@ -4166,8 +4375,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * For each name of $subject, at $starts, whether it could still fold
      * to what $segments spell (foldsAt()): null for a name none of the
      * folding literals spells otherwise but for ASCII case, or, where it
-     * folds normalisation, for case and normal form; true for such a name
-     * below the base ($root) that no earlier probe already found to be
+     * folds normalisation, for case and normal form, ASCII or Unicode
+     * (segmentFolds()); true for such a name below the base ($root) that
+     * no earlier probe already found to be
      * another name ($foldedNames); false for any other such name, one of
      * the base's own or one refused. Where no name is true, and the
      * volume keeps 'HTTP' and 'http', or the two forms of 'Café', apart,
@@ -4204,7 +4414,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
 
             foreach ($literals as $literal => $nfc) {
                 foreach (array_unique([$name, $bare]) as $read) {
-                    $alike = strcasecmp($literal, $read) === 0 || ($nfc !== null && strcasecmp($nfc, self::nfc($read)) === 0);
+                    $alike = strcasecmp($literal, $read) === 0 || ($nfc !== null && (strcasecmp($nfc, self::nfc($read)) === 0 || self::caselessAlike($literal, $read)));
 
                     if ($literal !== $read && $alike) {
                         $can = $can === true || ! $refused($literal.substr($name, strlen($read)));
@@ -4233,11 +4443,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * A folding literal spells it as written, where the two differ only in
      * ASCII case (#133; strcasecmp(), which no locale changes) or, where
      * it folds normalisation, in ASCII case and normal form (#189),
-     * compared in NFC: a non-ASCII case difference ('CAFÉ' for 'café')
-     * stays a miss, and an NFD 'CAFE' + U+0301 reaches an NFC 'café'
-     * through its ASCII 'E' no more than 'CAFÉ' does. It still reaches an
-     * NFD 'cafe' + U+0301, byte for byte an ASCII case variant, as it did
-     * before #189.
+     * compared in NFC, or in Unicode case and normal form (#281,
+     * caselessAlike()): 'CAFÉ' and NFD 'CAFE' + U+0301 for 'café', as the
+     * walk and a literal exclude fold them.
      *
      * The name must lie below the base ($root) and be one on-disk name
      * with the spelling in its directory (sameName()) - never decided from
@@ -4268,7 +4476,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $typed = null;
 
         foreach (array_unique([$run, substr($run, 0, strlen($run) - strlen($newline))]) as $bare) {
-            if ($typed === null && $literal !== null && (strcasecmp($literal, $bare) === 0 || ($nfc !== null && strcasecmp($nfc, self::nfc($bare)) === 0))) {
+            if ($typed === null && $literal !== null && (strcasecmp($literal, $bare) === 0 || ($nfc !== null && (strcasecmp($nfc, self::nfc($bare)) === 0 || self::caselessAlike($literal, $bare))))) {
                 $typed = $literal.($bare === $run ? '' : $newline);
             }
         }
@@ -4284,8 +4492,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
     }
 
     /**
-     * Whether $typed and $name, variants of each other in ASCII case (#133)
-     * or Unicode normalisation (#189), are one name in $dir. They must
+     * Whether $typed and $name, variants of each other in ASCII case (#133),
+     * Unicode normalisation (#189) or Unicode case (#281), are one name in
+     * $dir. They must
      * reach one file by lstat() dev and
      * inode, which a case-sensitive volume answers no to wherever they are
      * two names or one of them is none. A directory, or a file with one
