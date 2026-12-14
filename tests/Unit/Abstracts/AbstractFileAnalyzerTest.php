@@ -5467,9 +5467,10 @@ class AbstractFileAnalyzerTest extends TestCase
             // One volume: the nearest lettered segment answers.
             $this->assertSame($insensitive, $folds->invoke(null, $this->testDir . '/app'));
             $this->assertSame($insensitive, $folds->invoke(null, $this->testDir . '/mnt/1'));
-            // Nothing to resolve, or no lettered name to ask: no fold.
+            // Nothing to resolve: no fold. The root, with no lettered name
+            // of its own, asks a lettered directory it holds (#280), which
+            // testTheRootAnswersForItselfWhereNoAncestorHasALetter checks.
             $this->assertFalse($folds->invoke(null, $this->testDir . '/gone'));
-            $this->assertFalse($folds->invoke(null, '/'));
         } finally {
             // Removed here: the cleanup would follow them.
             @unlink($this->testDir . '/app');
@@ -14404,6 +14405,574 @@ class AbstractFileAnalyzerTest extends TestCase
             $this->assertSame(["\u{e9}x.php" => ["\u{c9}x.php"]], $kept->getValue());
         } finally {
             $kept->setValue(null, []);
+        }
+    }
+
+    // =========================================================================
+    // Hard-linked spellings walked twice - ShieldCI/analyzers-core#278, #279,
+    // #280, #282
+    //
+    // A hard-linked file named under two spellings the volume takes for one
+    // name was walked twice: NFC and NFD below 0111 on a case-sensitive
+    // volume that folds normal form; Unicode case pairs APFS folds beyond
+    // HFS+'s case table; case spellings with no lettered directory name and
+    // more links than its own spellings can prove; and below a listable
+    // directory, a typed spelling several listed links match caselessly.
+    // =========================================================================
+
+    /**
+     * A $fs image attached at '<T>/<name>', skipping where hdiutil is
+     * missing or cannot attach one (macOS only).
+     */
+    private function attachedImage(string $fs, string $name, string $size = '8m'): string
+    {
+        if (PHP_OS_FAMILY !== 'Darwin' || ! is_executable('/usr/bin/hdiutil')) {
+            $this->markTestSkipped('needs hdiutil (macOS) to attach a disk image');
+        }
+
+        $image = $this->testDir . '/' . $name . '.dmg';
+        $mount = $this->testDir . '/' . $name;
+        mkdir($mount);
+        exec('/usr/bin/hdiutil create -quiet -size ' . $size . ' -fs ' . escapeshellarg($fs) . ' -volname ' . $name . ' -layout NONE ' . escapeshellarg($image) . ' 2>&1', $out, $created);
+        exec('/usr/bin/hdiutil attach -quiet -nobrowse -noverify -mountpoint ' . escapeshellarg($mount) . ' ' . escapeshellarg($image) . ' 2>&1', $out, $attached);
+
+        if ($created !== 0 || $attached !== 0) {
+            $this->markTestSkipped('hdiutil could not attach an image here: ' . implode(' ', $out));
+        }
+
+        return $mount;
+    }
+
+    public function testNormalFormSpellingsOfAHardLinkedFileYieldOnceOnACaseSensitiveImage(): void
+    {
+        // Case-sensitive APFS keeps case but folds normal form: NFC and NFD
+        // 'café.php' are one name of a file with a second link, so below
+        // 0111 the walk takes them for one on macOS (#278). Case stays
+        // apart there.
+        $this->requireIntl();
+        $mount = $this->attachedImage('Case-sensitive APFS', 'cs278');
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            $nfc = "caf\u{E9}.php";
+            $nfd = "cafe\u{301}.php";
+            file_put_contents($app . '/' . $nfc, "<?php\n");
+            $this->assertTrue(link($app . '/' . $nfc, $app . '/l1.php'));
+            file_put_contents($app . "/\u{C9}x.php", "<?php\n");
+            $this->assertTrue(link($app . "/\u{C9}x.php", $app . "/\u{E9}x.php"));
+            chmod($app, 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$app . '/' . $nfc], $walk(['app/' . $nfc, 'app/' . $nfd]));
+            $this->assertSame([$app . '/' . $nfd], $walk(['app/' . $nfd, 'app/' . $nfc]));
+            // A second link is still its own name, and an exclude in the
+            // other form follows the walk.
+            $this->assertSame([$app . '/' . $nfc, $app . '/l1.php'], $walk(['app/' . $nfc, 'app/' . $nfd, 'app/l1.php']));
+            $this->assertSame([], $walk(['app/' . $nfc], ['app/' . $nfd]));
+            $this->assertSame([], $walk(['app/' . $nfc], ['*/' . $nfd]));
+            // Two links that differ in case are two names here.
+            $this->assertSame([$app . "/\u{C9}x.php", $app . "/\u{E9}x.php"], $walk(["app/\u{C9}x.php", "app/\u{E9}x.php"]));
+            $this->assertSame([$app . "/\u{C9}x.php"], $walk(["app/\u{C9}x.php"], ["app/\u{E9}x.php"]));
+        } finally {
+            @chmod($mount . '/proj/app', 0755);
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testUnicodeCaseSpellingsApfsFoldsOfAHardLinkedFileYieldOnceOnAnApfsImage(): void
+    {
+        // Default APFS folds a final and a medial sigma, 'ΆΣ' and 'άς', and
+        // Deseret capitals and small letters, which HFS+'s case table keeps
+        // apart: below 0111 each pair of a file with a second link is one
+        // name, and a literal exclude in the other spelling applies (#279).
+        $this->requireIntl();
+        $mount = $this->attachedImage('APFS', 'ci279');
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            $pairs = [["\u{3A3}1.php", "\u{3C2}1.php"], ["\u{386}\u{3A3}.php", "\u{3AC}\u{3C2}.php"], ["\u{10400}.php", "\u{10428}.php"]];
+
+            foreach ($pairs as $i => [$name]) {
+                file_put_contents($app . '/' . $name, "<?php\n");
+                $this->assertTrue(link($app . '/' . $name, $app . "/l{$i}.php"));
+            }
+
+            chmod($app, 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            foreach ($pairs as [$name, $other]) {
+                $this->assertSame([$app . '/' . $name], $walk(['app/' . $name, 'app/' . $other]), $other);
+                $this->assertSame([$app . '/' . $other], $walk(['app/' . $other, 'app/' . $name]), $other);
+                // A literal exclude: a wildcard one never folds a non-ASCII
+                // case difference (#189), below 0111 or not (#281).
+                $this->assertSame([], $walk(['app/' . $name], ['app/' . $other]), $other);
+            }
+
+            // A second link is still its own name.
+            $this->assertSame([$app . "/\u{3A3}1.php", $app . '/l0.php'], $walk(["app/\u{3A3}1.php", "app/\u{3C2}1.php", 'app/l0.php']));
+        } finally {
+            @chmod($mount . '/proj/app', 0755);
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testSigmaLinksHfsPlusKeepsApartStayApartOnAnHfsPlusImage(): void
+    {
+        // The true positive for #279: case-insensitive HFS+ keeps 'Σ1.php'
+        // and 'ς1.php' apart, so they may be two links of one file. The
+        // volume ignores ZERO WIDTH NON-JOINER, which tells it from APFS,
+        // and there its own case table still decides.
+        $this->requireIntl();
+        $mount = $this->attachedImage('HFS+', 'hfs279');
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            file_put_contents($app . "/\u{3A3}1.php", "<?php\n");
+            $this->assertTrue(link($app . "/\u{3A3}1.php", $app . "/\u{3C2}1.php"));
+            chmod($app, 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$app . "/\u{3A3}1.php", $app . "/\u{3C2}1.php"], $walk(["app/\u{3A3}1.php", "app/\u{3C2}1.php"]));
+            $this->assertSame([$app . "/\u{3A3}1.php"], $walk(["app/\u{3A3}1.php"], ["app/\u{3C2}1.php"]));
+            // What HFS+ folds is still one name: 'σ1' is 'Σ1' there.
+            $this->assertSame([$app . "/\u{3A3}1.php", $app . "/\u{3C2}1.php"], $walk(["app/\u{3A3}1.php", "app/\u{3C3}1.php", "app/\u{3C2}1.php"]));
+        } finally {
+            @chmod($mount . '/proj/app', 0755);
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testCaseSpellingsOfAManyLinkedFileYieldOnceWhereALetteredDirectoryEntryTellsTheCase(): void
+    {
+        // A case-insensitive APFS image whose base '<mount>/123456' and
+        // unlistable '2' have no letter, and 'X.php' 32 links, past what
+        // its own case spellings can prove (#280). A lettered directory the
+        // listable base holds answers for the volume instead.
+        $mount = $this->attachedImage('APFS', 'ci280');
+
+        try {
+            $base = $mount . '/123456';
+            mkdir($base . '/2', 0777, true);
+            mkdir($base . '/vendor');
+            file_put_contents($base . '/2/X.php', "<?php\n");
+
+            for ($i = 1; $i <= 31; $i++) {
+                $this->assertTrue(link($base . '/2/X.php', $base . "/2/{$i}.php"));
+            }
+
+            // One letter, 16 links: two spellings for 17 names.
+            file_put_contents($base . '/2/Y.php', "<?php\n");
+
+            for ($i = 1; $i <= 15; $i++) {
+                $this->assertTrue(link($base . '/2/Y.php', $base . "/2/y{$i}.php"));
+            }
+
+            chmod($base . '/2', 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($base)->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$base . '/2/X.php'], $walk(['2/X.php', '2/x.php']));
+            $this->assertSame([$base . '/2/Y.php'], $walk(['2/Y.php', '2/y.php']));
+            $this->assertSame([], $walk(['2/X.php'], ['*/x.php']));
+            $this->assertSame([], $walk(['2/X.php'], ['2/x.php']));
+            // A second link is still its own name.
+            $this->assertSame([$base . '/2/X.php', $base . '/2/1.php'], $walk(['2/X.php', '2/x.php', '2/1.php']));
+
+            // At the mount point too: a lettered directory it holds answers.
+            rmdir($base . '/vendor');
+            mkdir($mount . '/data');
+            $this->assertSame([$base . '/2/X.php'], $walk(['2/X.php', '2/x.php']));
+        } finally {
+            @chmod($mount . '/123456/2', 0755);
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testUnicodeCaseSpellingsSeveralListedLinksMatchTakeTheOneWithTheirCaseForm(): void
+    {
+        // Case-insensitive HFS+ keeps 'ß' and 'ss', and 'ς' and 'σ', apart,
+        // so 'Éß.php' may have a link 'ÉSS.php', and 'Σa.php' one 'ςa.php'.
+        // A typed 'éß.php' or 'σa.php' is not listed, matches both links
+        // caselessly, and is the one whose caseForm() it shares (#282).
+        $this->requireIntl();
+        $mount = $this->attachedImage('HFS+', 'hfs282');
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            file_put_contents($app . "/\u{C9}\u{DF}.php", "<?php\n");
+            // The stored spelling, NFD on HFS+; asked before the link
+            // exists, so it can only be this name.
+            $stored = $this->onDiskName($app, "\u{C9}\u{DF}.php");
+            $this->assertTrue(link($app . "/\u{C9}\u{DF}.php", $app . "/\u{C9}SS.php"));
+            file_put_contents($app . "/\u{3A3}a.php", "<?php\n");
+            $this->assertTrue(link($app . "/\u{3A3}a.php", $app . "/\u{3C2}a.php"));
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$app . '/' . $stored], $walk(["app/\u{C9}\u{DF}.php", "app/\u{E9}\u{DF}.php"]));
+            $this->assertSame([$app . "/\u{3A3}a.php"], $walk(["app/\u{3A3}a.php", "app/\u{3C3}a.php"]));
+            $this->assertSame([$app . "/\u{3A3}a.php", $app . "/\u{3C2}a.php"], $walk(["app/\u{3A3}a.php", "app/\u{3C2}a.php", "app/\u{3C3}a.php"]));
+            // An exclude in the other spelling follows the walk.
+            $this->assertSame([], $walk(["app/\u{3A3}a.php"], ["app/\u{3C3}a.php"]));
+            $this->assertSame([$app . "/\u{3A3}a.php"], $walk(["app/\u{3A3}a.php"], ["app/\u{3C2}a.php"]));
+        } finally {
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testSpellingsOfAHardLinkedFileFoldBelowAnUnlistableDirectoryAsTheVolumeDoes(): void
+    {
+        // unlistedNamesFold() on any volume: $folds stands in for whether
+        // the volume folds case, $darwin for the host (#278, #279).
+        $this->requireIntl();
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'unlistedNamesFold');
+        $dir = $this->testDir . '/src';
+        file_put_contents($dir . "/\u{3A3}1.php", "<?php\n");
+
+        if (! @link($dir . "/\u{3A3}1.php", $dir . '/l1.php')) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        // 31 links: more than the file's own case spellings can prove
+        // (linksFoldCase()), so $no stands for a volume that keeps case.
+        $stat = ['nlink' => 31] + (lstat($dir . "/\u{3A3}1.php") ?: []);
+        $yes = static fn (string $dir): bool => true;
+        $no = static fn (string $dir): bool => false;
+
+        // Normal form alone folds on macOS, case folding or not (#278).
+        $this->assertTrue($method->invoke(null, $dir, "caf\u{E9}.php", "cafe\u{301}.php", $stat, $no, true));
+        $this->assertFalse($method->invoke(null, $dir, "caf\u{E9}.php", "cafe\u{301}.php", $stat, $no, false));
+        $this->assertTrue($method->invoke(null, $dir, "caf\u{E9}.php", "cafe\u{301}.php", $stat, $yes, false));
+        // Not case, and not KELVIN SIGN, which HFS+ keeps apart from 'K'.
+        $this->assertFalse($method->invoke(null, $dir, "\u{C9}x.php", "\u{E9}x.php", $stat, $no, true));
+        $this->assertFalse($method->invoke(null, $dir, 'K.php', "\u{212A}.php", $stat, $no, true));
+        // Without ext-intl's forms, or for a name that is not UTF-8, only
+        // ASCII case folds.
+        $this->assertFalse($method->invoke(null, $dir, "caf\u{E9}.php", "cafe\u{301}.php", $stat, $no, true, false));
+        $this->assertFalse($method->invoke(null, $dir, "caf\xE9.php", "cafe\u{301}.php", $stat, $no, true));
+        $this->assertTrue($method->invoke(null, $dir, 'X.php', 'x.php', $stat, $yes, true, false));
+
+        // Where case folds: simple case folding, beyond HFS+'s table (#279),
+        // but not where the volume ignores ZERO WIDTH NON-JOINER (HFS+).
+        $this->assertTrue($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $yes, false));
+        $this->assertFalse($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $no, false));
+        $this->assertFalse($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $yes, false, false));
+        // Simple folding keeps 'ß' and 'ss' apart, and so names APFS folds
+        // too stay apart: narrower than the volume, never wider.
+        $this->assertFalse($method->invoke(null, $dir, "\u{DF}.php", 'ss.php', $stat, $yes, false));
+        $this->assertTrue($method->invoke(null, $dir, "\u{1E9E}.php", "\u{DF}.php", $stat, $yes, false));
+        // HFS+'s own table still folds there.
+        $this->assertTrue($method->invoke(null, $dir, "\u{C9}x.php", "\u{E9}x.php", $stat, $yes, false));
+
+        if (! @link($dir . "/\u{3A3}1.php", $dir . "/\u{200C}\u{3A3}1.php") && ! file_exists($dir . "/\u{200C}\u{3A3}1.php")) {
+            $this->markTestSkipped('link() is not available here');
+        }
+
+        // The name reached with ZERO WIDTH NON-JOINER in front: HFS+.
+        $this->assertFalse($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $yes, false));
+        $this->assertTrue($method->invoke(null, $dir, "\u{C9}x.php", "\u{E9}x.php", $stat, $yes, false));
+    }
+
+    public function testTheSimpleCaseFormFoldsPerCodePoint(): void
+    {
+        $this->requireIntl();
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'simpleCaseForm');
+        $same = static fn (string $a, string $b): bool => $method->invoke(null, $a) === $method->invoke(null, $b);
+
+        $this->assertSame("\u{3C3}1.php", $method->invoke(null, "\u{3C2}1.PHP"));
+        $this->assertTrue($same("\u{3A3}1", "\u{3C2}1"));
+        $this->assertTrue($same("\u{386}\u{3A3}", "\u{3AC}\u{3C2}"));
+        $this->assertTrue($same("\u{10400}", "\u{10428}"));
+        $this->assertTrue($same('K', "\u{212A}"));
+        $this->assertTrue($same("caf\u{E9}", "CAFE\u{301}"));
+        // 'İ' meets 'i U+0307' through its NFD; 'ı' folds to itself.
+        $this->assertTrue($same("\u{130}", "i\u{307}"));
+        $this->assertFalse($same("\u{130}", 'i'));
+        $this->assertFalse($same('I', "\u{131}"));
+        $this->assertFalse($same("\u{DF}", 'ss'));
+        $this->assertNull($method->invoke(null, "\u{C9}x", false));
+        $this->assertNull($method->invoke(null, "\xC9x"));
+    }
+
+    public function testWhetherAVolumeFoldsCaseIsAskedOfALetteredDirectoryEntryWhereNoAncestorHasALetter(): void
+    {
+        // $device stands in for a mount at '<T>/mnt', so neither '1' nor '2'
+        // below it has a letter (#280). A lettered directory a listable
+        // directory on the volume holds is asked instead: a real directory
+        // on the same device, never a file (which may be a hard link), a
+        // link or a mount point. Folds only where the temp directory does.
+        $folds = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldsCase');
+        $insensitive = $this->isCaseInsensitiveFilesystem();
+        mkdir($this->testDir . '/mnt/1/2', 0777, true);
+        $mount = (string) realpath($this->testDir . '/mnt');
+        $other = $mount . '/1/abc';
+        $device = static fn (string $path): int => $path === $other ? 3 : ($path === $mount || str_starts_with($path, $mount . '/') ? 2 : 1);
+        $listed = [];
+        $list = static function (string $dir) use (&$listed): array {
+            $listed[] = $dir;
+
+            return scandir($dir) ?: [];
+        };
+
+        $this->assertFalse($folds->invoke(null, $mount . '/1/2', $device, $list));
+        $this->assertSame([$mount . '/1/2/', $mount . '/1/', $mount . '/'], $listed);
+
+        // A lettered file, a link and a directory on another device tell
+        // nothing.
+        file_put_contents($mount . '/1/readme', '');
+
+        if (! @symlink($mount . '/1/2', $mount . '/1/lnk')) {
+            $this->markTestSkipped('symlink() is not available here');
+        }
+
+        try {
+            mkdir($other);
+            $this->assertFalse($folds->invoke(null, $mount . '/1/2', $device));
+
+            // A lettered directory on the volume answers, at the mount
+            // point too.
+            mkdir($mount . '/Data');
+            $this->assertSame($insensitive, $folds->invoke(null, $mount . '/1/2', $device));
+            mkdir($mount . '/1/2/Src');
+            $this->assertSame($insensitive, $folds->invoke(null, $mount . '/1/2', $device));
+
+            // A directory that cannot be listed is passed over.
+            rmdir($mount . '/Data');
+            $this->lock($mount . '/1/2', 0111);
+            $this->assertFalse($folds->invoke(null, $mount . '/1/2', $device));
+        } finally {
+            @unlink($mount . '/1/lnk');
+        }
+    }
+
+    public function testTheRootAnswersForItselfWhereNoAncestorHasALetter(): void
+    {
+        // Every name at the root is on the root's volume but a mount point:
+        // a lettered directory there answers (#280).
+        $folds = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldsCase');
+        $root = null;
+        $volume = stat('/');
+        $this->assertIsArray($volume);
+
+        foreach (scandir('/') ?: [] as $name) {
+            $stat = @lstat('/' . $name);
+
+            if ($stat !== false && ($stat['mode'] & 0170000) === 0040000 && strtolower($name) !== strtoupper($name) && $stat['dev'] === $volume['dev']) {
+                $other = strtolower($name) !== $name ? strtolower($name) : strtoupper($name);
+                $root = ($otherStat = @lstat('/' . $other)) !== false && $otherStat['ino'] === $stat['ino'];
+
+                break;
+            }
+        }
+
+        if ($root === null) {
+            $this->markTestSkipped('no lettered directory at the root');
+        }
+
+        $this->assertSame($root, $folds->invoke(null, '/'));
+    }
+
+    public function testAnUnlistedSpellingSeveralListedLinksMatchTakesTheOneWithItsCaseForm(): void
+    {
+        // listedSpelling() with an identity seam standing in for HFS+: the
+        // caseless step finds several listed names of the file, and the one
+        // with the segment's caseForm() answers when it is the only one
+        // (#282).
+        $this->requireIntl();
+        $m = new \ReflectionMethod(AbstractFileAnalyzer::class, 'listedSpelling');
+        $id = static fn (array $file): \Closure => static fn (string $n): string => in_array($n, $file, true) ? '1:1' : '1:' . crc32($n);
+
+        $eszett = $id(["\u{E9}\u{DF}.php", "E\u{301}\u{DF}.php", "E\u{301}SS.php"]);
+        $this->assertSame("E\u{301}\u{DF}.php", $m->invoke(null, "\u{E9}\u{DF}.php", ['.', '..', "E\u{301}\u{DF}.php", "E\u{301}SS.php"], $eszett));
+
+        $sigma = $id(["\u{3A3}a.php", "\u{3C2}a.php", "\u{3C3}a.php"]);
+        $this->assertSame("\u{3A3}a.php", $m->invoke(null, "\u{3C3}a.php", ['.', '..', "\u{3A3}a.php", "\u{3C2}a.php"], $sigma));
+        // Two with its form, or none: unsure, as before.
+        $twins = $id(["\u{3C3}a.php", "\u{3A3}a.php", "\u{3A3}A.php", "\u{3C2}a.php"]);
+        $this->assertNull($m->invoke(null, "\u{3C3}a.php", ['.', '..', "\u{3A3}a.php", "\u{3A3}A.php"], $twins));
+        $this->assertNull($m->invoke(null, "\u{3C2}a.php", ['.', '..', "\u{3A3}a.php", "\u{3C3}A.php"], $id(["\u{3C2}a.php", "\u{3A3}a.php", "\u{3C3}A.php"])));
+    }
+
+    public function testLinksOfALongNameHfsPlusKeepsApartStayApartOnAnHfsPlusImage(): void
+    {
+        // A 255-unit name's ZERO WIDTH NON-JOINER probe is 256 units, too
+        // long for HFS+ to look up: reaching nothing, it cannot say the
+        // volume is not HFS+, so simple folding must not decide (#279,
+        // #155). 'Σ1' and 'ς1' are two links there.
+        $this->requireIntl();
+        $mount = $this->attachedImage('HFS+', 'hfs155');
+
+        try {
+            $app = $mount . '/p/app';
+            mkdir($app, 0777, true);
+            $a = str_repeat('a', 249) . "\u{3A3}1.php";
+            $b = str_repeat('a', 249) . "\u{3C2}1.php";
+            file_put_contents($app . '/' . $a, "<?php\n");
+            $this->assertTrue(link($app . '/' . $a, $app . '/' . $b));
+            chmod($app, 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/p')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$app . '/' . $a, $app . '/' . $b], $walk(['app/' . $a, 'app/' . $b]));
+            $this->assertSame([$app . '/' . $a], $walk(['app/' . $a], ['app/' . $b]));
+        } finally {
+            @chmod($mount . '/p/app', 0755);
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testADirectorysLetteredEntryIsSearchedOncePerWalk(): void
+    {
+        // foldsCase() with a $memo keeps each directory's answer, so a
+        // second question lists and searches nothing (#280). $device stands
+        // in for a mount at '<T>/mnt' with no lettered name below it.
+        $folds = new \ReflectionMethod(AbstractFileAnalyzer::class, 'foldsCase');
+        $insensitive = $this->isCaseInsensitiveFilesystem();
+        mkdir($this->testDir . '/mnt/1/2', 0777, true);
+        mkdir($this->testDir . '/mnt/Data');
+        $mount = (string) realpath($this->testDir . '/mnt');
+        $device = static fn (string $path): int => $path === $mount || str_starts_with($path, $mount . '/') ? 2 : 1;
+        $listed = new class () {
+            /** @var list<string> */
+            public array $dirs = [];
+        };
+        $list = static function (string $dir) use ($listed): array {
+            $listed->dirs[] = $dir;
+
+            return scandir($dir) ?: [];
+        };
+        $memo = $this->noFoldAnswers();
+
+        $this->assertSame($insensitive, $folds->invokeArgs(null, [$mount . '/1/2', $device, $list, &$memo]));
+        $this->assertSame([$mount . '/1/2/' => null, $mount . '/1/' => null, $mount . '/' => $insensitive], $memo);
+        $this->assertCount(3, $listed->dirs);
+
+        // Asked again, from the same directory or another below it: nothing
+        // is listed, and the answer stands.
+        mkdir($mount . '/1/3');
+        $this->assertSame($insensitive, $folds->invokeArgs(null, [$mount . '/1/2', $device, $list, &$memo]));
+        $this->assertSame($insensitive, $folds->invokeArgs(null, [$mount . '/1/3', $device, $list, &$memo]));
+        $this->assertSame([$mount . '/1/2/', $mount . '/1/', $mount . '/', $mount . '/1/3/'], $listed->dirs);
+    }
+
+    /**
+     * An empty $memo for foldsCase(), typed as it fills.
+     *
+     * @return array<string, bool|null>
+     */
+    private function noFoldAnswers(): array
+    {
+        return [];
+    }
+
+    public function testUnicodeCaseSpellingsBelowAHugeDirectoryCostNoSearchPerSpelling(): void
+    {
+        // A case-insensitive APFS image, base '<mount>/123456' with no
+        // letter, holding 5,000 lettered files beside an unlistable '2'
+        // of hard-linked files walked under two case spellings each. Each
+        // pair asks whether the volume folds case of a lettered directory
+        // entry (#280); searched per pair, the walk went from 0.04 s to
+        // seconds. Searched once per walk, the files cost one listing.
+        $mount = $this->attachedImage('APFS', 'ci280p', '40m');
+
+        try {
+            $base = $mount . '/123456';
+            mkdir($base . '/2', 0777, true);
+            $paths = [];
+
+            for ($i = 0; $i < 200; $i++) {
+                file_put_contents($base . "/2/A{$i}.php", "<?php\n");
+                link($base . "/2/A{$i}.php", $base . "/2/l{$i}.php");
+                $paths[] = "2/A{$i}.php";
+                $paths[] = "2/a{$i}.php";
+            }
+
+            chmod($base . '/2', 0111);
+            $small = $this->walkSeconds($base, $paths, []);
+
+            for ($i = 0; $i < 5000; $i++) {
+                touch($base . "/f{$i}.txt");
+            }
+
+            $big = $this->walkSeconds($base, $paths, []);
+            $this->assertCount(200, (new JavaScriptFileAnalyzer())->setBasePath($base)->setPaths($paths)->getPhpFilesPublic());
+            $this->assertLessThan(5 * $small + 0.25, $big, sprintf('%.3f s with 5,000 files beside, %.3f s without', $big, $small));
+        } finally {
+            @chmod($mount . '/123456/2', 0755);
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testALetteredDirectoryEntryIsSoughtAmongABoundedNumberOfNames(): void
+    {
+        // directoryEntryFolds() lstat()s at most ENTRY_PROBES lettered names
+        // of a directory, those with no '.' first (#280): a directory past
+        // them is passed over, one behind any number of dotted files found.
+        $entry = new \ReflectionMethod(AbstractFileAnalyzer::class, 'directoryEntryFolds');
+        $insensitive = $this->isCaseInsensitiveFilesystem();
+        $dir = $this->testDir . '/many/';
+        mkdir($dir . 'zz', 0777, true);
+        $device = static fn (string $path): ?int => ($stat = @stat($path)) === false ? null : $stat['dev'];
+        $volume = $device($dir);
+        $list = static fn (string $dir): array => scandir($dir) ?: [];
+
+        for ($i = 0; $i < 100; $i++) {
+            touch($dir . sprintf('a%03d.txt', $i));
+        }
+
+        $this->assertSame($insensitive, $entry->invoke(null, $dir, $volume, $device, $list));
+
+        for ($i = 0; $i < 64; $i++) {
+            touch($dir . sprintf('b%03d', $i));
+        }
+
+        $this->assertNull($entry->invoke(null, $dir, $volume, $device, $list));
+    }
+
+    public function testADirectoryIsReadOnlyAsFarAsTheSearchNeeds(): void
+    {
+        // firstNames() reads at most ENTRY_READS names, so a huge directory
+        // the walk did not list costs a bounded read, not a scandir() (#280).
+        $first = new \ReflectionMethod(AbstractFileAnalyzer::class, 'firstNames');
+        $dir = $this->testDir . '/huge';
+        mkdir($dir);
+
+        for ($i = 0; $i < 1100; $i++) {
+            touch($dir . "/f{$i}");
+        }
+
+        $names = $first->invoke(null, $dir);
+        $this->assertCount(1024, $names);
+        $this->assertSame([], array_diff($names, scandir($dir) ?: []));
+        $this->assertSame([], $first->invoke(null, $this->testDir . '/gone'));
+        $this->assertSame([], $first->invoke(null, $dir . "\0x"));
+    }
+
+    public function testAWalkKeepsEachDirectorysLetteredEntryAnswer(): void
+    {
+        // The walk's case-variant pair asks volumeFoldsCase(), which keeps
+        // each directory's answer in $entryFolds for the rest of the walk
+        // (#280): '<mount>/123456' has no letter, so it is searched, and
+        // its answer, none found, is kept.
+        $mount = $this->attachedImage('APFS', 'ci280m');
+
+        try {
+            $base = $mount . '/123456';
+            mkdir($base . '/2', 0777, true);
+            file_put_contents($base . '/2/A.php', "<?php\n");
+            $this->assertTrue(link($base . '/2/A.php', $base . '/2/l.php'));
+            chmod($base . '/2', 0111);
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath($base)->setPaths(['2/A.php', '2/a.php']);
+
+            $this->assertSame([$base . '/2/A.php'], $analyzer->getPhpFilesPublic());
+            $memo = (new \ReflectionProperty(AbstractFileAnalyzer::class, 'entryFolds'))->getValue($analyzer);
+            $this->assertIsArray($memo);
+            $this->assertArrayHasKey(realpath($base) . '/', $memo);
+            $this->assertNull($memo[realpath($base) . '/']);
+        } finally {
+            @chmod($mount . '/123456/2', 0755);
+            $this->detachMount($mount);
         }
     }
 }
