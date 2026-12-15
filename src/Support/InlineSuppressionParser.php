@@ -124,7 +124,9 @@ class InlineSuppressionParser
             return [];
         }
 
-        $this->fileCache[$filePath] = explode("\n", $content);
+        // Split where PHP's lexer ends a line, so the issue's AST line number names the same
+        // line here in a file whose lines end in a lone "\r" too (#258).
+        $this->fileCache[$filePath] = LineEnds::split($content);
 
         return $this->fileCache[$filePath];
     }

@@ -107,6 +107,25 @@ class AbstractAnalyzerSnippetCacheTest extends TestCase
         $this->assertSame('    public function method()', $lines[5]);
     }
 
+    /**
+     * A lone "\r" ends a line for the snippet as it does for PHP's lexer (#258), inside a run
+     * and outside one, so the target line is the line the AST numbers.
+     */
+    public function testSnippetOfALoneCarriageReturnFileShowsTheLineTheParserNumbers(): void
+    {
+        $lf = (new SnippetTargetsAnalyzer([]))->exposedCreateIssueWithSnippet($this->makeFile($this->classSource(60)), 14)->codeSnippet?->getLines();
+        $path = $this->makeFile(str_replace("\n", "\r", $this->classSource(60)));
+        $inRun = (new SnippetTargetsAnalyzer([[$path, 14]], 8))->analyze()->getIssues()[0];
+        $direct = (new SnippetTargetsAnalyzer([]))->exposedCreateIssueWithSnippet($path, 14);
+
+        $this->assertIsArray($lf);
+        $this->assertSame('        $value10 = 10;', $lf[14]);
+
+        foreach (['in-run' => $inRun, 'direct' => $direct] as $where => $issue) {
+            $this->assertSame($lf, $issue->codeSnippet?->getLines(), $where);
+        }
+    }
+
     public function testSwitchingBetweenFilesWithinOneRunGivesEachFilesOwnLines(): void
     {
         $a = $this->makeFile("<?php\n// file A line 2\n// file A line 3\n");

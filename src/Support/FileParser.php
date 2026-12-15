@@ -763,8 +763,9 @@ class FileParser
      * link out of open_basedir passes the guard and is refused at the read. So is one
      * swapped for a FIFO, which the read never blocks on (RegularFile::read(), #238).
      *
-     * The count is that of file()'s lines: one per line end (see lineEnd()), plus a last
-     * line without one.
+     * Lines are counted as PHP's lexer counts them, so the count is the last line number the
+     * AST can name: one per line end - "\r\n", a lone "\r" or "\n" (LineEnds, #258) - plus a
+     * last line without one.
      */
     public static function countLines(string $filePath): int
     {
@@ -774,9 +775,7 @@ class FileParser
             return 0;
         }
 
-        $end = self::lineEnd($contents);
-
-        return substr_count($contents, $end) + (str_ends_with($contents, $end) ? 0 : 1);
+        return LineEnds::count($contents) + (str_ends_with($contents, "\n") || str_ends_with($contents, "\r") ? 0 : 1);
     }
 
     /**
@@ -810,10 +809,11 @@ class FileParser
     }
 
     /**
-     * Get lines from file, as file() splits them: after each line end (see lineEnd()),
-     * which each line but a last one without it keeps. An empty file has none. Read as
-     * readFile() reads, so a path swapped for a FIFO has none either, rather than blocking
-     * (#238).
+     * Get lines from file, split where PHP's lexer ends a line, so the AST's line N is
+     * element N - 1: after each "\r\n", lone "\r" or "\n" (LineEnds, #258), which each line
+     * but a last one without it keeps. LF and CRLF files split exactly as file() splits them.
+     * An empty file has none. Read as readFile() reads, so a path swapped for a FIFO has none
+     * either, rather than blocking (#238).
      *
      * @return array<int, string>
      */
@@ -821,74 +821,7 @@ class FileParser
     {
         $contents = self::readFile($filePath);
 
-        if ($contents === null || $contents === '') {
-            return [];
-        }
-
-        $end = self::lineEnd($contents);
-        $lines = explode($end, $contents);
-        $last = array_pop($lines);
-
-        foreach ($lines as $i => $line) {
-            $lines[$i] = $line.$end;
-        }
-
-        if ($last !== '') {
-            $lines[] = $last;
-        }
-
-        return $lines;
-    }
-
-    /**
-     * The line end file() splits $contents at: "\n", unless auto_detect_line_endings is on
-     * (deprecated since PHP 8.1, still honoured) and the first "\r" in $contents comes before
-     * any "\n" and is not followed by one. Then it is "\r" for the whole file, as
-     * php_stream_locate_eol() decides once from the first line end it finds.
-     *
-     * @return non-empty-string
-     */
-    private static function lineEnd(string $contents): string
-    {
-        $setting = ini_get('auto_detect_line_endings');
-
-        if ($setting === false || ! self::iniBoolean($setting)) {
-            return "\n";
-        }
-
-        $cr = strpos($contents, "\r");
-        $lf = strpos($contents, "\n");
-
-        return $cr !== false && $lf !== $cr + 1 && ($lf === false || $lf > $cr) ? "\r" : "\n";
-    }
-
-    /**
-     * $value as PHP reads an ini boolean (zend_ini_parse_bool()): "true", "yes" or "on" in
-     * any case and nothing else, or else whether atoi() reads it as non-zero. atoi() skips
-     * leading C whitespace, takes a sign and the digits up to the first non-digit, and is
-     * strtol() truncated to a C int: a value past a C long saturates at LONG_MAX (whose low
-     * 32 bits are all ones) or LONG_MIN (whose low 32 bits are zero where a long has 64
-     * bits), and the int is the low 32 bits.
-     */
-    private static function iniBoolean(string $value): bool
-    {
-        if (in_array(strtolower($value), ['true', 'yes', 'on'], true)) {
-            return true;
-        }
-
-        if (preg_match('/^[ \t\n\x0B\f\r]*([+-]?)0*([0-9]*)/', $value, $match) !== 1 || $match[2] === '') {
-            return false;
-        }
-
-        $longIs32Bit = PHP_OS_FAMILY === 'Windows' || PHP_INT_SIZE === 4;
-        $longMax = $longIs32Bit ? '2147483647' : '9223372036854775807';
-        $digits = $match[2];
-
-        if (strlen($digits) > strlen($longMax) || (strlen($digits) === strlen($longMax) && strcmp($digits, $longMax) > 0)) {
-            return $match[1] !== '-' || $longIs32Bit;
-        }
-
-        return $longIs32Bit || ((int) $digits & 0xFFFFFFFF) !== 0;
+        return $contents === null ? [] : LineEnds::splitKeepingEnds($contents);
     }
 
     /**
@@ -993,8 +926,14 @@ class FileParser
      * Uses token_get_all() to correctly distinguish between actual comments
      * and comment-like patterns inside strings (e.g., URLs containing "//").
      * Removes single-line (//, #), multi-line, and docblock comments while
-     * preserving line numbering: a comment spanning lines is replaced by its
-     * newlines. One without a newline is removed, or replaced by a single space
+     * preserving line numbering: a comment spanning lines is replaced by one
+     * "\n" per line end in it, "\r\n", a lone "\r" or "\n", as PHP's lexer
+     * counts them (LineEnds, #258). This is also how every removed span of the
+     * other strippers is replaced. Line ends are kept by count, not byte for byte:
+     * where a removed span meets a lone "\r", a "\n" after it is written as "\r"
+     * so the two do not merge into one "\r\n" (see separateLineEnds()), and so
+     * may an original "\n" there. LF and CRLF code strips byte for byte as before.
+     * One without a newline is removed, or replaced by a single space
      * where the code either side would otherwise run together (`new`, a comment,
      * `User` gives `new User`, not `newUser`; see commentReplacement()).
      *
@@ -1042,7 +981,7 @@ class FileParser
     {
         $tokens = array_map(
             static fn (array|string $token): array|string => is_array($token) && $token[0] === T_INLINE_HTML
-                ? [T_INLINE_HTML, str_repeat("\n", substr_count($token[1], "\n")), $token[2]]
+                ? [T_INLINE_HTML, str_repeat("\n", LineEnds::count($token[1])), $token[2]]
                 : $token,
             @token_get_all($code)
         );
@@ -1116,6 +1055,7 @@ class FileParser
                 : self::strippedText($token, $blankStrings);
 
             if ($text !== '') {
+                $text = self::separateLineEnds($result, $text);
                 $result .= $text;
                 $before = [$before[1], $text];
             }
@@ -1150,7 +1090,7 @@ class FileParser
         if ($token[0] === T_CONSTANT_ENCAPSED_STRING) {
             $quote = substr($token[1], -1);
 
-            return $quote.str_repeat("\n", substr_count($token[1], "\n")).$quote;
+            return $quote.str_repeat("\n", LineEnds::count($token[1])).$quote;
         }
 
         // Strip literal text chunks inside interpolated strings, heredocs,
@@ -1158,7 +1098,7 @@ class FileParser
         // contexts are separate tokens and pass through unchanged), and inline
         // HTML outside PHP open/close tags.
         if ($token[0] === T_ENCAPSED_AND_WHITESPACE || $token[0] === T_INLINE_HTML) {
-            return str_repeat("\n", substr_count($token[1], "\n"));
+            return str_repeat("\n", LineEnds::count($token[1]));
         }
 
         return $token[1];
@@ -1182,14 +1122,15 @@ class FileParser
 
         $kept = '';
         foreach (array_slice(\PhpToken::tokenize('<?php '.$middle), 1) as $token) {
-            $kept .= $token->id === T_WHITESPACE ? $token->text : str_repeat("\n", substr_count($token->text, "\n"));
+            $kept .= self::separateLineEnds($kept, $token->id === T_WHITESPACE ? $token->text : str_repeat("\n", LineEnds::count($token->text)));
         }
 
         return substr($text, 0, 5).($kept === '' ? ' ' : $kept).substr($text, -4);
     }
 
     /**
-     * What replaces the comment at position $i: its newlines, so line numbers stay put. A
+     * What replaces the comment at position $i: one "\n" per line end in it, a lone "\r"
+     * counted too as PHP's lexer counts it (LineEnds, #258), so line numbers stay put. A
      * comment with no newline is removed, or becomes one space when removing it would let
      * the code either side lex as one token: `new`, a comment, `User` would read `newUser`,
      * `-`, a comment, `-` would read `--`, and `1`, a comment, `.5` a float. Where it would
@@ -1211,7 +1152,7 @@ class FileParser
     {
         $comment = $tokens[$i];
         $text = is_array($comment) ? $comment[1] : $comment;
-        $newlines = substr_count($text, "\n");
+        $newlines = LineEnds::count($text);
         if ($newlines > 0) {
             return str_repeat("\n", $newlines);
         }
@@ -1228,7 +1169,7 @@ class FileParser
         for ($j = $i + 1; isset($tokens[$j]) && count($after) < 2; $j++) {
             $token = $tokens[$j];
             if (is_array($token) && in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)) {
-                if (str_contains($token[1], "\n")) {
+                if (LineEnds::count($token[1]) > 0) {
                     break;
                 }
 
@@ -1262,6 +1203,23 @@ class FileParser
         }
 
         return ''; // @codeCoverageIgnore
+    }
+
+    /**
+     * $text to append to $result without merging line ends. A removed span leaves one "\n" per
+     * line end, and right after a lone "\r" such a "\n" would make the two one "\r\n" (#258),
+     * so a run of "\n" opening $text is written as as many "\r" there. Only a file with a lone
+     * "\r" gets here: the tokens of LF and CRLF code never end in "\r".
+     */
+    private static function separateLineEnds(string $result, string $text): string
+    {
+        if (! str_starts_with($text, "\n") || ! str_ends_with($result, "\r")) {
+            return $text;
+        }
+
+        $run = strspn($text, "\n");
+
+        return str_repeat("\r", $run).substr($text, $run);
     }
 
     /**

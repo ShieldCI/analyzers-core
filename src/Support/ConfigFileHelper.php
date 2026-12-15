@@ -539,28 +539,25 @@ class ConfigFileHelper
         // decides the same way, on the same contents, so both lex the text alike.
         $needsOpenTag = ! str_contains($contents, '<?php') && ! str_contains($contents, '<?=');
 
-        // PHP counts a lone "\r" as a line break and these lines only "\n", so a range from
-        // a file holding one would not line up with them.
-        $lineUp = preg_match('/\r(?!\n)/', $contents) !== 1;
-
         [$valuesBlanked, $allBlanked] = self::blankStrings($stripped, $needsOpenTag);
 
-        return [self::pairLines($contents, $valuesBlanked, $allBlanked), $lineUp ? $range : null, true];
+        return [self::pairLines($contents, $valuesBlanked, $allBlanked), $range, true];
     }
 
     /**
      * Each line of $contents with the same line of $stripped, and of $withoutStrings, which
-     * defaults to $stripped.
+     * defaults to $stripped. All three split where PHP's lexer ends a line (LineEnds), so
+     * they stay paired and line N is the AST's line N, a lone "\r" ending one too (#258).
      *
      * @return array<int, array{string, string, string}>
      */
     private static function pairLines(string $contents, string $stripped, ?string $withoutStrings = null): array
     {
-        $linesWithoutComments = explode("\n", $stripped);
-        $linesWithoutStrings = explode("\n", $withoutStrings ?? $stripped);
+        $linesWithoutComments = LineEnds::split($stripped);
+        $linesWithoutStrings = LineEnds::split($withoutStrings ?? $stripped);
         $lines = [];
 
-        foreach (explode("\n", $contents) as $index => $line) {
+        foreach (LineEnds::split($contents) as $index => $line) {
             $lines[] = [$line, $linesWithoutComments[$index] ?? '', $linesWithoutStrings[$index] ?? ''];
         }
 
@@ -569,7 +566,7 @@ class ConfigFileHelper
 
     /**
      * $code twice: with every string literal that is not an array key blanked, and with
-     * every string literal blanked, keys too. Both keep the newlines and the length.
+     * every string literal blanked, keys too. Both keep the line ends and the length.
      *
      * Blanked are the inside of a quoted string -- in the first, only one not followed by
      * `=>` (whitespace between allowed) -- and the literal text of an interpolated string,
@@ -611,11 +608,12 @@ class ConfigFileHelper
     }
 
     /**
-     * $text with every character but a newline turned into a space.
+     * $text with every character but a line end turned into a space: a "\n", or a lone "\r",
+     * which ends a line too (LineEnds, #258). The "\r" of a "\r\n" is blanked, as it always was.
      */
     private static function blank(string $text): string
     {
-        return (string) preg_replace('/[^\n]/', ' ', $text);
+        return (string) preg_replace('/[^\r\n]|\r(?=\n)/', ' ', $text);
     }
 
     /**
