@@ -3331,7 +3331,7 @@ class MessageHelperTest extends TestCase
             'authorization in a window title, st' => ["\e]0;Authorization: Bearer abc123def456\e\\ rest text", ' rest text'],
             'cookie in a window title' => ["\e]0;Cookie: a=hunter2xyz; b=hunter3xyz\x07 rest", ' rest'],
             'mysql password in a window title' => ["\e]0;mysql -phunter2xyz\x07 rest", ' rest'],
-            'password flag in a window title' => ["\e]0;x --password=hunter2xyz\x07 rest", ' rest'],
+            'password flag in a window title' => ["\e]0;x --password=".'hunter2xyz'."\x07 rest", ' rest'],
             'bearer copy after a window title' => ["\e]0;Authorization: Bearer abc123def456\x07 then abc123def456 again", ' then *** again'],
             'empty key before a closing tag' => ['<comment>password:</comment> <info>hidden</info>', '<comment>password:</comment> <info>hidden</info>'],
             'empty equals key before a closing tag' => ['<error>token=</error> retry', '<error>token=</error> retry'],
