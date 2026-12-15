@@ -3314,6 +3314,108 @@ class MessageHelperTest extends TestCase
         $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('%d KB: %.3fs, %d KB: %.3fs', $bytes / 1024, $small, 4 * $bytes / 1024, $large));
     }
 
+    /**
+     * A credential inside a string sequence (a hyperlink's URL, a window title) is
+     * removed with the sequence, leaving none of its text, also when the rule that
+     * redacts it would read past the sequence's BEL or ST; and an empty key keeps the
+     * closing console tag after it (issue #269).
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function stringSequenceResidue(): array
+    {
+        return [
+            'bearer in a hyperlink url, bel' => ["\e]8;;https://x/?h=Bearer abc123\x07link\e]8;;\x07 more", 'link more'],
+            'bearer in a hyperlink url, st' => ["\e]8;;https://x/?h=Bearer abc123def456\e\\link\e]8;;\e\\ more", 'link more'],
+            'authorization in a window title, bel' => ["\e]0;Authorization: Bearer abc123def456\x07 rest text", ' rest text'],
+            'authorization in a window title, st' => ["\e]0;Authorization: Bearer abc123def456\e\\ rest text", ' rest text'],
+            'cookie in a window title' => ["\e]0;Cookie: a=hunter2xyz; b=hunter3xyz\x07 rest", ' rest'],
+            'mysql password in a window title' => ["\e]0;mysql -phunter2xyz\x07 rest", ' rest'],
+            'password flag in a window title' => ["\e]0;x --password=".'hunter2xyz'."\x07 rest", ' rest'],
+            'bearer copy after a window title' => ["\e]0;Authorization: Bearer abc123def456\x07 then abc123def456 again", ' then *** again'],
+            'empty key before a closing tag' => ['<comment>password:</comment> <info>hidden</info>', '<comment>password:</comment> <info>hidden</info>'],
+            'empty equals key before a closing tag' => ['<error>token=</error> retry', '<error>token=</error> retry'],
+            'key value before a closing tag' => ['<comment>password:hunter2xyz</comment> <info>hidden</info>', '<comment>password:***</comment> <info>hidden</info>'],
+        ];
+    }
+
+    #[DataProvider('stringSequenceResidue')]
+    public function testStringSequenceLeavesNoResidue(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, PHP_INT_MAX));
+    }
+
+    /**
+     * A string sequence whose text ends in a key, a separator or a scheme may have its
+     * value after its BEL or ST, which stays hidden.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function valueAfterAStringSequence(): array
+    {
+        return [
+            'equals key' => ["\e]0;password=\x07hunter2xyz", 'hunter2xyz'],
+            'colon key' => ["\e]0;token: \x07hunter2xyz", 'hunter2xyz'],
+            'quoted colon key' => ["\e]0;\"token\": \x07\"hunter2xyz\"", 'hunter2xyz'],
+            'arrow key' => ["\e]0;secret_key => \x07hunter2xyz", 'hunter2xyz'],
+            'scheme' => ["\e]0;x Bearer \x07hunter2xyz end", 'hunter2xyz'],
+            'st after a colon key' => ["\e]0;token: \e\\hunter2xyz", 'hunter2xyz'],
+            'value glued after a closing tag' => ['<comment>password:</comment>hunter2xyz', 'hunter2xyz'],
+            'mysql password flag' => ["\e]0;mysql -p\x07hunter2xyz end", 'hunter2xyz'],
+            'mysql password flag after a tab' => ["\e]0;mysql\t-p\x07hunter2xyz end", 'hunter2xyz'],
+        ];
+    }
+
+    #[DataProvider('valueAfterAStringSequence')]
+    public function testValueAfterAStringSequenceStaysHidden(string $input, string $secret): void
+    {
+        $this->assertStringNotContainsString($secret, MessageHelper::sanitizeErrorMessage($input, PHP_INT_MAX));
+    }
+
+    /**
+     * A very long unbroken run of escape sequences is removed and the message returned,
+     * rather than hitting pcre.backtrack_limit and failing closed (issue #270). Each run
+     * is longer than one match of the whole run could take with or without the JIT.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function longEscapeRuns(): array
+    {
+        return [
+            'bare resets before text' => [str_repeat("\e[m", 260000).str_repeat('a', 1000), str_repeat('a', 1000)],
+            'resets after a keyed value' => ['token=ab'.str_repeat("\e[0m", 400000), 'token=***'],
+            'colours before a secret' => [str_repeat("\e[1;31m", 400000).'password=hunter2xyz', 'password=***'],
+            'hyperlinks before text' => [str_repeat("\e]8;;\x07", 400000).'done', 'done'],
+        ];
+    }
+
+    #[DataProvider('longEscapeRuns')]
+    public function testLongEscapeRunIsNotWithheld(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, PHP_INT_MAX));
+    }
+
+    public function testEscapeRunReadersFailClosedWhenTheRegexEngineGivesUp(): void
+    {
+        $backtrackLimit = ini_get('pcre.backtrack_limit');
+        $jit = ini_get('pcre.jit');
+        $results = [];
+
+        try {
+            ini_set('pcre.jit', '0');
+            ini_set('pcre.backtrack_limit', '1');
+
+            foreach (['removeEscapes', 'guardView'] as $method) {
+                $results[$method] = (new \ReflectionMethod(MessageHelper::class, $method))->invoke(null, "x \e[1mhunter2\e[0m y");
+            }
+        } finally {
+            ini_set('pcre.backtrack_limit', (string) $backtrackLimit);
+            ini_set('pcre.jit', (string) $jit);
+        }
+
+        $this->assertSame(['removeEscapes' => null, 'guardView' => null], $results);
+    }
+
     private static function previousReleasePattern(int $index): string
     {
         $patterns = (new \ReflectionClassConstant(MessageHelper::class, 'PREVIOUS_RELEASE_PATTERNS'))->getValue();

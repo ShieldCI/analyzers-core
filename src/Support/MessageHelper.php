@@ -64,8 +64,18 @@ class MessageHelper
      * after it is kept. Every part is possessive and none runs past a control
      * character, ESC included, so a scan from one ESC stops at the next: however long
      * a sequence is, the scan stays linear (also without JIT).
+     *
+     * One match takes at most ESCAPE_RUN_CHUNK sequences: every sequence a match takes
+     * counts towards pcre.backtrack_limit, so one match of a long unbroken run would
+     * fail and withhold the message. Use escapeRuns() or escapeRunAt(), which join the
+     * matches that meet back into one run; a later match starts with FIRST_ESCAPE,
+     * which reads a sequence as the rest of a run does wherever a sequence ends right
+     * before it.
      */
-    private const ESCAPE_SEQUENCE = '/'.self::FIRST_ESCAPE.'(?:\x1B(?:'.self::ESCAPE_CSI_START.'[mK]'.self::ESCAPE_SEQUENCE_END.'))*+/';
+    private const ESCAPE_SEQUENCE = '/'.self::FIRST_ESCAPE.'(?:\x1B(?:'.self::ESCAPE_CSI_START.'[mK]'.self::ESCAPE_SEQUENCE_END.')){0,'.(self::ESCAPE_RUN_CHUNK - 1).'}+/';
+
+    /** The most escape sequences one ESCAPE_SEQUENCE match takes. */
+    private const ESCAPE_RUN_CHUNK = 50;
 
     /** The first sequence of an ESCAPE_SEQUENCE run, without the pattern's delimiters. */
     private const FIRST_ESCAPE = '\x1B(?:'.self::ESCAPE_CSI_START.'[mK](?:(?<=[^\r\n]\x1B\[[mK])|(?![A-Za-z0-9_]*+\]))'.self::ESCAPE_SEQUENCE_END.')';
@@ -133,6 +143,19 @@ class MessageHelper
      * in each of its colourings, may number at most four times as many.
      */
     private const FLOOR_VALUE_CAP = 1000;
+
+    /**
+     * A complete string sequence (OSC, DCS, SOS, PM, APC): its introducer, its text, and
+     * a look-ahead for the BEL or ST that ends it, which the match leaves in place.
+     */
+    private const COMPLETE_STRING_SEQUENCE = '/(\x1B[\]PX^_])([^\x00-\x1F\x7F]*+)(?=\x07|\x1B\\\\)/';
+
+    /**
+     * How the text of a string sequence ends when the value it introduces may follow
+     * its BEL or ST: in anything but a word character, or in a "-p" flag of its own,
+     * which takes a MySQL password glued to it (see emptyStringSequences()).
+     */
+    private const OPEN_STRING_SEQUENCE_END = '/(?:[^A-Za-z0-9_]|(?<![^ \t])-p)\z/';
 
     /** The text of a string sequence: its introducer and what follows up to the first control character. */
     private const STRING_SEQUENCE_TEXT = '/\x1B[\]PX^_][^\x00-\x1F\x7F]*+/';
@@ -679,7 +702,9 @@ class MessageHelper
      */
     private static function redact(string $message, array $previousReleaseValues, bool $firstPass, array $piecesOf = []): ?string
     {
-        $message = preg_replace_callback_array([
+        $message = $firstPass ? self::emptyStringSequences($message) : $message;
+
+        $message = $message === null ? null : preg_replace_callback_array([
             // PEM private key bodies, which span lines. An unterminated block is
             // redacted to the end of the message.
             '/(-----BEGIN (?:[A-Z0-9]++ )*?PRIVATE KEY-----)(?:[^-]++|-(?!----END ))*+(-----END [A-Z0-9 ]*+-----)?/'
@@ -764,17 +789,102 @@ class MessageHelper
     }
 
     /**
+     * The message with the text of each complete string sequence (a hyperlink's URL, a
+     * window title) taken out before the first pass's
+     * rules read it. The second pass removes the whole sequence, text and all; but a
+     * rule that redacts a credential in the text ("\e]0;Authorization: Bearer abc\x07")
+     * reads on past its BEL or ST, which then no longer ends a sequence, and its text
+     * would show. Text that ends as OPEN_STRING_SEQUENCE_END says is left for the rules,
+     * since the value it introduces may follow the BEL or ST ("\e]0;token: \x07hunter2",
+     * "\e]0;mysql -p\x07hunter2"). The previous release's values were captured on the
+     * message as given, so a copy of one elsewhere is still scrubbed. Returns null when
+     * the pattern fails to run.
+     */
+    private static function emptyStringSequences(string $message): ?string
+    {
+        if (! str_contains($message, "\x1B")) {
+            return $message;
+        }
+
+        return preg_replace_callback(
+            self::COMPLETE_STRING_SEQUENCE,
+            static fn (array $match): string => $match[2] === '' || preg_match(self::OPEN_STRING_SEQUENCE_END, $match[2]) === 1 ? $match[0] : $match[1],
+            $message
+        );
+    }
+
+    /**
      * Remove every run of escape sequences from $text, as removeEscapeRun() decides.
      * Returns null when the pattern fails to run.
      */
     private static function removeEscapes(string $text): ?string
     {
-        return preg_replace_callback(
-            self::ESCAPE_SEQUENCE,
-            static fn (array $match): string => self::removeEscapeRun($text, $match[0][0], $match[0][1]),
-            $text,
-            flags: PREG_OFFSET_CAPTURE
-        );
+        $runs = self::escapeRuns($text);
+
+        if ($runs === null) {
+            return null;
+        }
+
+        $removed = '';
+        $cursor = 0;
+
+        foreach ($runs as [$run, $offset]) {
+            $removed .= substr($text, $cursor, $offset - $cursor).self::removeEscapeRun($text, $run, $offset);
+            $cursor = $offset + strlen($run);
+        }
+
+        return $removed.substr($text, $cursor);
+    }
+
+    /**
+     * Every run of escape sequences in $text with its offset, each run whole however
+     * many ESCAPE_SEQUENCE matches it took (see ESCAPE_SEQUENCE). Returns null when the
+     * pattern fails to run.
+     *
+     * @return list<array{string, int}>|null
+     */
+    private static function escapeRuns(string $text): ?array
+    {
+        if (preg_match_all(self::ESCAPE_SEQUENCE, $text, $matches, PREG_OFFSET_CAPTURE) === false) {
+            return null;
+        }
+
+        $runs = [];
+        $start = -1;
+        $end = -1;
+
+        foreach ($matches[0] as [$run, $offset]) {
+            if ($offset !== $end) {
+                if ($start >= 0) {
+                    $runs[] = [substr($text, $start, $end - $start), $start];
+                }
+
+                $start = $offset;
+            }
+
+            $end = $offset + strlen($run);
+        }
+
+        if ($start >= 0) {
+            $runs[] = [substr($text, $start, $end - $start), $start];
+        }
+
+        return $runs;
+    }
+
+    /**
+     * The run of escape sequences that starts at $at, whole however many
+     * ESCAPE_SEQUENCE matches it took; '' when none starts there.
+     */
+    private static function escapeRunAt(string $text, int $at): string
+    {
+        $end = $at;
+
+        while (preg_match(self::ESCAPE_SEQUENCE.'A', $text, $run, 0, $end) === 1) {
+            $end += strlen($run[0]);
+        }
+
+        return substr($text, $at, $end - $at);
     }
 
     /**
@@ -792,15 +902,16 @@ class MessageHelper
     private static function guardView(string $text): ?array
     {
         $runs = [];
+        $found = self::escapeRuns($text);
 
-        if (preg_match_all(self::ESCAPE_SEQUENCE, $text, $matches, PREG_OFFSET_CAPTURE) === false) {
+        if ($found === null) {
             return null;
         }
 
         $view = '';
         $cursor = 0;
 
-        foreach ($matches[0] as [$run, $offset]) {
+        foreach ($found as [$run, $offset]) {
             if (preg_match(self::STRING_SEQUENCE, $run) === 1) {
                 continue;
             }
@@ -919,8 +1030,9 @@ class MessageHelper
 
                 // A capture that runs on through an escape into the next key
                 // ("abc\e[39m\e[33mtoken=x") ends before it, as a plain value does.
+                // A capture that is only a closing tag ("token=</error> x") is no value.
                 $read = self::plainValueLength($message, $at, '', $sequences, strlen($value));
-                $value = $read < strlen($value) && $read >= 4 ? substr($value, 0, $read) : $value;
+                $value = $read < strlen($value) && ($read >= 4 || ($read === 0 && $value[0] === '<')) ? substr($value, 0, $read) : $value;
 
                 // A value that ends inside an escape sequence is taken without it
                 // (valueEnd()), and not at all when that leaves 1 to 3 bytes: scrubbing
@@ -1121,7 +1233,21 @@ class MessageHelper
      */
     private static function separatedValue(string $value, bool $raw): string
     {
-        return $raw ? preg_replace(self::ESCAPE_SEQUENCE, "\x1B", $value) ?? $value : $value;
+        $runs = $raw ? self::escapeRuns($value) : null;
+
+        if ($runs === null) {
+            return $value;
+        }
+
+        $separated = '';
+        $cursor = 0;
+
+        foreach ($runs as [$run, $offset]) {
+            $separated .= substr($value, $cursor, $offset - $cursor)."\x1B";
+            $cursor = $offset + strlen($run);
+        }
+
+        return $separated.substr($value, $cursor);
     }
 
     /**
@@ -1506,10 +1632,11 @@ class MessageHelper
             }
 
             // A BEL ends the string sequence the value sits in ("\e]8;;https://x/?token=abc\x07"),
-            // and a closing tag a value that a console tag opened ("<error>pass=x</error>");
-            // anywhere else either is part of the value.
+            // and a closing tag a value that a console tag opened ("<error>pass=x</error>"),
+            // also right after the separator, where the value is empty
+            // ("<comment>password:</comment> x"); anywhere else either is part of the value.
             if (in_array($message[$at], ["\x07", '<'], true)) {
-                if ($at > $offset && ($message[$at] === '<' ? preg_match(self::CLOSING_TAG, $message, $unused, 0, $at) === 1 : self::insideStringSequence($sequences, $offset, $at))) {
+                if ($message[$at] === '<' ? preg_match(self::CLOSING_TAG, $message, $unused, 0, $at) === 1 : $at > $offset && self::insideStringSequence($sequences, $offset, $at)) {
                     return $at - $offset;
                 }
 
@@ -1535,12 +1662,13 @@ class MessageHelper
                 return $at - $offset;
             }
 
-            $length = preg_match(self::ESCAPE_SEQUENCE.'A', $message, $run, 0, $at) === 1 ? strlen($run[0]) : 1;
+            $run = self::escapeRunAt($message, $at);
+            $length = max(1, strlen($run));
             $after = substr($message, $at + $length, 1);
             $keyWord = preg_match(self::KEY_WORD_AFTER_ESCAPE, $message, $word, 0, $at + $length) === 1;
             $keyFollows = $length > 2 && (preg_match(self::KEY_AFTER_ESCAPE, $message, $unused, 0, $at + $length) === 1
                 || ($keyWord && strpbrk(substr($message, $at + $length + strlen($word[0]) + self::escapePrefixLength($message, $at + $length + strlen($word[0])), 1), ':=') !== false));
-            $holdsStop = strpbrk($run[0] ?? '', $stops) !== false;
+            $holdsStop = strpbrk($run, $stops) !== false;
             $endsValue = $holdsStop && ($after === '' || ($after !== "\x1B" && self::isEscapeRunEdge($after)) || strpbrk($after, $stops) !== false
                 || $keyWord);
             // A whole closing tag after a sequence or a lone ESC ("abc\e[39;49m</error>")
