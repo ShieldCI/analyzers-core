@@ -427,6 +427,61 @@ class CodeHelperTest extends TestCase
         $this->assertTrue(CodeHelper::looksLikeSql('WHERE name not like ?'));
     }
 
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function cssWherePseudoClassProvider(): array
+    {
+        return [
+            'compound selector with a rule' => ['.btn:where(p) > a { color: red; }'],
+            'compound selector alone' => ['.btn:where(p) > a'],
+            'leading pseudo-class with a rule' => [':where(p) > a { color: red; }'],
+            'uppercase pseudo-class' => ['.btn:WHERE(p) > a'],
+            'pseudo-class after a type selector' => ['a:where(.x) > b {}'],
+            'selector list argument' => [':where(.a, .b) > p'],
+            'nested :not()' => ['li:where(:not(.x)) > a'],
+            'a double colon is straight after a colon too' => ['.btn::where(p) > a'],
+            'a comment between the colon and where' => ['.btn:/**/where(p) > a'],
+            'several comments between the colon and where' => ['.btn:/* a */WHERE/* b */(p) > a'],
+            'a comment spanning lines, with nothing after it' => [".btn:/*\n*/where(p) > a"],
+        ];
+    }
+
+    #[DataProvider('cssWherePseudoClassProvider')]
+    public function testLooksLikeSqlIgnoresTheCssWherePseudoClass(string $css): void
+    {
+        $this->assertFalse(CodeHelper::looksLikeSql($css));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function whereNotAfterAColonProvider(): array
+    {
+        return [
+            'full query' => ['SELECT * FROM users WHERE id > 5'],
+            'placeholder after >' => ['WHERE id > ?'],
+            'placeholder after =' => ['WHERE id = ?'],
+            'greater or equal' => ['WHERE age >= 18'],
+            'bracketed condition, no space' => ['WHERE(id > 5)'],
+            'bracketed condition' => ['WHERE (id > 5)'],
+            'a colon then a space is not a pseudo-class' => ['.btn: where(p) > a'],
+            'a colon with a space before WHERE' => ['a : where id > 5'],
+            'a colon then a line break' => [".btn:\nwhere id > 5"],
+            'a comment then a space after the colon' => ['.btn:/**/ where id > 5'],
+            'a space then a comment after the colon' => ['.btn: /**/where id > 5'],
+            'a comment spanning lines after the colon' => [".btn:/*\n*/ where id > 5"],
+            'a :name placeholder in the condition' => ['select * from t where a = :x'],
+            'a :where placeholder before a real WHERE' => ['x = :where AND WHERE id = 1'],
+        ];
+    }
+
+    #[DataProvider('whereNotAfterAColonProvider')]
+    public function testLooksLikeSqlStillReadsWhereNotStraightAfterAColon(string $sql): void
+    {
+        $this->assertTrue(CodeHelper::looksLikeSql($sql));
+    }
+
     public function testLooksLikeSqlDetectsAJoinClauseFragment(): void
     {
         $this->assertTrue(CodeHelper::looksLikeSql('LEFT JOIN posts ON posts.user_id = users.id'));
@@ -779,6 +834,35 @@ class CodeHelperTest extends TestCase
     {
         $this->assertSame(2, CodeHelper::countMethodParameters('function f($a, $b)'));
         $this->assertSame(0, CodeHelper::countMethodParameters('function f( )'));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function bracketInsideInterpolatedStringProvider(): array
+    {
+        return [
+            '( after a braced interpolation' => ['function f($a = "{$x}(", $b) {}', ['$a = "{$x}("', '$b']],
+            ') after a simple interpolation' => ['function f($a = "$x)", $b) {}', ['$a = "$x)"', '$b']],
+            ') after a braced interpolation' => ['function f($a = "{$x})", $b) {}', ['$a = "{$x})"', '$b']],
+            ', after a braced interpolation' => ['function f($a = "{$x},", $b) {}', ['$a = "{$x},"', '$b']],
+            ') after a ${} interpolation' => ['function f($a = "${x})", $b) {}', ['$a = "${x})"', '$b']],
+            ') in a backtick string' => ['function f($a = `{$x})`, $b) {}', ['$a = `{$x})`', '$b']],
+            '] in an attribute string' => ['#[A("{$x}]"), B(1, 2)] function f($a, $b) {}', ['$a', '$b']],
+            '( in a plain string' => ['function f($a = "(", $b) {}', ['$a = "("', '$b']],
+            ') in a heredoc' => ["function f(\$a = <<<EOT\n)\nEOT, \$b) {}", ["\$a = <<<EOT\n)\nEOT", '$b']],
+            ') in an interpolated heredoc' => ["function f(\$a = <<<EOT\n{\$x})\nEOT, \$b) {}", ["\$a = <<<EOT\n{\$x})\nEOT", '$b']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('bracketInsideInterpolatedStringProvider')]
+    public function testExtractMethodParametersIgnoresBracketsAndCommasInInterpolatedStringText(string $signature, array $expected): void
+    {
+        $this->assertSame($expected, CodeHelper::extractMethodParameters($signature));
+        $this->assertSame(count($expected), CodeHelper::countMethodParameters($signature));
     }
 
     public function testNormalizeCodeKeepsDoubleSlashInsideAString(): void
