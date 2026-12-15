@@ -11261,11 +11261,93 @@ class AbstractFileAnalyzerTest extends TestCase
      */
     private function walkSeconds(string $base, array $paths, array $patterns): float
     {
-        return $this->fastestOfThree(static function () use ($base, $paths, $patterns): void {
+        $walk = static function () use ($base, $paths, $patterns): void {
             $analyzer = new JavaScriptFileAnalyzer();
             $analyzer->setBasePath($base)->setPaths($paths)->setExcludePatterns($patterns);
             $analyzer->getPhpFilesPublic();
-        });
+        };
+
+        if (! self::xdebugCollectsCoverage()) {
+            return $this->fastestOfThree($walk);
+        }
+
+        // Xdebug's coverage mode makes every userland line dearer and no
+        // builtin call, so a ratio of two walks measures how much of each
+        // is PHP code: a folding walk that costs 1.1x a plain one here
+        // costs 1.5x under it. Walk once here, for coverage, and time the
+        // walk in a child php with Xdebug off.
+        $walk();
+
+        return $this->walkSecondsInChild($base, $paths, $patterns);
+    }
+
+    /**
+     * Whether Xdebug is collecting code coverage in this process.
+     */
+    private static function xdebugCollectsCoverage(): bool
+    {
+        if (! function_exists('xdebug_info')) {
+            return false;
+        }
+
+        $modes = call_user_func('xdebug_info', 'mode');
+
+        return is_array($modes) && in_array('coverage', $modes, true);
+    }
+
+    /**
+     * walkSeconds() measured in a child php with Xdebug off, which loads
+     * this file for its fixture analyzers.
+     *
+     * @param  list<string>  $paths
+     * @param  list<string>  $patterns
+     */
+    private function walkSecondsInChild(string $base, array $paths, array $patterns): float
+    {
+        $script = <<<'PHP'
+            [, $repo, $file, $base, $paths, $patterns] = $argv;
+            require $repo . '/vendor/autoload.php';
+            require $repo . '/tests/bootstrap.php';
+            require $file;
+
+            $cpu = static function (): float {
+                $usage = getrusage();
+
+                return $usage['ru_utime.tv_sec'] + $usage['ru_utime.tv_usec'] / 1e6
+                    + $usage['ru_stime.tv_sec'] + $usage['ru_stime.tv_usec'] / 1e6;
+            };
+            $best = INF;
+
+            for ($i = 0; $i < 3; $i++) {
+                $start = $cpu();
+                $analyzer = new ShieldCI\AnalyzersCore\Tests\Unit\Abstracts\JavaScriptFileAnalyzer();
+                $analyzer->setBasePath($base)->setPaths(json_decode($paths, true))->setExcludePatterns(json_decode($patterns, true));
+                $analyzer->getPhpFilesPublic();
+                $best = min($best, $cpu() - $start);
+            }
+
+            echo 'SHIELDCI-WALK ' . $best . "\n";
+            PHP;
+
+        $process = proc_open(
+            [PHP_BINARY, '-d', 'display_errors=stderr', '-d', 'xdebug.mode=off', '-r', $script,
+                dirname(__DIR__, 3), __FILE__, $base, (string) json_encode($paths), (string) json_encode($patterns)],
+            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            null,
+            // XDEBUG_MODE in the environment overrides -d xdebug.mode.
+            ['XDEBUG_MODE' => 'off'] + getenv()
+        );
+        $this->assertIsResource($process);
+        // One line on stdout, and on stderr only a failure's message: too
+        // little to fill a pipe while the other is read.
+        $output = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
+        $status = proc_close($process);
+
+        $this->assertSame(0, $status, (string) $output);
+        $this->assertSame(1, preg_match('/^SHIELDCI-WALK (\S+)$/m', (string) $output, $match), (string) $output);
+
+        return (float) $match[1];
     }
 
     /**
