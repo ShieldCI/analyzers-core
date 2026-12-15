@@ -7,6 +7,7 @@ namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\FileParser;
+use ShieldCI\AnalyzersCore\Support\LineEnds;
 use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
 use ShieldCI\AnalyzersCore\Tests\Support\RefusesReadsUnderStrictHandler;
 use ShieldCI\AnalyzersCore\Tests\Support\RefusingStreamWrapper;
@@ -1247,9 +1248,10 @@ class FileParserTest extends TestCase
     }
 
     /**
-     * getLines() and countLines() split exactly as file() does, which they no longer call
-     * (#238): after each "\n", kept on its line, a "\r" kept as text, a last line without a
-     * newline kept, and an empty file having no lines.
+     * getLines() and countLines() split an LF or CRLF file exactly as file() does, which they
+     * no longer call (#238): after each "\n", kept on its line with the "\r" before it, a
+     * last line without a newline kept, and an empty file having no lines. A lone "\r" ends
+     * a line too, as PHP's lexer counts lines (#258; see below).
      */
     #[DataProvider('fileLineSplits')]
     public function testGetLinesAndCountLinesSplitAsFileDoes(string $content): void
@@ -1276,32 +1278,95 @@ class FileParserTest extends TestCase
             'blank lines' => ["\n\na\n\n"],
             'CRLF' => ["a\r\nb\r\n"],
             'CRLF, no trailing newline' => ["a\r\nb"],
-            'CR only' => ["a\rb\r"],
         ];
     }
 
     /**
-     * With auto_detect_line_endings on (deprecated since PHP 8.1, still honoured), file()
-     * splits at "\r" for the whole file when the first line end is a lone "\r", and at "\n"
-     * otherwise; getLines() and countLines() split the same way.
+     * PHP's lexer ends a line at "\r\n", at a lone "\r" and at "\n", so an AST line number
+     * names a line of a file with lone carriage returns too. getLines(), countLines(),
+     * getLine() and getLineRange() count lines the same way (#258): each line keeps its
+     * own ending, a lone "\r" included, and every token sits on the line its number names.
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('carriageReturnLineSplits')]
+    public function testLineLookupsCountLinesAsTheParserDoes(string $content, array $expected): void
+    {
+        $file = $this->testDir . '/split.php';
+        file_put_contents($file, $content);
+
+        $this->assertSame($expected, FileParser::getLines($file));
+        $this->assertSame(count($expected), FileParser::countLines($file));
+        $this->assertSame($expected[2], FileParser::getLine($file, 3));
+        $this->assertNull(FileParser::getLine($file, count($expected) + 1));
+        $this->assertSame([2 => $expected[1], 3 => $expected[2]], FileParser::getLineRange($file, 2, 3));
+
+        foreach (\PhpToken::tokenize($content) as $token) {
+            if (trim($token->text) !== '' && strcspn($token->text, "\r\n") === strlen($token->text)) {
+                $this->assertStringContainsString($token->text, (string) FileParser::getLine($file, $token->line));
+            }
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function carriageReturnLineSplits(): array
+    {
+        return [
+            'lone CR' => ["<?php\r// @shieldci-ignore\r\$x = 1;\r", ["<?php\r", "// @shieldci-ignore\r", "\$x = 1;\r"]],
+            'lone CR, no trailing line end' => ["<?php\r// a\r\$x = 1;", ["<?php\r", "// a\r", '$x = 1;']],
+            'mixed CR and LF' => ["<?php\r// @shieldci-ignore\n\$x = 1;\r\$y = 2;\n", ["<?php\r", "// @shieldci-ignore\n", "\$x = 1;\r", "\$y = 2;\n"]],
+            'mixed CRLF, CR and LF' => ["<?php\r\n\$a = 1;\r\$b = 2;\n\r\$c = 3;", ["<?php\r\n", "\$a = 1;\r", "\$b = 2;\n", "\r", '$c = 3;']],
+            'CR then CRLF' => ["<?php\r\r\n\$x = 1;\r\n", ["<?php\r", "\r\n", "\$x = 1;\r\n"]],
+        ];
+    }
+
+    /**
+     * LF and CRLF files split exactly as before (#258): as file() splits them, each line
+     * keeping its "\n" or "\r\n".
+     */
+    public function testLfAndCrlfLinesKeepTheirEndings(): void
+    {
+        $lf = $this->testDir . '/lf.php';
+        $crlf = $this->testDir . '/crlf.php';
+        file_put_contents($lf, "<?php\n// @shieldci-ignore\n\$x = 1;\n");
+        file_put_contents($crlf, "<?php\r\n// @shieldci-ignore\r\n\$x = 1;\r\n");
+
+        $this->assertSame(["<?php\n", "// @shieldci-ignore\n", "\$x = 1;\n"], FileParser::getLines($lf));
+        $this->assertSame(["<?php\r\n", "// @shieldci-ignore\r\n", "\$x = 1;\r\n"], FileParser::getLines($crlf));
+        $this->assertSame("\$x = 1;\n", FileParser::getLine($lf, 3));
+        $this->assertSame("\$x = 1;\r\n", FileParser::getLine($crlf, 3));
+        $this->assertSame([3, 3], [FileParser::countLines($lf), FileParser::countLines($crlf)]);
+        $this->assertSame([file($lf), file($crlf)], [FileParser::getLines($lf), FileParser::getLines($crlf)]);
+    }
+
+    /**
+     * auto_detect_line_endings (deprecated since PHP 8.1) changes how file() splits, but not
+     * how PHP's lexer numbers lines, so getLines() and countLines() split the same with it on
+     * or off (#258).
      */
     #[DataProvider('autoDetectedLineSplits')]
-    public function testGetLinesAndCountLinesSplitAsFileDoesWithAutoDetectedLineEndings(string $content): void
+    public function testAutoDetectLineEndingsChangesNoSplit(string $content): void
     {
         $file = $this->testDir . '/split.txt';
         file_put_contents($file, $content);
-        $previous = @ini_set('auto_detect_line_endings', '1');
+        $expected = [];
 
-        try {
-            $this->assertSame('1', ini_get('auto_detect_line_endings'));
-            $expected = file($file);
-            $actual = [FileParser::getLines($file), FileParser::countLines($file)];
-        } finally {
-            @ini_set('auto_detect_line_endings', $previous === false ? '0' : $previous);
+        foreach (['0', '1'] as $setting) {
+            $previous = @ini_set('auto_detect_line_endings', $setting);
+
+            try {
+                $this->assertSame($setting, ini_get('auto_detect_line_endings'));
+                $expected[] = [FileParser::getLines($file), FileParser::countLines($file)];
+            } finally {
+                @ini_set('auto_detect_line_endings', $previous === false ? '0' : $previous);
+            }
         }
 
-        $this->assertIsArray($expected);
-        $this->assertSame([$expected, count($expected)], $actual);
+        $this->assertSame($expected[0], $expected[1]);
+        $this->assertSame(preg_split('/(?<=\n)|(?<=\r)(?!\n)/', $content, -1, PREG_SPLIT_NO_EMPTY), $expected[0][0]);
+        $this->assertCount($expected[0][1], $expected[0][0]);
     }
 
     /**
@@ -1324,43 +1389,180 @@ class FileParserTest extends TestCase
     }
 
     /**
-     * auto_detect_line_endings is on as PHP reads an ini boolean (zend_ini_parse_bool()):
-     * "true", "yes" or "on" in any case, exactly, or else whatever atoi() reads as non-zero -
-     * after leading whitespace and a sign, up to the first non-digit, and truncated to a C
-     * int. getLines() and countLines() split "a\rb" as file() does under each value.
+     * Each stripper replaces a removed comment, string or inline HTML by one "\n" per line
+     * end it spanned, counted as PHP's lexer counts them, so a lone "\r" in it keeps its line
+     * too (#258): the stripped code has as many line ends as the code, and every token after
+     * the removed span stays on the line the lexer gave it.
      */
-    #[DataProvider('autoDetectSettings')]
-    public function testAutoDetectLineEndingsIsReadAsPhpReadsAnIniBoolean(string $setting): void
+    #[DataProvider('loneCarriageReturnStripInputs')]
+    public function testStrippersKeepEveryLineEndALoneCarriageReturnMakes(string $code): void
     {
-        $file = $this->testDir . '/split.txt';
-        file_put_contents($file, "a\rb");
-        $previous = @ini_set('auto_detect_line_endings', $setting);
+        foreach (['stripAllComments', 'stripCommentsAndInlineHtml', 'stripCommentsAndStrings'] as $method) {
+            $stripped = FileParser::$method($code);
 
-        try {
-            $expected = file($file);
-            $actual = [FileParser::getLines($file), FileParser::countLines($file)];
-        } finally {
-            @ini_set('auto_detect_line_endings', $previous === false ? '0' : $previous);
+            $this->assertSame(LineEnds::count($code), LineEnds::count($stripped), $method);
+            // Without an open tag, stripCommentsAndInlineHtml() reads it all as inline HTML.
+            if ($method !== 'stripCommentsAndInlineHtml' || str_contains($code, '<?php')) {
+                $this->assertSame($this->linesOf('$z', $code), $this->linesOf('$z', $stripped), $method);
+            }
         }
-
-        $this->assertIsArray($expected);
-        $this->assertSame([$expected, count($expected)], $actual);
     }
 
     /**
      * @return array<string, array{string}>
      */
-    public static function autoDetectSettings(): array
+    public static function loneCarriageReturnStripInputs(): array
     {
-        $settings = [
-            '1', '2', '-1', '10', 'true', 'TRUE', 'yes', 'YES', 'on', 'On', 'true ', ' 1', "\t1", "\n1", "\x0B1",
-            "\f1", "\r1", '1abc', '0x1', '+1', '-0', '1e3', '00', '0.5', '0', '', 'off', 'false', 'none',
-            '4294967296', '-4294967296', '4294967297', '9223372036854775807', '9223372036854775808',
-            '-9223372036854775808', '-9223372036854775809', '99999999999999999999', '-99999999999999999999',
-            '2147483648', '+-1', ' +1', '  -2x', 'yes ', 'o n', "\x851",
+        $code = "<?php\n/* a\n b */\n\$x = 'one\ntwo'; // c\n\$y = \"p\nq \$x r\n\"; # d\n?>\nhtml\nmore\n<?php /** e\n */ yield /* f\n */ from \$g;\nfoo(<<<EOT\nh\ni\nEOT);\n\$z = 1;\n";
+
+        return [
+            'block comment' => ["<?php\r/* a\r b */\r\$z = 1;\r"],
+            'lone CR' => [str_replace("\n", "\r", $code)],
+            'mixed' => [strtr($code, ["\nb */" => "\rb */", "\ntwo" => "\r\ntwo", "\nq " => "\rq ", "\nmore" => "\rmore", "\n */ from" => "\r */ from", "\ni\n" => "\ri\r"])],
+            'tagless' => ["/* a\r b */\r\$z = 1;\r"],
+        ];
+    }
+
+    /**
+     * LF and CRLF code strips byte for byte as it did before #258: one "\n" for each "\n" or
+     * "\r\n" a removed span held.
+     *
+     * @param  array<string, string>  $expected
+     */
+    #[DataProvider('lfAndCrlfStripOutputs')]
+    public function testStrippersLeaveLfAndCrlfOutputAsItWas(string $code, array $expected): void
+    {
+        foreach ($expected as $method => $output) {
+            $this->assertSame($output, FileParser::$method($code), $method);
+        }
+    }
+
+    /**
+     * Outputs recorded from the strippers before #258.
+     *
+     * @return array<string, array{string, array<string, string>}>
+     */
+    public static function lfAndCrlfStripOutputs(): array
+    {
+        $code = "<?php\n/* a\n b */\n\$x = 'one\ntwo'; // c\n\$y = \"p\nq \$x r\n\"; # d\n?>\nhtml\nmore\n<?php /** e\n */ yield /* f\n */ from \$g;\nfoo(<<<EOT\nh\ni\nEOT);\n\$z = 1;\n";
+        $outputs = [
+                'LF' => [
+                    'stripAllComments' => "<?php\n\n\n\$x = 'one\ntwo'; \n\$y = \"p\nq \$x r\n\"; \n?>\nhtml\nmore\n<?php \n yield \n from \$g;\nfoo(<<<EOT\nh\ni\nEOT);\n\$z = 1;\n",
+                    'stripCommentsAndInlineHtml' => "<?php\n\n\n\$x = 'one\ntwo'; \n\$y = \"p\nq \$x r\n\"; \n?>\n\n\n<?php \n yield \n from \$g;\nfoo(<<<EOT\nh\ni\nEOT);\n\$z = 1;\n",
+                    'stripCommentsAndStrings' => "<?php\n\n\n\$x = '\n'; \n\$y = \"\n\$x\n\"; \n?>\n\n\n<?php \n yield \n from \$g;\nfoo(<<<EOT\n\n\nEOT);\n\$z = 1;\n",
+                ],
+                'CRLF' => [
+                    'stripAllComments' => "<?php\r\n\n\r\n\$x = 'one\r\ntwo'; \r\n\$y = \"p\r\nq \$x r\r\n\"; \r\n?>\r\nhtml\r\nmore\r\n<?php \n yield \n from \$g;\r\nfoo(<<<EOT\r\nh\r\ni\r\nEOT);\r\n\$z = 1;\r\n",
+                    'stripCommentsAndInlineHtml' => "<?php\r\n\n\r\n\$x = 'one\r\ntwo'; \r\n\$y = \"p\r\nq \$x r\r\n\"; \r\n?>\r\n\n\n<?php \n yield \n from \$g;\r\nfoo(<<<EOT\r\nh\r\ni\r\nEOT);\r\n\$z = 1;\r\n",
+                    'stripCommentsAndStrings' => "<?php\r\n\n\r\n\$x = '\n'; \r\n\$y = \"\n\$x\n\"; \r\n?>\r\n\n\n<?php \n yield \n from \$g;\r\nfoo(<<<EOT\r\n\n\nEOT);\r\n\$z = 1;\r\n",
+                ],
+                'tagless LF' => [
+                    'stripAllComments' => "\n\n\$x = 1;\n",
+                    'stripCommentsAndInlineHtml' => "\n\n\n",
+                    'stripCommentsAndStrings' => "\n\n\$x = 1;\n",
+                ],
+                'tagless CRLF' => [
+                    'stripAllComments' => "\n\r\n\$x = 1;\r\n",
+                    'stripCommentsAndInlineHtml' => "\n\n\n",
+                    'stripCommentsAndStrings' => "\n\r\n\$x = 1;\r\n",
+                ],
+        ];
+        $inputs = [
+            'LF' => $code,
+            'CRLF' => str_replace("\n", "\r\n", $code),
+            'tagless LF' => "/* a\n b */\n\$x = 1;\n",
+            'tagless CRLF' => "/* a\r\n b */\r\n\$x = 1;\r\n",
         ];
 
-        return array_combine(array_map(static fn (string $setting): string => json_encode($setting) ?: $setting, $settings), array_map(static fn (string $setting): array => [$setting], $settings));
+        $cases = [];
+
+        foreach ($inputs as $name => $input) {
+            $cases[$name] = [$input, $outputs[$name]];
+        }
+
+        return $cases;
+    }
+
+    /**
+     * The lexer's line of each token spelled $text in $code.
+     *
+     * @return list<int>
+     */
+    private function linesOf(string $text, string $code): array
+    {
+        $prefix = ! str_contains($code, '<?php') ? '<?php ' : '';
+
+        return array_values(array_map(
+            static fn (\PhpToken $token): int => $token->line,
+            array_filter(\PhpToken::tokenize($prefix.$code), static fn (\PhpToken $token): bool => $token->text === $text)
+        ));
+    }
+
+    /**
+     * getLines() costs about what the explode() it used to be costs, without PCRE's JIT too
+     * (#258): an LF file takes explode()'s path, and a lone-CR file of the same size stays
+     * within a small multiple of it. Measured in this process's CPU time against explode()
+     * on the same machine, so other processes on a loaded host do not inflate either side,
+     * with a ratio wide enough for noise; a split that tried a match at every byte took 30
+     * times as long.
+     */
+    #[DataProvider('largeFileLineEnds')]
+    public function testGetLinesStaysCloseToExplodeWithoutPcreJit(string $end, int $ratio): void
+    {
+        $line = '    $value = some_call($a, $b); // comment';
+        $lf = $this->testDir . '/large-lf.php';
+        $file = $this->testDir . '/large.php';
+        file_put_contents($lf, "<?php\n".str_repeat($line."\n", 100000));
+        file_put_contents($file, '<?php'.$end.str_repeat($line.$end, 100000));
+        $previous = ini_set('pcre.jit', '0');
+
+        try {
+            $baseline = INF;
+            $elapsed = INF;
+
+            // The fastest of three runs each, so one stall does not decide it.
+            for ($run = 0; $run < 3; $run++) {
+                $start = $this->cpuSeconds();
+                $lines = explode("\n", (string) file_get_contents($lf));
+                array_pop($lines);
+                foreach ($lines as $i => $exploded) {
+                    $lines[$i] = $exploded."\n";
+                }
+                $baseline = min($baseline, $this->cpuSeconds() - $start);
+
+                $start = $this->cpuSeconds();
+                $actual = FileParser::getLines($file);
+                $elapsed = min($elapsed, $this->cpuSeconds() - $start);
+            }
+        } finally {
+            ini_set('pcre.jit', $previous === false ? '1' : $previous);
+        }
+
+        $this->assertCount(100001, $lines);
+        $this->assertCount(100001, $actual);
+        $this->assertSame($line.$end, $actual[100000]);
+        $this->assertLessThan($ratio * $baseline, $elapsed, sprintf('%.1f ms against explode()\'s %.1f ms of CPU time', $elapsed * 1e3, $baseline * 1e3));
+    }
+
+    /**
+     * CPU time used by this process. Unlike wall-clock time, other processes on a
+     * loaded machine do not inflate it.
+     */
+    private function cpuSeconds(): float
+    {
+        $usage = getrusage();
+        $this->assertIsArray($usage);
+
+        return $usage['ru_utime.tv_sec'] + $usage['ru_utime.tv_usec'] / 1e6
+            + $usage['ru_stime.tv_sec'] + $usage['ru_stime.tv_usec'] / 1e6;
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function largeFileLineEnds(): array
+    {
+        return ['LF' => ["\n", 5], 'CRLF' => ["\r\n", 5], 'lone CR' => ["\r", 10]];
     }
 
     public function testGetLinesReturnsEmptyArrayForNonExistentFile(): void

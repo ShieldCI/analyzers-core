@@ -107,6 +107,32 @@ PHP;
         $this->assertArrayNotHasKey($totalLines + 1, $lines);
     }
 
+    /**
+     * A snippet of a file whose lines end in a lone "\r" shows the line the AST numbers, as
+     * PHP's lexer counts lines (#258), and the same lines as the LF and CRLF spellings.
+     */
+    public function test_from_file_numbers_lines_as_the_parser_does_whatever_ends_them(): void
+    {
+        $expected = [1 => '<?php', 2 => '// @shieldci-ignore', 3 => '$x = 1;', 4 => '$y = 2;', 5 => ''];
+
+        foreach (["\n", "\r\n", "\r"] as $end) {
+            $path = sys_get_temp_dir().'/test_code_snippet_'.uniqid().'.php';
+            $this->tempFiles[] = $path;
+            file_put_contents($path, implode($end, ['<?php', '// @shieldci-ignore', '$x = 1;', '$y = 2;', '']));
+
+            $snippet = CodeSnippet::fromFile($path, 3, 8);
+
+            $this->assertNotNull($snippet);
+            $this->assertSame($expected, $snippet->getLines(), json_encode($end) ?: '');
+        }
+
+        $mixed = sys_get_temp_dir().'/test_code_snippet_'.uniqid().'.php';
+        $this->tempFiles[] = $mixed;
+        file_put_contents($mixed, "<?php\r// @shieldci-ignore\n\$x = 1;\r\$y = 2;\n");
+
+        $this->assertSame($expected, CodeSnippet::fromFile($mixed, 3, 8)?->getLines());
+    }
+
     public function test_from_file_returns_null_for_nonexistent_file(): void
     {
         $snippet = CodeSnippet::fromFile('/nonexistent/file.php', 10, 5);
@@ -1082,8 +1108,8 @@ PHP;
     public function test_from_file_treats_crlf_and_lone_cr_like_split_on_newline(): void
     {
         $this->assertSame([1 => 'a', 2 => 'b', 3 => ''], CodeSnippet::fromFile($this->writeTemp("a\r\nb\r\n"), 2, 1)?->getLines());
-        // A lone "\r" is not a line break, so this is one line.
-        $this->assertSame([1 => "a\rb\rc"], CodeSnippet::fromFile($this->writeTemp("a\rb\rc"), 1, 3)?->getLines());
+        // A lone "\r" ends a line, as PHP's lexer counts lines (#258).
+        $this->assertSame([1 => 'a', 2 => 'b', 3 => 'c'], CodeSnippet::fromFile($this->writeTemp("a\rb\rc"), 1, 3)?->getLines());
     }
 
     public function test_from_file_returns_null_for_directory(): void

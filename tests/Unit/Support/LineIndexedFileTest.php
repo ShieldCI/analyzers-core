@@ -60,13 +60,71 @@ class LineIndexedFileTest extends TestCase
         $this->assertSame(2, $this->open("a\nb")->lineCount());
     }
 
-    public function test_counts_lines_as_split_on_newline(): void
+    public function test_counts_lines_as_split_at_each_line_end(): void
     {
         $this->assertSame(1, $this->open('')->lineCount());
         $this->assertSame(2, $this->open("\n")->lineCount());
         $this->assertSame(2, $this->open("a\nb")->lineCount());
         $this->assertSame(3, $this->open("a\nb\n")->lineCount());
-        $this->assertSame(1, $this->open("a\rb\rc")->lineCount());
+        $this->assertSame(3, $this->open("a\r\nb\r\n")->lineCount());
+        $this->assertSame(3, $this->open("a\rb\rc")->lineCount());
+        $this->assertSame(2, $this->open("\r")->lineCount());
+        $this->assertSame(4, $this->open("\r\r\n\n")->lineCount());
+    }
+
+    /**
+     * PHP's lexer ends a line at "\r\n", at a lone "\r" and at "\n", and so does the index
+     * (#258): an AST line number names the same line here. A line keeps the "\r" of a "\r\n"
+     * as before; a lone "\r" ends its line and is not part of it.
+     */
+    public function test_counts_and_reads_lines_as_the_parser_does(): void
+    {
+        $file = $this->open("<?php\r// @shieldci-ignore\r\$x = 1;\r");
+
+        $this->assertSame(4, $file->lineCount());
+        $this->assertSame(['<?php', '// @shieldci-ignore', '$x = 1;', ''], [$file->head(1), $file->head(2), $file->head(3), $file->head(4)]);
+
+        $mixed = $this->open("<?php\r// @shieldci-ignore\n\$x = 1;\r\$y = 2;\n");
+
+        $this->assertSame(5, $mixed->lineCount());
+        $this->assertSame(['$x = 1;', '$y = 2;'], [$mixed->head(3), $mixed->head(4)]);
+
+        $crlf = $this->open("<?php\r\n// @shieldci-ignore\r\n\$x = 1;\r\n");
+
+        $this->assertSame(4, $crlf->lineCount());
+        $this->assertSame(["<?php\r", "// @shieldci-ignore\r", "\$x = 1;\r", ''], [$crlf->head(1), $crlf->head(2), $crlf->head(3), $crlf->head(4)]);
+    }
+
+    /**
+     * open() and the block reads stream the file in READ_CHUNK (8192-byte) pieces, so a
+     * "\r\n" can arrive split across two of them: it still ends one line, not two, and a lone
+     * "\r" ending a piece still ends its line. Each "\r" is put on either side of a piece
+     * boundary, both where open() cuts the file (from byte 0) and where a block read cuts it
+     * (from the block's first byte, here byte 64), under the default index and a compacted one.
+     */
+    public function test_a_line_end_split_across_read_chunks_counts_once(): void
+    {
+        foreach (['', str_repeat("x\r", 40)] as $before) {
+            foreach ([8190, 8191, 8192, 64 + 8190, 64 + 8191, 64 + 8192] as $at) {
+                foreach (["\r\n", "\r", "\r\r\n", "\r\r"] as $end) {
+                    $content = $before.str_repeat('a', $at - strlen($before)).$end."b\rc\r\nd\ne\r";
+                    $expected = preg_split('/\n|\r(?!\n)/', $content);
+                    $this->assertIsArray($expected);
+                    $label = json_encode([strlen($before), $at, $end]);
+                    $path = $this->write($content);
+
+                    foreach ([null, 2] as $cap) {
+                        $file = $cap === null ? LineIndexedFile::open($path) : LineIndexedFile::open($path, $cap);
+                        $this->assertNotNull($file);
+                        $this->assertSame(count($expected), $file->lineCount(), "{$label} cap {$cap}");
+
+                        foreach ($expected as $index => $line) {
+                            $this->assertSame(substr($line, 0, LineIndexedFile::HEAD_BYTES), $file->head($index + 1), "{$label} cap {$cap} line ".($index + 1));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     public function test_head_is_each_line_without_its_newline(): void

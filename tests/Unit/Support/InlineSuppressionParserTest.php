@@ -283,6 +283,56 @@ PHP);
         $this->assertFalse($this->parser->isLineSuppressed($file, 10, 'sql-injection'));
     }
 
+    // --- Line endings (#258) ---
+
+    /**
+     * PHP's lexer ends a line at "\r\n", at a lone "\r" and at "\n", so the AST names the
+     * line after a suppression comment by that count. The suppression is found on the line
+     * that number names, and the one above it, whatever ends the lines.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('lineEndings')]
+    public function testSuppressionIsFoundOnTheLineTheParserNumbers(string $content, int $line, int $unsuppressed): void
+    {
+        $file = $this->createTempFile($content);
+
+        $this->assertTrue($this->parser->isLineSuppressed($file, $line, 'any'));
+        $this->assertFalse($this->parser->isLineSuppressed($file, $unsuppressed, 'any'));
+    }
+
+    /**
+     * @return array<string, array{string, int, int}>
+     */
+    public static function lineEndings(): array
+    {
+        return [
+            'LF' => ["<?php\n// @shieldci-ignore\n\$x = 1;\n\$y = 2;\n", 3, 4],
+            'CRLF' => ["<?php\r\n// @shieldci-ignore\r\n\$x = 1;\r\n\$y = 2;\r\n", 3, 4],
+            'lone CR' => ["<?php\r// @shieldci-ignore\r\$x = 1;\r\$y = 2;\r", 3, 4],
+            'mixed CR and LF' => ["<?php\r// @shieldci-ignore\n\$x = 1;\r\$y = 2;\n", 3, 4],
+            'lone CR, same line' => ["<?php\r\$a = 1;\r\$b = 2;\r\$x = 1; // @shieldci-ignore\r", 4, 2],
+            'lone CR, docblock above' => ["<?php\r/**\r * @shieldci-ignore\r * Reason.\r */\r\$x = 1;\r\$y = 2;\r", 6, 7],
+        ];
+    }
+
+    /**
+     * The token's own line number, as the AST reports it, is the one the parser looks up.
+     */
+    public function testSuppressionMatchesTheTokenLineInALoneCarriageReturnFile(): void
+    {
+        $content = "<?php\r// @shieldci-ignore\r\$x = 1;\r";
+        $file = $this->createTempFile($content);
+        $line = null;
+
+        foreach (\PhpToken::tokenize($content) as $token) {
+            if ($token->text === '$x') {
+                $line = $token->line;
+            }
+        }
+
+        $this->assertSame(3, $line);
+        $this->assertTrue($this->parser->isLineSuppressed($file, $line, 'any'));
+    }
+
     public function testUnreadableFileReturnsNotSuppressed(): void
     {
         if (PHP_OS_FAMILY === 'Windows') {

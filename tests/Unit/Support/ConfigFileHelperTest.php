@@ -1383,14 +1383,65 @@ PHP;
     }
 
     /**
-     * PHP counts a lone carriage return as a line break, the line scan only "\n", so the
-     * returned array's lines cannot be lined up with the scan's and are not used.
+     * PHP's lexer ends a line at "\r\n", at a lone "\r" and at "\n" (#258), and the key's
+     * line is counted the same way whatever ends the file's lines: through a block comment
+     * and a multi-line string spanning several of them, inside the returned array or not.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('configLineEndings')]
+    public function test_a_key_line_counts_lines_as_the_parser_does(string $end): void
+    {
+        $configFile = $this->writeConfig(implode($end, [
+            '<?php',
+            '/* a',
+            "   'server' => 'in a comment',",
+            '*/',
+            'return [',
+            "    'note' => \"one",
+            "        'server' => 'in a string',",
+            '    ",',
+            "    'server' => 's',",
+            "    'stores' => [",
+            "        'redis' => [",
+            "            'driver' => 'redis',",
+            '        ],',
+            '    ],',
+            '];',
+            '',
+        ]));
+
+        $this->assertSame(9, ConfigFileHelper::findKeyLine($configFile, 'server'));
+        $this->assertSame(12, ConfigFileHelper::findKeyLine($configFile, 'driver', 'stores'));
+        $this->assertSame(12, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function configLineEndings(): array
+    {
+        return ['LF' => ["\n"], 'CRLF' => ["\r\n"], 'lone CR' => ["\r"]];
+    }
+
+    /**
+     * A file mixing lone "\r" and "\n" numbers its lines as the parser does too (#258).
+     */
+    public function test_a_key_line_in_a_file_mixing_line_ends_counts_each_end(): void
+    {
+        $configFile = $this->writeConfig("<?php\r// a\n\r/* b\r c */\rreturn [\r\n    'server' => 's',\n];\r");
+
+        $this->assertSame(7, ConfigFileHelper::findKeyLine($configFile, 'server'));
+    }
+
+    /**
+     * PHP counts a lone carriage return as a line break, and so does the line scan (#258), so
+     * the returned array's lines line up with the scan's and the key in it is found on the
+     * line the parser numbers, not the nested one.
      */
     public function test_a_lone_carriage_return_does_not_shift_the_returned_array(): void
     {
         $configFile = $this->writeConfig("<?php\n// a\r// b\r// c\rreturn [\n    'server' => 's',\n    'nested' => [\n        'server' => 'n',\n    ],\n];\n");
 
-        $this->assertSame(3, ConfigFileHelper::findKeyLine($configFile, 'server'));
+        $this->assertSame(6, ConfigFileHelper::findKeyLine($configFile, 'server'));
     }
 
     /**

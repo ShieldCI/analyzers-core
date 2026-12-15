@@ -22,9 +22,16 @@ namespace ShieldCI\AnalyzersCore\Support;
  * single read costs one READ_CHUNK - however long the lines are. A caller asking for many
  * lines of one file reads it once plus the blocks it touches, never once per line.
  *
- * Lines are split on "\n" only, as `explode("\n", $contents)` would: a file ending in "\n" has a
- * final empty line, an empty file is one empty line, and a CRLF line keeps its "\r". That is
- * the line numbering CodeSnippet has always used.
+ * Lines end where PHP's lexer ends them, at "\r\n", a lone "\r" or "\n", so an AST line number
+ * names the same line here (#258). They are split as LineEnds::split() splits the contents: a
+ * file ending in a line end has a final empty line, an empty file is one empty line, a CRLF
+ * line keeps its "\r" and a lone "\r" belongs to no line. An LF or CRLF file is numbered as
+ * `explode("\n", $contents)` numbers it, as CodeSnippet has always numbered it.
+ *
+ * Both the index and the block reads stream the file in READ_CHUNK pieces, so a "\r" ending a
+ * piece may be the first half of a "\r\n" in the next one. It is held back and read with the
+ * next piece, so the pair ends one line, not two; a "\r" ending the file, or a block, is a
+ * line end of its own.
  *
  * @internal Used by CodeSnippet and AbstractAnalyzer; not part of the public API.
  */
@@ -173,17 +180,24 @@ final class LineIndexedFile
         $stride = self::FIRST_STRIDE;
         $newlines = 0;
         $offset = 0;
+        $heldBack = '';
 
-        while (! feof($handle)) {
-            $chunk = fread($handle, self::READ_CHUNK);
+        do {
+            $read = feof($handle) ? false : fread($handle, self::READ_CHUNK);
+            $atEnd = $read === false || $read === '';
+            $chunk = $heldBack.($atEnd ? '' : $read);
 
-            if ($chunk === false || $chunk === '') {
-                break;
-            }
+            // A "\r" ending the piece may pair with a "\n" opening the next: decide it there.
+            $heldBack = ! $atEnd && str_ends_with($chunk, "\r") ? "\r" : '';
+            $chunk = substr($chunk, 0, strlen($chunk) - strlen($heldBack));
+            $length = strlen($chunk);
 
-            $position = -1;
+            for ($position = strcspn($chunk, "\r\n"); $position < $length; $position += 1 + strcspn($chunk, "\r\n", $position + 1)) {
+                // A "\r\n" ends its line at the "\n".
+                if ($chunk[$position] === "\r" && ($chunk[$position + 1] ?? '') === "\n") {
+                    $position++;
+                }
 
-            while (($position = strpos($chunk, "\n", $position + 1)) !== false) {
                 $newlines++;
 
                 if ($newlines % $stride === 0) {
@@ -198,14 +212,14 @@ final class LineIndexedFile
                 }
             }
 
-            $offset += strlen($chunk);
-        }
+            $offset += $length;
+        } while (! $atEnd);
 
         return new self($path, $handle, $offset, $newlines + 1, $checkpoints, $stride, $fingerprint);
     }
 
     /**
-     * The number of lines, counted as `count(explode("\n", $contents))`.
+     * The number of lines, counted as `count(LineEnds::split($contents))`.
      */
     public function lineCount(): int
     {
@@ -213,8 +227,8 @@ final class LineIndexedFile
     }
 
     /**
-     * The first HEAD_BYTES raw bytes of 1-indexed line $number, without its "\n", or null if
-     * there is no such line.
+     * The first HEAD_BYTES raw bytes of 1-indexed line $number, without its "\n" or lone "\r"
+     * (a CRLF line keeps its "\r"), or null if there is no such line.
      *
      * @throws \LogicException If the file has been closed
      */
@@ -315,6 +329,7 @@ final class LineIndexedFile
 
         $entries = [];
         $line = self::newLine();
+        $heldBack = '';
 
         while ($remaining > 0) {
             $chunk = fread($this->handle, min($remaining, self::READ_CHUNK));
@@ -325,7 +340,12 @@ final class LineIndexedFile
             }
 
             $remaining -= strlen($chunk);
-            $segments = explode("\n", $chunk);
+            $chunk = $heldBack.$chunk;
+
+            // As in open(): a "\r" ending the piece is split with the next one, unless the
+            // block ends there, where open() saw it end a line.
+            $heldBack = $remaining > 0 && str_ends_with($chunk, "\r") ? "\r" : '';
+            $segments = LineEnds::split(substr($chunk, 0, strlen($chunk) - strlen($heldBack)));
             $lastSegment = array_pop($segments);
 
             foreach ($segments as $segment) {
@@ -336,8 +356,8 @@ final class LineIndexedFile
             $line = self::feedLine($line, $lastSegment);
         }
 
-        // Every block but the last ends with the "\n" before the next checkpoint, so what is
-        // open now is the start of the next block. The last block's open line is its last line.
+        // Every block but the last ends with the line end before the next checkpoint, so what
+        // is open now is the start of the next block. The last block's open line is its last line.
         if ($isLastBlock) {
             $entries[] = self::finishLine($line);
         }
