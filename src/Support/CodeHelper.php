@@ -444,7 +444,10 @@ class CodeHelper
      *    condition, ORDER BY, GROUP BY, LIMIT and a number or placeholder, or HAVING
      *    (`WHERE NOT deleted AND a = 1`). `where not applicable)`, `where not applicable or
      *    unknown`, `where we meet`, `where it is null` and `Click where you like?` do not match;
-     *    `Failed where status=500` and `Pick where x > 5` do;
+     *    `Failed where status=500` and `Pick where x > 5` do. A WHERE straight after `:`, with
+     *    no whitespace between (block comments may be), is the CSS pseudo-class and does not
+     *    count: `.btn:where(p) > a` and `.btn:/**\/where(p) > a` do not match,
+     *    `.btn: where(p) > a` does;
      *  - `JOIN` or `STRAIGHT_JOIN`, a name, an optional alias, then `ON` and a condition as
      *    above, or `USING (`. `Join us on Discord` and `join me on x = y` do not match;
      *  - `CROSS JOIN` or `NATURAL [INNER|LEFT|RIGHT|FULL] [OUTER] JOIN`, a name, an optional
@@ -477,7 +480,10 @@ class CodeHelper
                 'INSERT' => self::sqlInsertAt($tokens, $i + 1),
                 'DELETE' => self::sqlDeleteAt($tokens, $marks, $i + 1),
                 'UPDATE' => self::sqlUpdateAt($tokens, $marks, $i + 1),
-                'WHERE' => self::sqlConditionAt($tokens, $marks, $i + 1, true),
+                // `:where(` straight after a colon, or after it and comments only, is the CSS
+                // pseudo-class (`.btn:where(p) > a`, `.btn:/* x */where(p) > a`).
+                'WHERE' => ! ($marks[$i] !== "\0" && $tokens[$i - 1] === ':')
+                    && self::sqlConditionAt($tokens, $marks, $i + 1, true),
                 'JOIN', 'STRAIGHT_JOIN' => self::sqlJoinAt($tokens, $marks, $i + 1),
                 'CROSS', 'NATURAL' => self::sqlBareJoinAt($tokens, $marks, $i),
                 default => false,
@@ -520,8 +526,9 @@ class CodeHelper
      * add to them.
      *
      * Alongside the tokens comes a string of one byte per token, "\1" where the token follows
-     * the one before it with no whitespace or comment between, "\0" elsewhere; the bracket
-     * pairs sqlCloserOf() finds are later appended to it.
+     * the one before it with no whitespace or comment between, "\2" where only block comments
+     * come between, with no whitespace outside them (`:/* a *\/where`), "\0" elsewhere; the
+     * bracket pairs sqlCloserOf() finds are later appended to it.
      *
      * @return array{\SplFixedArray<string>, string}
      *
@@ -554,6 +561,8 @@ class CodeHelper
         $previous = '';
         $glued = '';
         $previousKept = false;
+        // Whether only block comments, and no whitespace outside them, follow the last token kept.
+        $joined = false;
 
         while (true) {
             $found = preg_match($pattern, $string, $match, 0, $offset);
@@ -574,10 +583,12 @@ class CodeHelper
                 $inLineComment = false;
                 $quote = '';
                 $previous = $token;
+                $joined = false;
             } elseif ($inLineComment) {
                 continue;
             } elseif ($quote === '' && $token === '/*') {
                 $inBlockComment = true;
+                $joined = $joined && $match[0] === $token;
             } elseif ($quote === '' && $token === '--' && ! self::isPhpDecrement($string, $offset, $previous, $match[0] === $token)) {
                 $inLineComment = true;
             } else {
@@ -594,7 +605,8 @@ class CodeHelper
                 $tokens[$count++] = strlen($text) <= 2 || isset(self::SQL_RESERVED[$text]) || (strlen($text) === 3 && ! self::isSqlWord($text))
                     ? ($texts[$text] ??= $text)
                     : $text;
-                $glued .= $previousKept && $match[0] === $token ? "\1" : "\0";
+                $glued .= $match[0] !== $token || ! $joined ? "\0" : ($previousKept ? "\1" : "\2");
+                $joined = true;
                 $previous = $token;
                 $kept = true;
             }
@@ -1983,6 +1995,10 @@ class CodeHelper
      * inside it. A signature with no `(`, or an empty `()`, has none. An unclosed list is read to the end
      * of the input, as though it closed there.
      *
+     * Only a token that is punctuation counts as a bracket or comma: the literal text of an
+     * interpolated string, backtick string or heredoc (`"{$x})"`) is one token whatever it
+     * holds, and is kept as part of the parameter.
+     *
      * @return array<string>
      */
     public static function extractMethodParameters(string $methodSignature): array
@@ -1998,32 +2014,38 @@ class CodeHelper
         $attributeDepth = 0;
 
         foreach (@\PhpToken::tokenize('<?php '.$methodSignature) as $token) {
+            // A single character token's id is its byte; string text (T_ENCAPSED_AND_WHITESPACE)
+            // and the like are never punctuation, whatever they hold.
+            $text = $token->id < 256 || $token->is([T_ATTRIBUTE, T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])
+                ? $token->text
+                : '';
+
             if ($depth === 0) {
                 // Skip everything before the list opens, attribute groups included.
                 if ($attributeDepth > 0) {
-                    if ($token->text === '[' || $token->text === '#[') {
+                    if ($text === '[' || $text === '#[') {
                         $attributeDepth++;
-                    } elseif ($token->text === ']') {
+                    } elseif ($text === ']') {
                         $attributeDepth--;
                     }
-                } elseif ($token->text === '#[') {
+                } elseif ($text === '#[') {
                     $attributeDepth = 1;
-                } elseif ($token->text === '(') {
+                } elseif ($text === '(') {
                     $depth = 1;
                 }
 
                 continue;
             }
 
-            if (in_array($token->text, $openers, true)) {
+            if (in_array($text, $openers, true)) {
                 $depth++;
-            } elseif (in_array($token->text, $closers, true)) {
+            } elseif (in_array($text, $closers, true)) {
                 $depth--;
 
                 if ($depth === 0) {
                     break;
                 }
-            } elseif ($depth === 1 && $token->text === ',') {
+            } elseif ($depth === 1 && $text === ',') {
                 if ($hasCode) {
                     $params[] = trim($current);
                 }
