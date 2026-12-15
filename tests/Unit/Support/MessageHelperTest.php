@@ -1099,6 +1099,49 @@ class MessageHelperTest extends TestCase
         $this->assertSame([], $leaks);
     }
 
+    /**
+     * The same sweep where the Bearer pass, or the guard view of a value after a
+     * coloured key, is the pattern that gives up (pcre.jit=0, small limits).
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function failClosedPassInputs(): array
+    {
+        return [
+            'bearer pass' => ['x bearer abc123def456', 'abc123def456'],
+            'guard view after a coloured key' => ["\e[1mpassword: hunter2".str_repeat("\e[0m", 50), 'hunter2'],
+        ];
+    }
+
+    #[DataProvider('failClosedPassInputs')]
+    public function testPassFailsClosedWhenTheRegexEngineGivesUp(string $input, string $secret): void
+    {
+        $backtrackLimit = ini_get('pcre.backtrack_limit');
+        $jit = ini_get('pcre.jit');
+        $leaks = [];
+        $withheld = 0;
+
+        try {
+            ini_set('pcre.jit', '0');
+
+            foreach (range(1, 400) as $limit) {
+                ini_set('pcre.backtrack_limit', (string) $limit);
+                $output = MessageHelper::sanitizeErrorMessage($input);
+                $withheld += $output === self::REDACTION_FAILED ? 1 : 0;
+
+                if (str_contains($output, $secret)) {
+                    $leaks[] = $limit;
+                }
+            }
+        } finally {
+            ini_set('pcre.backtrack_limit', (string) $backtrackLimit);
+            ini_set('pcre.jit', (string) $jit);
+        }
+
+        $this->assertSame([], $leaks);
+        $this->assertGreaterThan(0, $withheld);
+    }
+
     public function testJwtPrefixChainWithTrailingDotScalesLinearly(): void
     {
         [$smallElapsed, $smallResult] = $this->fastestOfTwo(str_repeat('eyJ-', 25600).'.');
@@ -3414,6 +3457,393 @@ class MessageHelperTest extends TestCase
         }
 
         $this->assertSame(['removeEscapes' => null, 'guardView' => null], $results);
+    }
+
+    // ---------------------------------------------------------------------
+    // #264–#266: more status messages kept, coloured or unquoted ones too, a
+    // status phrase before an Authorization scheme, and the enclosing string's end
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function statusPhraseRows(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // #264: other outcome words
+            '#264 wrong' => ['{"password":"Wrong password"}', '{"password":"Wrong password"}'],
+            '#264 not found' => ['{"token":"Token not found"}', '{"token":"Token not found"}'],
+            '#264 or' => ['{"token":"Invalid or expired token"}', '{"token":"Invalid or expired token"}'],
+            '#264 client' => ['{"client_secret":"Invalid client secret"}', '{"client_secret":"Invalid client secret"}'],
+            // #264: a print_r value inside a JSON string, and the stock text unquoted or after a colon
+            '#264 print_r in a json string' => ['{"msg":"[token] => Invalid token"}', '{"msg":"[token] => Invalid token"}'],
+            '#264 print_r stock text' => [
+                '[password] => These credentials do not match our records.',
+                '[password] => These credentials do not match our records.',
+            ],
+            '#264 colon stock text' => [
+                'password: "These credentials do not match our records."',
+                'password: "These credentials do not match our records."',
+            ],
+            // #264: coloured forms of kept values
+            '#264 coloured phrase' => ["{\"token\":\"Invalid token\e[0m\"}", '{"token":"Invalid token"}'],
+            '#264 colour before a quoted key' => ["\e[31m'password' => self::DEFAULT_PASSWORD,", "'password' => self::DEFAULT_PASSWORD,"],
+            '#264 coloured var_dump float' => ["[\"token\"]=> float(1234.5)\e[0m", '["token"]=> float(1234.5)'],
+            '#264 coloured hash algorithm' => ["'token' => hash(\e[32m'sha256'\e[39m, \$token)", "'token' => hash('sha256', \$token)"],
+            // #265: a status phrase or a coloured status word before a scheme
+            '#265 status phrase' => ['Authorization: Invalid token. Bearer abc123def456', 'Authorization: Invalid token. Bearer ***'],
+            '#265 negation phrase' => ['Authorization: Not authorized: Bearer abc123def456', 'Authorization: Not authorized: Bearer ***'],
+            '#265 coloured status word' => ["Authorization: Unauthenticated.\e[0m Bearer abc123def456", 'Authorization: Unauthenticated. Bearer ***'],
+            'colour before the scheme' => ["Authorization: \e[0m Bearer abc123def456", 'Authorization:  Bearer ***'],
+            // #266: the closing quote of the string around the value is kept
+            '#266 class constant in a json string' => ['{"msg":"\'password\' => self::DEFAULT_PASSWORD"}', '{"msg":"\'password\' => self::DEFAULT_PASSWORD"}'],
+            '#266 constant in a json string' => ['{"msg":"\'password\' => PASSWORD_DEFAULT"}', '{"msg":"\'password\' => PASSWORD_DEFAULT"}'],
+            '#266 escaped authorization header' => [
+                '{'.$bs.'"Authorization'.$bs.'":'.$bs.'"Bearer abc123def456'.$bs.'"}',
+                '{'.$bs.'"Authorization'.$bs.'":'.$bs.'"Bearer ***'.$bs.'"}',
+            ],
+            'print_r value in a json string' => ['{"msg":"[password] => hunter2xyz"}', '{"msg":"[password] => ***"}'],
+            'php array value in a json string' => ['{"msg":"\'password\' => hunter2xyz"}', '{"msg":"\'password\' => ***"}'],
+            'bearer in a json string' => ['{"msg":"Bearer abc123def456"}', '{"msg":"Bearer ***"}'],
+            // No key before the quote shows that it closes a string: the token is taken whole.
+            'bearer before an escaped quote' => ['x Bearer abc123def456'.$bs.'"}', 'x Bearer ***'],
+        ];
+    }
+
+    #[DataProvider('statusPhraseRows')]
+    public function testKeepsStatusPhrasesAndTheStringAroundAValue(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Secrets in the positions the #264–#266 guards read.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function statusPhraseControls(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // #264: the wider vocabulary stays a phrase of known words that names the key
+            'wrong alone' => ['{"password":"Wrong"}', '{"password":"***"}'],
+            'wrong then a credential' => ['{"password":"Wrong Zq8Wv7Ux3k"}', '{"password":"***"}'],
+            'wrong then a word' => ['{"password":"Wrong hunter"}', '{"password":"***"}'],
+            'wrong password then a credential' => ['{"password":"Wrong password Zq8Wv7Ux3k"}', '{"password":"***"}'],
+            'wrong password then a word' => ['{"password":"Wrong password hunter"}', '{"password":"***"}'],
+            'found without not' => ['{"token":"Token found"}', '{"token":"***"}'],
+            'not found without the key' => ['{"token":"Hunter not found"}', '{"token":"***"}'],
+            'or then a word' => ['{"token":"Invalid or hunter token"}', '{"token":"***"}'],
+            'client then a word' => ['{"client_secret":"Invalid client hunter"}', '{"client_secret":"***"}'],
+            'json secret' => ['{"password":"hunter2xyz"}', '{"password":"***"}'],
+            // #264: print_r in a JSON string, unquoted stock text, the colon form
+            'print_r phrase with another word in a json string' => ['{"msg":"[token] => Invalid hunter token"}', '{"msg":"[token] => *** hunter token"}'],
+            'print_r stock text then a credential' => [
+                '[password] => These credentials do not match our records. hunter2xyz',
+                '[password] => *** credentials do not match our records. hunter2xyz',
+            ],
+            'colon quoted secret' => ['password: "hunter2xyz"', 'password: "***"'],
+            'colon quoted status word alone' => ['password: "Expired"', 'password: "***"'],
+            'colon quoted sentence stating the password' => ['password: "The password is sunshine."', 'password: "***"'],
+            'colon quoted phrase with another word' => ['password: "Wrong hunter password"', 'password: "***"'],
+            // #264: coloured values and keys
+            'coloured json secret' => ["{\"token\":\"abc123def456\e[0m\"}", '{"token":"***"}'],
+            'coloured phrase then a credential' => ["{\"token\":\"Invalid token\e[0m abc123def456\"}", '{"token":"***"}'],
+            'coloured quoted key' => ["\e[31m'password' => hunter2xyz,", "'password' => ***,"],
+            'coloured var_dump secret' => ["[\"token\"]=> string(12) \"abc123def456\"\e[0m", '["token"]=> string(12) "***"'],
+            'coloured four-digit var_dump int' => ["[\"token\"]=> int(1234)\e[0m", '["token"]=> ***)'],
+            'coloured hash algorithm then a literal' => ["'token' => hash(\e[32m'sha256'\e[39m, 'hunter2xyz')", "'token' => hash('sha256', '***')"],
+            'coloured hash literal' => ["'token' => hash(\e[32m'abc123def456'\e[39m, \$x)", "'token' => ***, \$x)"],
+            // #265: a credential after the phrase, with or without a scheme
+            'status phrase then a credential' => ['Authorization: Invalid token. abc123def456', 'Authorization: Invalid ***'],
+            'status phrase then a word' => ['Authorization: Invalid token. hunterpassword', 'Authorization: Invalid ***'],
+            'status phrase with another word' => ['Authorization: Invalid hunter. Bearer abc123def456', 'Authorization: Invalid ***'],
+            'status phrase then a basic credential' => ['Authorization: Invalid credentials. Basic dXNlcjpwYXNz', 'Authorization: Invalid credentials. Basic ***'],
+            'coloured status word then a credential' => ["Authorization: Unauthenticated.\e[0m abc123def456", 'Authorization: Unauthenticated. ***'],
+            'colour before a lone credential' => ["Authorization: \e[0m abc123def456", 'Authorization:  ***'],
+            // #266: the whole secret is hidden, with an escaped quote inside it too
+            'escaped quote in a value in a json string' => ['{"msg":"[password] => ab'.$bs.'"cdefgh"}', '{"msg":"[password] => ***"}'],
+            'quote in a bearer token' => ['{"msg":"Bearer ab"cdefgh"}', '{"msg":"Bearer ***'],
+            'escaped authorization header before another key' => [
+                '{'.$bs.'"Authorization'.$bs.'":'.$bs.'"Bearer abc123def456'.$bs.'","x":1}',
+                '{'.$bs.'"Authorization'.$bs.'":'.$bs.'"Bearer ***'.$bs.'","x":1}',
+            ],
+            'bare quote in a value in a json string' => ['{"msg":"[password] => ab"cdef"}', '{"msg":"[password] => ***"}'],
+            'quote and brace in a value in a json string' => ['{"msg":"[password] => ab"}cd"}', '{"msg":"[password] => ***"}'],
+            'quote and brace in a bearer token' => ['{"msg":"Bearer ab"}cd"}', '{"msg":"Bearer ***'],
+            'bare quote in a value without a closing one' => ['"[password] => hun"ter2xyz', '"[password] => ***'],
+            'quote after a constant in a string' => ['"\'password\' => HUNTER_PASS"xyz', '"\'password\' => ***'],
+            'quote after a phrase in a string' => ['"[token] => Invalid token"hunter2xyz', '"[token] => *** token"hunter2xyz'],
+            'single status word in a json string' => ['{"msg":"[password] => Expired"}', '{"msg":"[password] => ***"}'],
+            'constant with a digit in a json string' => ['{"msg":"\'password\' => hunter2::A1"}', '{"msg":"\'password\' => ***"}'],
+        ];
+    }
+
+    #[DataProvider('statusPhraseControls')]
+    public function testStillRedactsStatusPhraseControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * First review of the #264–#266 fix: a Bearer value under a secret key, a key word or
+     * scheme with a ':' as an Authorization value's first word, and what follows a kept
+     * status phrase and its scheme.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function statusPhraseReviewLeaks(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // F1: the closing quote of a Bearer token is not the end of a secret key's value
+            'bearer value before a bracket' => ['{"password":"Bearer ab"]cdefgh"}', 'cdefgh'],
+            'bearer value before a comma' => ['{"password":"Bearer ab",cdefgh"}', 'cdefgh'],
+            'escaped bearer value before a bracket' => ['{'.$bs.'"password'.$bs.'":'.$bs.'"Bearer ab'.$bs.'"]cdefgh'.$bs.'"}', 'cdefgh'],
+            'colon bearer value then a word' => ['password: "Bearer abc"] hunter2xyz', 'hunter2xyz'],
+            // F2: colour codes before a key word in an Authorization value
+            'colour before a token label' => ["Authorization: \e[0m token: Wm4Rt8Ny", 'Wm4Rt8Ny'],
+            'colour before a secret label' => ["Authorization: \e[0m secret: Wm4Rt8Ny", 'Wm4Rt8Ny'],
+            'colour glued to the label before a token label' => ["Authorization:\e[0m token: Wm4Rt8Ny", 'Wm4Rt8Ny'],
+            'colour after a status word before a token label' => ["Authorization: Unauthenticated. \e[0m token: Wm4Rt8Ny", 'Wm4Rt8Ny'],
+            // G1: a first word with a ':' is not a scheme
+            'token label' => ['Authorization: token: Wm4Rt8Ny', 'Wm4Rt8Ny'],
+            'bearer label' => ['Authorization: Bearer: Wm4Rt8Ny', 'Wm4Rt8Ny'],
+            'status word then a token label' => ['Authorization: Unauthenticated. token: Wm4Rt8Ny', 'Wm4Rt8Ny'],
+            'coloured token label' => ["Authorization: \e[33mtoken\e[0m: Wm4Rt8Ny", 'Wm4Rt8Ny'],
+            // F3: after a kept status phrase and its scheme the rest of the value is hidden
+            'status phrase, scheme, status word and a colon' => ['Authorization: Invalid token. Token Expired: abc123def456', 'abc123def456'],
+            'negation phrase, scheme and a phrase' => ['Authorization: Not authorized: Token not found Zq8Wv7Ux3k', 'Zq8Wv7Ux3k'],
+            'status phrase twice' => ['Authorization: Invalid token. Bearer Invalid token. abc123def456', 'abc123def456'],
+            'status phrase, bearer and two words' => ['Authorization: Invalid token. Bearer abc123def456 Zq8Wv7', 'Zq8Wv7'],
+        ];
+    }
+
+    #[DataProvider('statusPhraseReviewLeaks')]
+    public function testStatusPhraseReviewLeaksStayHidden(string $input, string $secret): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertNotSame(self::REDACTION_FAILED, $output);
+        $this->assertStringNotContainsString($secret, $output);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function statusPhraseReviewOutputs(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'bearer value before a bracket' => ['{"password":"Bearer ab"]cdefgh"}', '{"password":"***"}'],
+            'bearer value before a comma' => ['{"password":"Bearer ab",cdefgh"}', '{"password":"***"}'],
+            'escaped bearer value before a bracket' => [
+                '{'.$bs.'"password'.$bs.'":'.$bs.'"Bearer ab'.$bs.'"]cdefgh'.$bs.'"}',
+                '{'.$bs.'"password'.$bs.'":'.$bs.'"***'.$bs.'"}',
+            ],
+            'token label' => ['Authorization: token: Wm4Rt8Ny', 'Authorization: token: ***'],
+            'status phrase, scheme, status word and a colon' => ['Authorization: Invalid token. Token Expired: abc123def456', 'Authorization: Invalid token. Token ***'],
+            'negation phrase, scheme and a phrase' => ['Authorization: Not authorized: Token not found Zq8Wv7Ux3k', 'Authorization: Not authorized: Token ***'],
+        ];
+    }
+
+    #[DataProvider('statusPhraseReviewOutputs')]
+    public function testStatusPhraseReviewOutputs(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Second review of the #264–#266 fix: a word before ':' that is no scheme or key word
+     * is no label, a Bearer token's closing quote is kept only after a non-secret key, and
+     * a key inside a call's arguments hides the arguments.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function statusPhraseSecondReviewLeaks(): array
+    {
+        $bs = chr(92);
+        $cases = [
+            // F1: a credential before ':' is not a label
+            'credential before a colon' => ['Authorization: abc123def456: token expired', 'abc123def456'],
+            'stripe key before a colon' => ['Authorization: sk_live_51Habc123: invalid api key', 'sk_live_51Habc123'],
+            'credential before a colon and a scheme' => ['Authorization: Zq8Wv7Ux3kPq: Bearer abc123def456', 'Zq8Wv7Ux3kPq'],
+            'json credential before a colon' => ['{"Authorization":"Zq8Wv7Ux3k: more"}', 'Zq8Wv7Ux3k'],
+            'capitalised word with a digit before a colon' => ['Authorization: Hunter2: x', 'Hunter2'],
+            'word before a colon' => ['Authorization: hunter: x', 'hunter'],
+            'equals form' => ['authorization=Zq8Wv7Ux3k: more', 'Zq8Wv7Ux3k'],
+            'proxy authorization' => ['Proxy-Authorization: Zq8Wv7Ux3k: more', 'Zq8Wv7Ux3k'],
+            // F2: a Bearer value that may be a secret key's is taken whole
+            'secret value with a word before bearer' => ['{"password":"pass Bearer ab"]cdefgh123"}', 'cdefgh123'],
+            'secret value with a status word before bearer' => ['{"password":"Invalid. Bearer ab"]cdefgh123"}', 'cdefgh123'],
+            'quoted bearer after a word under a secret key' => ['{"password":"x Bearer ab",cdefgh123"}', 'cdefgh123'],
+            'var_dump bearer value' => ['["password"]=> string(20) "Bearer ab"]cdefgh123"', 'cdefgh123'],
+            'coloured key and value' => ["{\e[34;1m\"password\"\e[0m:\e[0;32m\"Bearer ab\"]cdefgh123\"\e[0m}", 'cdefgh123'],
+            'coloured value' => ["{\"password\":\e[32m\"Bearer ab\"]cdefgh123\"}", 'cdefgh123'],
+            'spaces before the value' => ['{"password":'.str_repeat(' ', 130).'"Bearer ab"]cdefgh123"}', 'cdefgh123'],
+            'nested object under a secret key' => ['{"password":{"v":"Bearer ab"]cdefgh123"}}', 'cdefgh123'],
+            // F3, G2: keys inside a call's arguments
+            'coloured hash with a php array' => ["'token' => hash(\e[32m'sha256'\e[39m, json_encode(['password' => Zq8Wv7Ux3k]))", 'Zq8Wv7Ux3k'],
+            'coloured hash with a named argument' => ["'token' => hash(\e[32m'sha256'\e[39m, \$t, secret: Zq8Wv7Ux3k)", 'Zq8Wv7Ux3k'],
+            'coloured hash with a json key' => ["'token' => hash(\e[32m'sha256'\e[39m, \$t, \"secret\": Zq8Wv7Ux3k)", 'Zq8Wv7Ux3k'],
+            'hash with a php array entry' => ["'token' => hash('sha256', \$t, 'password' => hunter2xyz)", 'hunter2xyz'],
+        ];
+        $cases['bearer value under an escaped secret key'] = ['{'.$bs.'"password'.$bs.'":'.$bs.'"pass Bearer ab'.$bs.'"]cdefgh123'.$bs.'"}', 'cdefgh123'];
+
+        return $cases;
+    }
+
+    #[DataProvider('statusPhraseSecondReviewLeaks')]
+    public function testStatusPhraseSecondReviewLeaksStayHidden(string $input, string $secret): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertNotSame(self::REDACTION_FAILED, $output);
+        $this->assertStringNotContainsString($secret, $output);
+    }
+
+    /**
+     * A word before ':' that is neither a scheme nor a key word is read as master read it.
+     */
+    public function testOnlyASchemeOrKeyWordIsAnAuthorizationLabel(): void
+    {
+        $this->assertSame('Authorization: *** token expired', MessageHelper::sanitizeErrorMessage('Authorization: abc123def456: token expired'));
+        $this->assertSame('Authorization: *** foo', MessageHelper::sanitizeErrorMessage('Authorization: Zq8Wv7Ux3kPq: foo'));
+        $this->assertSame('Authorization: api_key: ***', MessageHelper::sanitizeErrorMessage('Authorization: api_key: Zq8Wv7Ux3kPq'));
+    }
+
+    /**
+     * Third review of the #264–#266 fix: only a scheme, a bare key word or a known
+     * compound key is an Authorization label, and only colour codes are passed over
+     * before an Authorization value.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function statusPhraseThirdReviewLeaks(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'credential before a token suffix' => ['Authorization: Zq8Wv7Ux3k_token: abc'],
+            'credential before a pwd suffix' => ['Authorization: Zq8Wv7Ux3k-pwd: abc'],
+            'credential before a camelCase password' => ['Authorization: Zq8Wv7UxPassword: abc'],
+            'credential glued to api_key' => ['Authorization: Zq8Wv7Ux3kapi_key: x'],
+            'json credential before a token suffix' => ['{"Authorization":"Zq8Wv7Ux3k_token: abc"}'],
+            'hyperlinked value' => ["Authorization: \e]8;;https://x\e".$bs.'Zq8Wv7Ux3k more'."\e]8;;\e".$bs],
+            'titled value' => ["Authorization: \e]0;title\x07Zq8Wv7Ux3k more"],
+        ];
+    }
+
+    /**
+     * Fourth review: after colour codes, a first word with a ':' that is no label, or
+     * another escape, is read as without the skip, so the keyed rule hides its value.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function statusPhraseFourthReviewLeaks(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'compound token key after a colour' => ["Authorization: \e[0m my_token: Zq8Wv7Ux3k", 'Zq8Wv7Ux3k'],
+            'upper-case token key after a colour' => ["Authorization: \e[0m _TOKEN: Zq8Wv7Ux3k", 'Zq8Wv7Ux3k'],
+            'compound password key after a colour' => ["Authorization: \e[0m user_password: Zq8Wv7Ux3k", 'Zq8Wv7Ux3k'],
+            'dashed password key after a colour' => ["Authorization: \e[0m db-password: Zq8Wv7Ux3k more", 'Zq8Wv7Ux3k'],
+            'dcs after a colour' => ["Authorization: \e[0m \eP1\$r\e".$bs.'Client-Secret: Zq8Wv7Ux3k', 'Zq8Wv7Ux3k'],
+            'json value with a dcs' => ["{\"Authorization\":\"\e[0m bearer_token: Zq8Wv7Ux3kZq8Wv7Ux3kAPI-KEY: \eP1\$r\e".$bs, 'Zq8Wv7Ux3k'],
+            'charset designation after a colour' => ["Authorization=\e[ q\e(Bbearer_token: s3cr3tP4ssXyz", 's3cr3tP4ss'],
+            'dotted key after a colour' => ["Authorization: \e[0m db.password: abc123def456 tail", 'abc123def456'],
+            'bracket before a key after a colour' => ["authorization: \e[0m )token:\tabc123def456", 'abc123def456'],
+            'parenthesis before a key after a colour' => ["Authorization: \e[0m (token: abc123def456", 'abc123def456'],
+            'square bracket before a key after a colour' => ["Authorization: \e[0m [token: abc123def456", 'abc123def456'],
+            'brace before a key after a colour' => ["Authorization: \e[0m {token: abc123def456", 'abc123def456'],
+            'charset designation after a status prefix' => ["Proxy-Authorization: Unauthenticated. \e[?25l  \e(Brefresh_token: abc123def456token_x: ", 'abc123def456'],
+            'dotted key after a status phrase' => ["Authorization: Invalid token. \e[0m db.password: abc123def456", 'abc123def456'],
+        ];
+    }
+
+    #[DataProvider('statusPhraseFourthReviewLeaks')]
+    public function testStatusPhraseFourthReviewLeaksStayHidden(string $input, string $secret): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertNotSame(self::REDACTION_FAILED, $output);
+        $this->assertStringNotContainsString($secret, $output);
+    }
+
+    /**
+     * Fuzz rows of the fourth review: an Authorization value in none of the new shapes
+     * is redacted exactly as the previous release did, and a call whose name only ends
+     * in "hash" is no hash call.
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function authorizationAsBeforeRows(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'status word before a token and a reset' => ["Proxy-Authorization: Unauthenticated. hunter2xyz\e[K", 'hunter2xyz', 'Proxy-Authorization: Unauthenticated. ***'],
+            'status word before a token glued to a key' => ['x Authorization: Unauthenticated. abc123def456token: ', 'abc123def456', 'x Authorization: Unauthenticated. *** '],
+            'json status word before a credential glued to a key' => ['{"Authorization":"Unauthenticated. Zq8Wv7Ux3kclient_secret: ', 'Zq8Wv7Ux3k', ''],
+            'status word before a status phrase' => ['authorization: Unauthenticated. Invalid token. hunter2xyz', 'hunter2xyz', 'authorization: Unauthenticated. Invalid ***'],
+            'status word with a colon before a dcs' => ["Authorization=expired: hunter2xyz\eP1\$r\e".$bs, 'hunter2xyz', ''],
+            'status word before a token and a comma' => ['Proxy-Authorization: Unauthenticated. s3cr3tP4ss,', 's3cr3tP4ss', ''],
+            'colour before basic and a key' => ["x authorization: \e[0m Basic refresh_token: abc123def456", 'abc123def456', ''],
+            // Same as the previous release, which shows the value: not one of the new shapes.
+            'charset designation before a key after a status prefix' => ["Authorization: Unauthenticated. \e(Bmy_token: abc123def456", '', 'Authorization: Unauthenticated. *** abc123def456'],
+            'call whose name ends in hash' => ["\e[31msecret: abc123def456abc123def456hash(\e[32m'sha256'\e[39m, => token: 'abc123def456", 'abc123def456', ''],
+        ];
+    }
+
+    #[DataProvider('authorizationAsBeforeRows')]
+    public function testAuthorizationOutsideTheNewShapesIsRedactedAsBefore(string $input, string $secret, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertNotSame(self::REDACTION_FAILED, $output);
+
+        if ($secret !== '') {
+            $this->assertStringNotContainsString($secret, $output);
+        }
+
+        if ($expected !== '') {
+            $this->assertSame($expected, $output);
+        }
+    }
+
+    #[DataProvider('statusPhraseThirdReviewLeaks')]
+    public function testStatusPhraseThirdReviewLeaksStayHidden(string $input): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertNotSame(self::REDACTION_FAILED, $output);
+        $this->assertStringNotContainsString('Zq8Wv7Ux3k', $output);
+    }
+
+    /**
+     * A Bearer token whose string closes only at a later quote is taken as the previous
+     * release took it; the text after its ']' or ',' shows there as it did.
+     */
+    public function testBearerTokenWithoutAClosingQuoteIsReadAsBefore(): void
+    {
+        $this->assertSame('"x Bearer ***,cdefgh123"', MessageHelper::sanitizeErrorMessage('"x Bearer ab",cdefgh123"'));
+        $this->assertSame('{"a":"Bearer ***]hunter2xyz"}', MessageHelper::sanitizeErrorMessage('{"a":"Bearer x"}{"password":"]hunter2xyz"}'));
+    }
+
+    /**
+     * A long run of quotes after a Bearer token is read in linear time, also without
+     * PCRE JIT, and does not withhold the message.
+     */
+    public function testBearerTokenWithALongRunOfQuotesIsNotWithheld(): void
+    {
+        $this->assertSame('Bearer ***', MessageHelper::sanitizeErrorMessage('Bearer x'.str_repeat('"', 300000), 60));
+        $this->assertSame('Bearer ***', MessageHelper::sanitizeErrorMessage('Bearer x'.str_repeat(chr(92).'"', 150000), 60));
     }
 
     private static function previousReleasePattern(int $index): string
