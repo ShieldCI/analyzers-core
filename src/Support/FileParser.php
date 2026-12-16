@@ -684,10 +684,9 @@ class FileParser
      * keywords. The case-insensitive pre-check skips the tokenizer, which costs far more
      * memory and time than a string search, for files that cannot match.
      *
-     * PhpToken::tokenize() peaks at or below stripAllComments() on real large files (2.2 MB
-     * generated class: 189 vs 202 MB; 8.5 MB autoload_static.php: 135 vs 173 MB). On input
-     * made almost entirely of one-character tokens it peaks several times higher (1M `;`:
-     * 138 vs 18 MB), since each becomes an object rather than a string.
+     * The extractors look back and ahead in the tokens, so unlike the strippers (TokenPieces,
+     * #292) they hold all of them, about 160 bytes each: 135 MB for an 8.5 MB
+     * autoload_static.php that does mention a keyword.
      *
      * @return array<int, \PhpToken>
      */
@@ -923,7 +922,7 @@ class FileParser
     /**
      * Strip all PHP comments from code using the PHP tokenizer.
      *
-     * Uses token_get_all() to correctly distinguish between actual comments
+     * Uses PHP's tokenizer to correctly distinguish between actual comments
      * and comment-like patterns inside strings (e.g., URLs containing "//").
      * Removes single-line (//, #), multi-line, and docblock comments while
      * preserving line numbering: a comment spanning lines is replaced by one
@@ -958,7 +957,7 @@ class FileParser
             $code = '<?php '.$code;
         }
 
-        $result = self::stripTokens(@token_get_all($code), false);
+        $result = self::stripTokens($code, false, false);
 
         if ($needsPrefix) {
             $result = (string) preg_replace('/^<\?php\s?/', '', $result);
@@ -979,14 +978,7 @@ class FileParser
      */
     public static function stripCommentsAndInlineHtml(string $code): string
     {
-        $tokens = array_map(
-            static fn (array|string $token): array|string => is_array($token) && $token[0] === T_INLINE_HTML
-                ? [T_INLINE_HTML, str_repeat("\n", LineEnds::count($token[1])), $token[2]]
-                : $token,
-            @token_get_all($code)
-        );
-
-        return self::stripTokens($tokens, false);
+        return self::stripTokens($code, false, true);
     }
 
     /**
@@ -1027,7 +1019,7 @@ class FileParser
             $code = '<?php '.$code;
         }
 
-        $result = self::stripTokens(@token_get_all($code), true);
+        $result = self::stripTokens($code, true, true);
 
         if ($needsPrefix) {
             $result = (string) preg_replace('/^<\?php\s?/', '', $result);
@@ -1037,27 +1029,32 @@ class FileParser
     }
 
     /**
-     * The tokens of stripAllComments() or stripCommentsAndInlineHtml() ($blankStrings false)
-     * or stripCommentsAndStrings() (true) put back together, each comment replaced by
+     * The tokens of $code put back together for stripAllComments(), stripCommentsAndInlineHtml()
+     * ($blankHtml) or stripCommentsAndStrings() ($blankStrings too), each comment replaced by
      * commentReplacement() and every other token by strippedText().
      *
-     * @param  array<int, array{0: int, 1: string, 2: int}|string>  $tokens
+     * Lexed a piece at a time, so that the tokens of a large file are never all held (#292).
+     * $before carries over from piece to piece. $run does not, as no run of comments does: a
+     * piece ends in a `,` or `;`, see TokenPieces.
      */
-    private static function stripTokens(array $tokens, bool $blankStrings): string
+    private static function stripTokens(string $code, bool $blankStrings, bool $blankHtml): string
     {
         $result = '';
         $before = ['', ''];
-        $run = null;
 
-        foreach ($tokens as $i => $token) {
-            $text = is_array($token) && in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)
-                ? self::commentReplacement($tokens, $i, $before, $blankStrings, $run)
-                : self::strippedText($token, $blankStrings);
+        foreach (TokenPieces::of($code) as $tokens) {
+            $run = null;
 
-            if ($text !== '') {
-                $text = self::separateLineEnds($result, $text);
-                $result .= $text;
-                $before = [$before[1], $text];
+            foreach ($tokens as $i => $token) {
+                $text = $token->id === T_COMMENT || $token->id === T_DOC_COMMENT
+                    ? self::commentReplacement($tokens, $i, $before, $blankStrings, $blankHtml, $run)
+                    : self::strippedText($token, $blankStrings, $blankHtml);
+
+                if ($text !== '') {
+                    $text = self::separateLineEnds($result, $text);
+                    $result .= $text;
+                    $before = [$before[1], $text];
+                }
             }
         }
 
@@ -1065,43 +1062,34 @@ class FileParser
     }
 
     /**
-     * What is emitted for a token that is not a comment: its text, or with $blankStrings the
-     * blanked form that keeps only its line count.
-     *
-     * @param  array{0: int, 1: string, 2: int}|string  $token
+     * What is emitted for a token that is not a comment: its text, or with $blankStrings (for
+     * string text) or $blankHtml (for inline HTML) the blanked form that keeps only its line
+     * count.
      */
-    private static function strippedText(array|string $token, bool $blankStrings): string
+    private static function strippedText(\PhpToken $token, bool $blankStrings, bool $blankHtml): string
     {
-        if (! is_array($token)) {
-            return $token;
-        }
-
-        if ($token[0] === T_YIELD_FROM) {
-            return self::yieldFromText($token[1]);
-        }
-
-        if (! $blankStrings) {
-            return $token[1];
+        if ($token->id === T_YIELD_FROM) {
+            return self::yieldFromText($token->text);
         }
 
         // Strip single/double-quoted strings without interpolation.
         // Preserve closing quote + newline count so line numbers are stable
         // and the surrounding syntax remains roughly intact.
-        if ($token[0] === T_CONSTANT_ENCAPSED_STRING) {
-            $quote = substr($token[1], -1);
+        if ($blankStrings && $token->id === T_CONSTANT_ENCAPSED_STRING) {
+            $quote = substr($token->text, -1);
 
-            return $quote.str_repeat("\n", LineEnds::count($token[1])).$quote;
+            return $quote.str_repeat("\n", LineEnds::count($token->text)).$quote;
         }
 
         // Strip literal text chunks inside interpolated strings, heredocs,
         // nowdocs, and backtick exec (variables and code references in these
         // contexts are separate tokens and pass through unchanged), and inline
         // HTML outside PHP open/close tags.
-        if ($token[0] === T_ENCAPSED_AND_WHITESPACE || $token[0] === T_INLINE_HTML) {
-            return str_repeat("\n", LineEnds::count($token[1]));
+        if (($blankStrings && $token->id === T_ENCAPSED_AND_WHITESPACE) || ($blankHtml && $token->id === T_INLINE_HTML)) {
+            return str_repeat("\n", LineEnds::count($token->text));
         }
 
-        return $token[1];
+        return $token->text;
     }
 
     /**
@@ -1145,14 +1133,16 @@ class FileParser
      * remembered in $run (index of the token after it), so a long run of comments is scanned
      * once and its later comments become nothing.
      *
-     * @param  array<int, array{0: int, 1: string, 2: int}|string>  $tokens
+     * Where the first of those two code tokens is the `,` or `;` a piece ends in, the second is
+     * out of sight, and not needed: a string, heredoc or comment opened by the left side is
+     * all that could reach over a `,` or `;`, and does so whatever comes after it.
+     *
+     * @param  list<\PhpToken>  $tokens  Of one piece, see stripTokens()
      * @param  array{string, string}  $before
      */
-    private static function commentReplacement(array $tokens, int $i, array $before, bool $blankStrings, ?int &$run): string
+    private static function commentReplacement(array $tokens, int $i, array $before, bool $blankStrings, bool $blankHtml, ?int &$run): string
     {
-        $comment = $tokens[$i];
-        $text = is_array($comment) ? $comment[1] : $comment;
-        $newlines = LineEnds::count($text);
+        $newlines = LineEnds::count($tokens[$i]->text);
         if ($newlines > 0) {
             return str_repeat("\n", $newlines);
         }
@@ -1168,8 +1158,8 @@ class FileParser
         $run = null;
         for ($j = $i + 1; isset($tokens[$j]) && count($after) < 2; $j++) {
             $token = $tokens[$j];
-            if (is_array($token) && in_array($token[0], [T_COMMENT, T_DOC_COMMENT], true)) {
-                if (LineEnds::count($token[1]) > 0) {
+            if ($token->id === T_COMMENT || $token->id === T_DOC_COMMENT) {
+                if (LineEnds::count($token->text) > 0) {
                     break;
                 }
 
@@ -1177,7 +1167,7 @@ class FileParser
             }
 
             $run ??= $j;
-            $after[] = self::strippedText($token, $blankStrings);
+            $after[] = self::strippedText($token, $blankStrings, $blankHtml);
         }
         $run ??= $j;
 
