@@ -113,6 +113,17 @@ class CodeHelper
     ];
 
     /**
+     * What calculateComplexity() notes for the `php` of an open tag read as code (`<`, `?`,
+     * `php`), the one token it must know the text of; no token has this id.
+     */
+    private const COMPLEXITY_PHP_OF_OPEN_TAG = -1;
+
+    /**
+     * The ids of a `&`, whose kind depends on what follows it; plain 38 in a string's offset.
+     */
+    private const AMPERSANDS = [38, T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG, T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG];
+
+    /**
      * Calculate cyclomatic complexity of code: 1, plus one per decision point.
      *
      * Counts on the code's PHP tokens, so a comment, a string or inline HTML adds nothing.
@@ -132,23 +143,39 @@ class CodeHelper
      * order mark is dropped first, and so is a `#!` line followed by an open tag or markup (as
      * isFileOrTemplate() reads a start), as in an executable script; a `#!` line before code
      * without a tag stays a comment. Reads the
-     * tokens once.
+     * tokens once, and holds an int for each rather than the token (#292).
      */
     public static function calculateComplexity(string $code): int
     {
         $code = (string) preg_replace('/^(?:\xEF\xBB\xBF)?(?:#![^\n]*\n(?=\s*<(?:\?|[a-zA-Z!\/])))?/', '', $code);
 
         // Literal text in an interpolated string, heredoc, nowdoc or backtick command is dropped
-        // with inline HTML: a piece of it can read `?` or `)`, and the helpers compare text.
-        // Token ids are compared in place of PhpToken::is() and isIgnorable() (whitespace,
-        // comments, doc comments and the open tag), which cost a method call each per token.
-        $tokens = [];
+        // with inline HTML: none of it is code. Only the ids are kept, 16 bytes a token where
+        // the token itself takes ten times that. They are compared in place of PhpToken::is()
+        // and isIgnorable() (whitespace, comments, doc comments and the open tag), which cost a
+        // method call each per token.
+        $ids = [];
+        $last = $beforeLast = 0;
 
-        foreach (self::tokenizeAsPhp($code) as $token) {
-            if (! isset(self::COMPLEXITY_SKIPPED[$token->id])) {
-                $tokens[] = $token;
+        foreach (self::tokenizeAsPhp($code) as $tokens) {
+            foreach ($tokens as $token) {
+                $id = $token->id;
+
+                if (isset(self::COMPLEXITY_SKIPPED[$id])) {
+                    continue;
+                }
+
+                if ($last === 63 && $beforeLast === 60 && $id === T_STRING && strtolower($token->text) === 'php') { // `<`, `?`
+                    $id = self::COMPLEXITY_PHP_OF_OPEN_TAG;
+                }
+
+                $ids[] = $id;
+                $beforeLast = $last;
+                $last = $id;
             }
         }
+
+        unset($tokens, $token);
 
         $complexity = 1; // Base complexity
 
@@ -161,8 +188,7 @@ class CodeHelper
         $owner = [];
         $afterAttribute = false; // whether the token just read closed an attribute group
 
-        foreach ($tokens as $i => $token) {
-            $id = $token->id;
+        foreach ($ids as $i => $id) {
             $depth = count($stack);
             $prevClosedAttribute = $afterAttribute;
             $afterAttribute = false;
@@ -207,13 +233,13 @@ class CodeHelper
             }
 
             if ($id === 63) { // `?`
-                $complexity += $prevClosedAttribute || self::isMisreadOpenTag($tokens, $i) || self::isNullableTypeMark($tokens, $i) ? 0 : 1;
+                $complexity += $prevClosedAttribute || self::isMisreadOpenTag($ids, $i) || self::isNullableTypeMark($ids, $i) ? 0 : 1;
 
                 continue;
             }
 
             // Any other token adds nothing, and is no keyword to tell from a name.
-            if (! isset(self::COMPLEXITY_KEYWORDS[$id]) || self::isKeywordUsedAsName($tokens, $i)) {
+            if (! isset(self::COMPLEXITY_KEYWORDS[$id]) || self::isKeywordUsedAsName($ids, $i)) {
                 continue;
             }
 
@@ -241,15 +267,12 @@ class CodeHelper
      * starting inside a string can still bring one out of a string into code. No ternary has
      * a `<` right before its `?`.
      *
-     * @param  array<int, \PhpToken>  $tokens  Significant tokens only
+     * @param  list<int>  $ids  Of the significant tokens only; see calculateComplexity()
      */
-    private static function isMisreadOpenTag(array $tokens, int $i): bool
+    private static function isMisreadOpenTag(array $ids, int $i): bool
     {
-        $next = $tokens[$i + 1] ?? null;
-
-        return ($tokens[$i - 1] ?? null)?->text === '<'
-            && $next !== null
-            && ($next->text === '=' || ($next->is(T_STRING) && strtolower($next->text) === 'php'));
+        return ($ids[$i - 1] ?? null) === 60 // `<`
+            && in_array($ids[$i + 1] ?? null, [61, self::COMPLEXITY_PHP_OF_OPEN_TAG], true); // `=`
     }
 
     /**
@@ -262,34 +285,32 @@ class CodeHelper
      * lexes that visibility as `private ( set )`), see endsAsParameter(). The caller
      * handles a `?` after an attribute group, whose `]` could otherwise close an array index.
      *
-     * @param  array<int, \PhpToken>  $tokens  Significant tokens only
+     * @param  list<int>  $ids  Of the significant tokens only; see calculateComplexity()
      */
-    private static function isNullableTypeMark(array $tokens, int $i): bool
+    private static function isNullableTypeMark(array $ids, int $i): bool
     {
-        $prev = $tokens[$i - 1] ?? null;
-        $member = ($tokens[$i - 2] ?? null)?->is([T_DOUBLE_COLON, T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR]) === true;
+        $member = in_array($ids[$i - 2] ?? null, [T_DOUBLE_COLON, T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR], true);
 
-        if ($prev !== null && ! $member && $prev->is(['(', ',', ':', T_CONST, T_PUBLIC, T_PROTECTED, T_PRIVATE, T_READONLY, T_VAR])) {
+        // `(`, `,`, `:`
+        if (! $member && in_array($ids[$i - 1] ?? null, [40, 44, 58, T_CONST, T_PUBLIC, T_PROTECTED, T_PRIVATE, T_READONLY, T_VAR], true)) {
             return true;
         }
 
-        $type = $tokens[$i + 1] ?? null;
-        $after = $tokens[$i + 2] ?? null;
+        $after = $ids[$i + 2] ?? null;
 
-        if ($type === null || $after === null
-            || ! $type->is([T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_ARRAY, T_CALLABLE, T_STATIC])) {
+        if (! in_array($ids[$i + 1] ?? null, [T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_ARRAY, T_CALLABLE, T_STATIC], true)) {
             return false;
         }
 
-        if ($after->text !== '&') {
-            return $after->is([T_VARIABLE, T_ELLIPSIS]);
+        if (! in_array($after, self::AMPERSANDS, true)) {
+            return $after === T_VARIABLE || $after === T_ELLIPSIS;
         }
 
         // By reference (`private(set) ?int &$x`): up to the variable this reads like the
         // ternary `$c ? FOO &$b : 2`; what follows the variable decides.
-        $k = $i + 3 + (($tokens[$i + 3] ?? null)?->is(T_ELLIPSIS) === true ? 1 : 0);
+        $k = $i + 3 + (($ids[$i + 3] ?? null) === T_ELLIPSIS ? 1 : 0);
 
-        return ($tokens[$k] ?? null)?->is(T_VARIABLE) === true && self::endsAsParameter($tokens, $k + 1);
+        return ($ids[$k] ?? null) === T_VARIABLE && self::endsAsParameter($ids, $k + 1);
     }
 
     /**
@@ -299,34 +320,34 @@ class CodeHelper
      * its own (a ternary in a default value) does not claim. That `:` means a ternary
      * (`$c ? FOO &$b = 1 : 2`).
      *
-     * @param  array<int, \PhpToken>  $tokens  Significant tokens only
+     * @param  list<int>  $ids  Of the significant tokens only; see calculateComplexity()
      */
-    private static function endsAsParameter(array $tokens, int $k): bool
+    private static function endsAsParameter(array $ids, int $k): bool
     {
-        if (($tokens[$k] ?? null)?->text === '{') {
+        if (in_array($ids[$k] ?? null, [123, T_CURLY_OPEN], true)) { // `{`
             return true;
         }
 
-        $count = count($tokens);
+        $count = count($ids);
         $depth = 0;
         $unclaimed = 0;
 
         for (; $k < $count; $k++) {
-            $token = $tokens[$k];
+            $id = $ids[$k];
 
-            if ($token->is(['(', '[', '{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES, T_ATTRIBUTE])) {
+            if (isset(self::COMPLEXITY_OPENERS[$id])) {
                 $depth++;
-            } elseif ($token->is([')', ']', '}'])) {
+            } elseif ($id === 41 || $id === 93 || $id === 125) { // `)`, `]`, `}`
                 if ($depth === 0) {
                     return true;
                 }
 
                 $depth--;
-            } elseif ($depth === 0 && $token->text === ',') {
+            } elseif ($depth === 0 && $id === 44) { // `,`
                 return true;
-            } elseif ($depth === 0 && $token->text === '?') {
+            } elseif ($depth === 0 && $id === 63) { // `?`
                 $unclaimed++;
-            } elseif ($depth === 0 && $token->text === ':') {
+            } elseif ($depth === 0 && $id === 58) { // `:`
                 if ($unclaimed === 0) {
                     return false;
                 }
@@ -345,34 +366,30 @@ class CodeHelper
      * case (`case MATCH;`, while `case match (...)` in a switch stays a match), or either side
      * of a trait alias's `as`, a modifier allowed between (`T::x as final for`, `if as y`).
      *
-     * @param  array<int, \PhpToken>  $tokens  Significant tokens only
+     * @param  list<int>  $ids  Of the significant tokens only; see calculateComplexity()
      */
-    private static function isKeywordUsedAsName(array $tokens, int $i): bool
+    private static function isKeywordUsedAsName(array $ids, int $i): bool
     {
-        $prev = $tokens[$i - 1] ?? null;
-        $next = $tokens[$i + 1] ?? null;
+        $prev = $ids[$i - 1] ?? null;
+        $next = $ids[$i + 1] ?? null;
 
-        if ($next !== null && ($next->is(['=', T_AS]) || ($next->text === ';' && $prev?->is(T_CASE) === true))) {
+        if ($next === 61 || $next === T_AS || ($next === 59 && $prev === T_CASE)) { // `=`, `;`
             return true;
         }
 
-        if ($prev === null) {
-            return false;
-        }
-
-        if ($prev->is([T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, T_FUNCTION, T_CONST, T_AS])) {
+        if (in_array($prev, [T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, T_FUNCTION, T_CONST, T_AS], true)) {
             return true;
         }
 
-        if ($prev->text === '&') {
-            return ($tokens[$i - 2] ?? null)?->is(T_FUNCTION) === true;
+        if (in_array($prev, self::AMPERSANDS, true)) {
+            return ($ids[$i - 2] ?? null) === T_FUNCTION;
         }
 
-        if ($prev->is([T_PUBLIC, T_PROTECTED, T_PRIVATE, T_FINAL])) {
-            return ($tokens[$i - 2] ?? null)?->is(T_AS) === true;
+        if (in_array($prev, [T_PUBLIC, T_PROTECTED, T_PRIVATE, T_FINAL], true)) {
+            return ($ids[$i - 2] ?? null) === T_AS;
         }
 
-        return $prev->is(['(', ',']) && $next?->text === ':';
+        return $next === 58 && ($prev === 40 || $prev === 44); // `:` after a name that follows `(` or `,`
     }
 
     /**
@@ -1435,7 +1452,8 @@ class CodeHelper
      *    a type;
      *  - any other type: any doc comment at all.
      *
-     * Reads the tokens once, and input with no `/**` followed by whitespace not at all: the
+     * Reads the tokens once, a piece at a time up to the first documented element (#292), and
+     * input with no `/**` followed by whitespace not at all: the
      * lexer starts a doc comment only there (`"/**"{WHITESPACE}`, WHITESPACE being
      * `[ \n\r\t]+`), so such input has none however it is read. No prefix fragmentPrefix()
      * puts in front can complete one either: each ends in a space, `>` or a quote, and the
@@ -1448,33 +1466,50 @@ class CodeHelper
             return false;
         }
 
-        $tokens = self::tokenizeAsPhp($code);
-        $count = count($tokens);
-        $i = 0;
+        // The attribute brackets open where a doc comment's declaration is looked for, or null
+        // when no doc comment is waiting for one. This alone carries over to the next piece: a
+        // piece ends in a `,` or `;`, which outside an attribute settles any declaration.
+        $brackets = null;
 
-        while ($i < $count) {
-            if ($tokens[$i]->id !== T_DOC_COMMENT) {
-                $i++;
+        foreach (self::tokenizeAsPhp($code) as $tokens) {
+            $count = count($tokens);
+            $i = 0;
 
-                continue;
+            while ($i < $count) {
+                if ($brackets === null) {
+                    if ($tokens[$i]->id === T_DOC_COMMENT) {
+                        if (! in_array($elementType, ['class', 'method', 'property'], true)) {
+                            return true;
+                        }
+
+                        $brackets = 0;
+                    }
+
+                    $i++;
+
+                    continue;
+                }
+
+                $i = self::skipToDeclaration($tokens, $i, $brackets);
+
+                if ($brackets > 0) {
+                    break;
+                }
+
+                $documented = match ($elementType) {
+                    'class' => self::isClassLikeAt($tokens, $i),
+                    'method' => self::isMethodAt($tokens, $i),
+                    default => self::isPropertyAt($tokens, $i),
+                };
+
+                if ($documented) {
+                    return true;
+                }
+
+                // A doc comment inside a skipped attribute documents nothing; resuming after the
+                // skipped run keeps the scan to one pass.
+                $brackets = null;
             }
-
-            $j = self::skipToDeclaration($tokens, $i + 1);
-
-            $documented = match ($elementType) {
-                'class' => self::isClassLikeAt($tokens, $j),
-                'method' => self::isMethodAt($tokens, $j),
-                'property' => self::isPropertyAt($tokens, $j),
-                default => true,
-            };
-
-            if ($documented) {
-                return true;
-            }
-
-            // A doc comment inside a skipped attribute documents nothing; resuming after the
-            // skipped run keeps the scan to one pass.
-            $i = $j;
         }
 
         return false;
@@ -1482,19 +1517,20 @@ class CodeHelper
 
     /**
      * The tokens of code as PHP reads it: a file or template (see isFileOrTemplate()) as it is,
-     * a tagless input after the prefix fragmentPrefix() picks for it.
+     * a tagless input after the prefix fragmentPrefix() picks for it. In pieces, so that the
+     * tokens of a large input are never all held; see TokenPieces.
      *
-     * @return array<int, \PhpToken>
+     * @return iterable<list<\PhpToken>>
      */
-    private static function tokenizeAsPhp(string $code): array
+    private static function tokenizeAsPhp(string $code): iterable
     {
         if (self::isFileOrTemplate($code)) {
-            return @\PhpToken::tokenize($code);
+            return TokenPieces::of($code);
         }
 
         $prefix = self::fragmentPrefix($code, $tokens);
 
-        return $tokens ?? @\PhpToken::tokenize($prefix.$code);
+        return $tokens === null ? TokenPieces::of($prefix.$code) : [$tokens];
     }
 
     /**
@@ -1541,11 +1577,10 @@ class CodeHelper
      * stays a fragment, so the `#!` line is a comment as it always was here, and the tag after
      * it does not make the input a template.
      *
-     * @param  array<int, \PhpToken>|null  $tokens  Set to the tokens of the prefix and input
-     *                                             when the reading picked was the last one
-     *                                             lexed (the fragment reading when no other
-     *                                             was), so the caller need not lex it again;
-     *                                             else null
+     * @param  list<\PhpToken>|null  $tokens  Set to the tokens of the prefix and input when the
+     *                                       reading picked was the last one lexed (the fragment
+     *                                       reading when no other was) and they are one piece,
+     *                                       so the caller need not lex it again; else null
      */
     private static function fragmentPrefix(string $code, ?array &$tokens = null): string
     {
@@ -1685,17 +1720,20 @@ class CodeHelper
      *  - 'adjacent': whether two operands stand side by side in code (see $adjacent);
      *  - 'newlines': the line breaks inside quoted strings that close (not in one cut off at
      *    the end, nor in heredocs, nowdocs, backtick commands or comments);
-     *  - 'tokens': the tokens of prefix and code.
+     *  - 'tokens': the tokens of prefix and code when they are one piece (see TokenPieces),
+     *    else null: more than a piece is never held.
      *
      * With $outOnce, for a start-inside reading, the pass stops as soon as the reading is broken
      * or has two operands side by side: fragmentPrefix() rules it out then whatever the rest
      * holds, so the other entries are left as far as they got.
      *
-     * @return array{head: ?int, broken: bool, template: bool, lateTemplate: bool, statement: bool, adjacent: bool, newlines: int, tokens: array<int, \PhpToken>}
+     * @return array{head: ?int, broken: bool, template: bool, lateTemplate: bool, statement: bool, adjacent: bool, newlines: int, tokens: list<\PhpToken>|null}
      */
     private static function readFragment(string $prefix, string $code, bool $outOnce = false): array
     {
-        $tokens = @\PhpToken::tokenize($prefix.$code);
+        $source = $prefix.$code;
+        $onePiece = strlen($source) <= TokenPieces::WINDOW;
+        $tokens = [];
         $base = strlen($prefix);
         $openTag = filter_var(ini_get('short_open_tag'), FILTER_VALIDATE_BOOLEAN) ? '/<\?/' : '/<\?(?:=|php(?:\s|$))/i';
         $operands = [
@@ -1732,112 +1770,114 @@ class CodeHelper
         $prevEnd = -1; // where the previous token ends, when it is a `<`, `<<`, `*`, `**` or `//` or `#` comment
         $prevText = '';
 
-        foreach ($tokens as $token) {
-            if ($outOnce && ($broken || $adjacent)) {
-                break;
-            }
+        foreach (TokenPieces::of($source) as $tokens) {
+            foreach ($tokens as $token) {
+                if ($outOnce && ($broken || $adjacent)) {
+                    break 2;
+                }
 
-            $id = $token->id;
-            $pos = $token->pos;
+                $id = $token->id;
+                $pos = $token->pos;
 
-            if ($prevEnd === $pos) {
-                // Evidence of a template met after the reading has broken may come from a
-                // shifted quote instead, so it only counts when no other reading does.
-                if ($prevId === T_COMMENT) {
-                    if (($broken || $adjacent) && $id === T_CLOSE_TAG && preg_match($openTag, $prevText) === 1) {
-                        $lateTemplate = $lateTemplate || $broken;
-                        $template = $template || ! $broken;
-                    }
-                } elseif ($prevId === 60 || $prevId === T_SL) { // `<`
-                    if (str_starts_with($token->text, '?')) {
-                        $lateTemplate = $lateTemplate || $broken;
-                        $template = $template || ! $broken;
+                if ($prevEnd === $pos) {
+                    // Evidence of a template met after the reading has broken may come from a
+                    // shifted quote instead, so it only counts when no other reading does.
+                    if ($prevId === T_COMMENT) {
+                        if (($broken || $adjacent) && $id === T_CLOSE_TAG && preg_match($openTag, $prevText) === 1) {
+                            $lateTemplate = $lateTemplate || $broken;
+                            $template = $template || ! $broken;
+                        }
+                    } elseif ($prevId === 60 || $prevId === T_SL) { // `<`
+                        if (str_starts_with($token->text, '?')) {
+                            $lateTemplate = $lateTemplate || $broken;
+                            $template = $template || ! $broken;
+                            $broken = true;
+                        }
+                    } elseif ($id === 47 || $id === T_DIV_EQUAL) { // a `/` after `*` or `**`
                         $broken = true;
                     }
-                } elseif ($id === 47 || $id === T_DIV_EQUAL) { // a `/` after `*` or `**`
-                    $broken = true;
-                }
-            }
-
-            $prevEnd = -1;
-
-            if ($id === T_WHITESPACE) {
-                continue;
-            }
-
-            if ($id === T_COMMENT || $id === T_DOC_COMMENT) {
-                $text = $token->text;
-
-                if ($id === T_COMMENT && (str_starts_with($text, '#') || str_starts_with($text, '//'))) {
-                    $prevId = T_COMMENT;
-                    $prevText = $text;
-                    $prevEnd = $pos + strlen($text);
-                } elseif ($pos < $base && $id === T_COMMENT && self::isClosedComment($text) && $pos + strlen($text) > $base) {
-                    $head = $pos + strlen($text) - $base;
                 }
 
-                continue;
-            }
+                $prevEnd = -1;
 
-            $closesQuote = $id === 34 && $kind === 0;
+                if ($id === T_WHITESPACE) {
+                    continue;
+                }
 
-            if ($id === T_CONSTANT_ENCAPSED_STRING || $id === T_ENCAPSED_AND_WHITESPACE || ($id === 34 && ! $closesQuote)) {
-                $text = $token->text;
-                // A piece of string text can be empty (`"$a["b c"]`).
-                $unclosedSingle = $id === T_ENCAPSED_AND_WHITESPACE && $depth === 0 && str_starts_with($text, "'");
-                $opens = $id !== T_ENCAPSED_AND_WHITESPACE || $unclosedSingle;
+                if ($id === T_COMMENT || $id === T_DOC_COMMENT) {
+                    $text = $token->text;
 
-                if ($last !== 0 && $opens) {
-                    $broken = true;
+                    if ($id === T_COMMENT && (str_starts_with($text, '#') || str_starts_with($text, '//'))) {
+                        $prevId = T_COMMENT;
+                        $prevText = $text;
+                        $prevEnd = $pos + strlen($text);
+                    } elseif ($pos < $base && $id === T_COMMENT && self::isClosedComment($text) && $pos + strlen($text) > $base) {
+                        $head = $pos + strlen($text) - $base;
+                    }
 
-                    if ($id === 34) {
-                        $glued = $depth + 1;
-                    } elseif (preg_match($openTag, $text) === 1) {
+                    continue;
+                }
+
+                $closesQuote = $id === 34 && $kind === 0;
+
+                if ($id === T_CONSTANT_ENCAPSED_STRING || $id === T_ENCAPSED_AND_WHITESPACE || ($id === 34 && ! $closesQuote)) {
+                    $text = $token->text;
+                    // A piece of string text can be empty (`"$a["b c"]`).
+                    $unclosedSingle = $id === T_ENCAPSED_AND_WHITESPACE && $depth === 0 && str_starts_with($text, "'");
+                    $opens = $id !== T_ENCAPSED_AND_WHITESPACE || $unclosedSingle;
+
+                    if ($last !== 0 && $opens) {
+                        $broken = true;
+
+                        if ($id === 34) {
+                            $glued = $depth + 1;
+                        } elseif (preg_match($openTag, $text) === 1) {
+                            $lateTemplate = true;
+                        }
+                    } elseif ($glued !== -1 && $id === T_ENCAPSED_AND_WHITESPACE && $depth >= $glued && preg_match($openTag, $text) === 1) {
                         $lateTemplate = true;
                     }
-                } elseif ($glued !== -1 && $id === T_ENCAPSED_AND_WHITESPACE && $depth >= $glued && preg_match($openTag, $text) === 1) {
-                    $lateTemplate = true;
+
+                    if ($id !== 34 && ! $unclosedSingle && ($opens || $kind === 0)) {
+                        $newlines += substr_count($text, "\n");
+                    }
+
+                    if ($id === T_CONSTANT_ENCAPSED_STRING && $pos < $base && $pos + strlen($text) > $base) {
+                        $head = $pos + strlen($text) - $base;
+                    }
                 }
 
-                if ($id !== 34 && ! $unclosedSingle && ($opens || $kind === 0)) {
-                    $newlines += substr_count($text, "\n");
+                if ($closesQuote || ($id === 96 && $kind === 1)
+                    || ($id === T_END_HEREDOC && $kind === 2) || ($id === 125 && $kind === 3)) { // `"`, backtick, `}`
+                    $start = array_pop($open) >> 2;
+                    $depth--;
+                    $head = $start < $base && $id !== 125 ? $pos + 1 - $base : $head;
+                    $glued = $glued > $depth ? -1 : $glued;
+                    $kind = $open === [] ? -1 : $open[count($open) - 1] & 3;
+                } elseif ($id === 34 || $id === 96 || $id === T_START_HEREDOC
+                    || ($depth > 0 && ($id === 123 || $id === T_CURLY_OPEN || $id === T_DOLLAR_OPEN_CURLY_BRACES))) { // `{`
+                    $kind = match ($id) {
+                        34 => 0, 96 => 1, T_START_HEREDOC => 2, default => 3
+                    };
+                    $newlinesAt[$depth] = $newlines;
+                    $open[] = $pos << 2 | $kind;
+                    $depth++;
+                } elseif ($depth === 0 && $head !== null && ($id === 59 || $id === 123 || $id === 125)) { // `;`, `{`, `}`
+                    $statement = true;
                 }
 
-                if ($id === T_CONSTANT_ENCAPSED_STRING && $pos < $base && $pos + strlen($text) > $base) {
-                    $head = $pos + strlen($text) - $base;
+                if (($last === 1 || $last === 2) && ($kind === -1 || $kind === 3) && (isset($names[$id]) || $id === T_LNUMBER || $id === T_DNUMBER || $id === T_VARIABLE)
+                    && ! ($last === 1 && ($id === T_VARIABLE || ($inConst && isset($names[$id]))))) {
+                    $adjacent = true;
                 }
-            }
 
-            if ($closesQuote || ($id === 96 && $kind === 1)
-                || ($id === T_END_HEREDOC && $kind === 2) || ($id === 125 && $kind === 3)) { // `"`, backtick, `}`
-                $start = array_pop($open) >> 2;
-                $depth--;
-                $head = $start < $base && $id !== 125 ? $pos + 1 - $base : $head;
-                $glued = $glued > $depth ? -1 : $glued;
-                $kind = $open === [] ? -1 : $open[count($open) - 1] & 3;
-            } elseif ($id === 34 || $id === 96 || $id === T_START_HEREDOC
-                || ($depth > 0 && ($id === 123 || $id === T_CURLY_OPEN || $id === T_DOLLAR_OPEN_CURLY_BRACES))) { // `{`
-                $kind = match ($id) {
-                    34 => 0, 96 => 1, T_START_HEREDOC => 2, default => 3
-                };
-                $newlinesAt[$depth] = $newlines;
-                $open[] = $pos << 2 | $kind;
-                $depth++;
-            } elseif ($depth === 0 && $head !== null && ($id === 59 || $id === 123 || $id === 125)) { // `;`, `{`, `}`
-                $statement = true;
-            }
+                $inConst = $id === T_CONST || ($inConst && $id !== 61 && $id !== 59); // up to `=` or `;`
+                $last = isset($names[$id]) ? 1 : ($id === 93 ? 3 : (isset($operands[$id]) || $closesQuote ? 2 : 0));
+                $prevId = $id;
 
-            if (($last === 1 || $last === 2) && ($kind === -1 || $kind === 3) && (isset($names[$id]) || $id === T_LNUMBER || $id === T_DNUMBER || $id === T_VARIABLE)
-                && ! ($last === 1 && ($id === T_VARIABLE || ($inConst && isset($names[$id]))))) {
-                $adjacent = true;
-            }
-
-            $inConst = $id === T_CONST || ($inConst && $id !== 61 && $id !== 59); // up to `=` or `;`
-            $last = isset($names[$id]) ? 1 : ($id === 93 ? 3 : (isset($operands[$id]) || $closesQuote ? 2 : 0));
-            $prevId = $id;
-
-            if ($id === 60 || $id === T_SL || $id === 42 || $id === T_POW) {
-                $prevEnd = $pos + strlen($token->text);
+                if ($id === 60 || $id === T_SL || $id === 42 || $id === T_POW) {
+                    $prevEnd = $pos + strlen($token->text);
+                }
             }
         }
 
@@ -1852,7 +1892,7 @@ class CodeHelper
 
         return [
             'head' => $head, 'broken' => $broken, 'template' => $template, 'lateTemplate' => $lateTemplate,
-            'statement' => $statement, 'adjacent' => $adjacent, 'newlines' => $newlines, 'tokens' => $tokens,
+            'statement' => $statement, 'adjacent' => $adjacent, 'newlines' => $newlines, 'tokens' => $onePiece ? $tokens : null,
         ];
     }
 
@@ -1867,14 +1907,14 @@ class CodeHelper
     /**
      * The index of the first token from $j on that is not whitespace, a comment or part of an
      * attribute group. Inside a group only `#[`, `[` and `]` count, so a bracket in a string or
-     * a comment there is inert.
+     * a comment there is inert. $depth is how many of them are open, at $j and on return: more
+     * than 0 when the tokens end inside a group.
      *
      * @param  array<int, \PhpToken>  $tokens
      */
-    private static function skipToDeclaration(array $tokens, int $j): int
+    private static function skipToDeclaration(array $tokens, int $j, int &$depth): int
     {
         $count = count($tokens);
-        $depth = 0;
 
         for (; $j < $count; $j++) {
             $token = $tokens[$j];
