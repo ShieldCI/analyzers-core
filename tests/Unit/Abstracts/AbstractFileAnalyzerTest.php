@@ -13869,6 +13869,424 @@ class AbstractFileAnalyzerTest extends TestCase
     }
 
     // =========================================================================
+    // An absolute exclude spelled through a link to the working directory or
+    // a folder above it applies under a relative base -
+    // ShieldCI/analyzers-core#303
+    //
+    // Under a relative base an absolute exclude is matched against the base
+    // resolved, as getcwd() answers it, so one spelled through the link the
+    // working directory was entered by excluded nothing.
+    // =========================================================================
+
+    /**
+     * <T>/real/w/proj, a project in the working directory <T>/real/w, and
+     * <T>/link to <T>/real.
+     */
+    private function linkedWorkingDirectory(): string
+    {
+        $t = $this->resolvedProject();
+        mkdir($t . '/real/w/other', 0777, true);
+        mkdir($t . '/data');
+        rename($t . '/proj', $t . '/real/w/proj');
+        symlink($t . '/real', $t . '/link');
+
+        return $t;
+    }
+
+    /**
+     * @return array<string, array{string, bool, 2?: array<string, string>}>
+     */
+    public static function excludesThroughALinkAboveARelativeBase(): array
+    {
+        $up = ['real/w/proj/up' => '..'];
+        $link = ['real/w/projlink' => 'proj'];
+        $other = ['real/w/other/up' => '..'];
+        $loop = ['real/w/side' => '%T/data', 'data/back' => '%T/real/w'];
+
+        return [
+            // Read through the link.
+            'the working directory' => ['%T/link/w/*', true],
+            'above the working directory' => ['%T/link/*', true],
+            'a double slash' => ['%T//link//w/*', true],
+            'a dot segment' => ['%T/link/./w/*', true],
+            'a wildcard before the base' => ['%T/link/*/proj/app/*', true],
+            'a link to the working directory' => ['%T/wlink/*', true, ['wlink' => '%T/real/w']],
+            'a relative link' => ['%T/wlink/*', true, ['wlink' => 'real/w']],
+            'a link to a link' => ['%T/wlink/*', true, ['wlink' => 'link/w']],
+            'two links' => ['%T/link/wlink/*', true, ['real/wlink' => 'w']],
+            'a link in another folder' => ['%T/data/wlink/*', true, ['data/wlink' => '../real/w']],
+            // Already read before #303: no link, or one to the base.
+            'no link' => ['%T/real/w/*', true],
+            'a link to the base' => ['%T/plink/*', true, ['plink' => '%T/real/w/proj']],
+            // A link back up.
+            'up from the base' => ['%T/real/w/proj/up/*', false, $up],
+            'up from the base through the link' => ['%T/link/w/proj/up/*', false, $up],
+            'up from the base miscased' => ['%T/real/w/PROJ/up/*', false, $up],
+            'up from the base after a double slash' => ['%T/real/w//proj/up/*', false, $up],
+            'up from a link to the base' => ['%T/real/w/projlink/up/*', false, $up + $link],
+            'up from a sibling' => ['%T/real/w/other/up/*', false, $other],
+            'up from a sibling through the link' => ['%T/link/w/other/up/*', false, $other],
+            'up and down again' => ['%T/real/w/other/up/wlink/*', false, $other + ['real/w/wlink' => '../w']],
+            'up by two levels' => ['%T/real/w/other/up/*', false, ['real/w/other/up' => '%T/real']],
+            'to its own folder' => ['%T/real/w/cur/*', false, ['real/w/cur' => '.']],
+            'to the root' => ['%T/rootlink/*', false, ['rootlink' => '/']],
+            'aside and back' => ['%T/real/w/side/back/*', false, $loop],
+            'aside and back through the link' => ['%T/link/w/side/back/*', false, $loop],
+            'aside and back above' => ['%T/real/w/side/back/w/*', false, ['data/back' => '%T/real'] + $loop],
+            'a dot-dot segment' => ['%T/link/w/../*', false],
+            // Links elsewhere, and nothing to read.
+            'a link to an unrelated folder' => ['%T/away/*', false, ['away' => 'data']],
+            'another folder below the link' => ['%T/link/w/other/*', false],
+            'a missing folder below the link' => ['%T/link/w/none/*', false],
+            'the link and no wildcard' => ['%T/link/w', false],
+            'the link as a directory' => ['%T/link/w/', false],
+            'a NUL byte' => ["%T/link/w\0/*", false],
+        ];
+    }
+
+    /**
+     * @param  array<string, string>  $links
+     */
+    #[DataProvider('excludesThroughALinkAboveARelativeBase')]
+    public function testAnExcludeThroughALinkAboveARelativeBaseAppliesUnlessTheLinkLeadsBackUp(string $pattern, bool $excluded, array $links = []): void
+    {
+        $t = $this->linkedWorkingDirectory();
+        $pattern = str_replace('%T', $t, $pattern);
+
+        foreach ($links as $link => $target) {
+            symlink(str_replace('%T', $t, $target), $t . '/' . $link);
+        }
+
+        $cwd = (string) getcwd();
+
+        try {
+            foreach (['proj' => 'real/w', '.' => 'real/w/proj', '../w/proj' => 'real/w'] as $base => $dir) {
+                chdir($t . '/' . $dir);
+                $this->assertExcludesAgree($base, ['app'], [$pattern], $excluded ? [] : [$base . '/app/Http/H.php', $base . '/app/P.php'], [
+                    $base . '/app/P.php' => $excluded,
+                    $t . '/real/w/proj/app/P.php' => $excluded,
+                    $t . '/elsewhere/P.php' => false,
+                ], 'base ' . $base);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, bool, array<string, string>, 3?: string}>
+     */
+    public static function excludesThroughALinkBesideTheWorkingDirectory(): array
+    {
+        $vendor = ['real/w/vendor/x' => '../packages'];
+        $direct = ['real/w/x' => 'packages'];
+
+        return [
+            // A link in the working directory or below it is not followed.
+            'in a folder of the working directory' => ['%T/real/w/vendor/x/*', false, $vendor],
+            'in a folder of it, through the link' => ['%T/link/w/vendor/x/*', false, $vendor],
+            'in a folder of it, through a link to it' => ['%T/wlink/vendor/x/*', false, ['wlink' => 'real/w'] + $vendor],
+            'in a folder of it, miscased' => ['%T/real/W/vendor/x/*', false, $vendor],
+            'in a folder of it, then a wildcard in the base' => ['%T/real/w/vendor/x/ap?/*', false, $vendor],
+            'in the working directory' => ['%T/real/w/x/*', false, $direct],
+            'in the working directory, through the link' => ['%T/link/w/x/*', false, $direct],
+            'out of the working directory and back below it' => ['%T/real/w/x/in/*', false, ['real/w/x' => '%T/data', 'data/in' => '%T/real/w/packages']],
+            'to the folder of a base outside it' => ['%T/real/w/x/*', false, ['real/w/x' => '../other'], '../other/proj'],
+            'to the folder of a base outside it, through the link' => ['%T/link/w/x/*', false, ['real/w/x' => '../other'], '../other/proj'],
+            // One outside it is, wherever above the base it leads.
+            'outside it, to a folder between it and the base' => ['%T/alias/*', true, ['alias' => 'real/w/packages']],
+            'outside it, then a folder of it' => ['%T/link/w/packages/*', true, []],
+            'outside it, to it by way of another folder' => ['%T/side/back/*', true, ['side' => 'data', 'data/back' => '%T/real/w']],
+            'outside it, to the folder of a base outside it' => ['%T/link/other/*', true, [], '../other/proj'],
+            'beside it, to the folder of a base outside it' => ['%T/real/x/*', true, ['real/x' => 'other'], '../other/proj'],
+            'outside it, back up' => ['%T/real/up/*', false, ['real/up' => '..']],
+            'outside it, aside and back' => ['%T/side/back/*', false, ['side' => 'data', 'data/back' => '%T']],
+        ];
+    }
+
+    /**
+     * @param  array<string, string>  $links
+     */
+    #[DataProvider('excludesThroughALinkBesideTheWorkingDirectory')]
+    public function testAnExcludeThroughALinkInTheWorkingDirectoryIsNotReadAboveTheBase(string $pattern, bool $excluded, array $links, string $base = 'packages/app'): void
+    {
+        // A workspace links its packages from 'vendor' or 'node_modules': an
+        // exclude of the link names the link, not the project it leads to.
+        $t = $this->linkedWorkingDirectory();
+
+        foreach (['real/w/packages/app', 'real/other/proj', 'real/w/vendor'] as $dir) {
+            mkdir($t . '/' . $dir, 0777, true);
+            file_put_contents($t . '/' . $dir . '/P.php', "<?php\n");
+        }
+
+        foreach ($links as $link => $target) {
+            symlink(str_replace('%T', $t, $target), $t . '/' . $link);
+        }
+
+        $cwd = (string) getcwd();
+        chdir($t . '/real/w');
+
+        try {
+            $this->assertExcludesAgree($base, ['.'], [str_replace('%T', $t, $pattern)], $excluded ? [] : [$base . '/P.php'], [
+                $base . '/P.php' => $excluded,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testAnExcludeThroughALinkIsNotReadWhereTheWorkingDirectoryCannotBeResolved(): void
+    {
+        $t = $this->linkedWorkingDirectory();
+        // Every folder of the pattern resolves; only '/usr' is refused.
+        $root = '/' . explode('/', $t)[1];
+        $base = '..' . $t . '/real/w/proj';
+        $cwd = (string) getcwd();
+        chdir('/usr');
+        ini_set('open_basedir', implode(PATH_SEPARATOR, [dirname(__DIR__, 3), $root]));
+
+        try {
+            $this->assertExcludesAgree($base, ['app'], [$t . '/link/w/*'], [$base . '/app/Http/H.php', $base . '/app/P.php'], [
+                $base . '/app/P.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function excludesOfOneFolderThroughALink(): array
+    {
+        return [
+            'wildcard in the base' => ['%T/link/w/pr?j/app/Http/*'],
+            'wildcard above the base' => ['%T/link/?/proj/app/Http/*'],
+            // Read before #303, through the base.
+            'the whole base' => ['%T/link/w/proj/app/Htt?/*'],
+            'a link to the base' => ['%T/plink/app/Htt?/*'],
+        ];
+    }
+
+    #[DataProvider('excludesOfOneFolderThroughALink')]
+    public function testAnExcludeThroughALinkAboveARelativeBaseCoversOnlyWhatItNames(string $pattern): void
+    {
+        $t = $this->linkedWorkingDirectory();
+        symlink($t . '/real/w/proj', $t . '/plink');
+        $cwd = (string) getcwd();
+        chdir($t . '/real/w');
+
+        try {
+            $this->assertExcludesAgree('proj', ['app'], [str_replace('%T', $t, $pattern)], ['proj/app/P.php'], [
+                'proj/app/Http/H.php' => true,
+                $t . '/real/w/proj/app/Http/H.php' => true,
+                'proj/app/P.php' => false,
+            ]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnExcludeThroughALinkAboveAnAbsoluteBaseIsMatchedAsWritten(): void
+    {
+        $t = $this->linkedWorkingDirectory();
+        $base = $t . '/real/w/proj';
+
+        $this->assertExcludesAgree($base, ['app'], [$t . '/link/w/*'], [$base . '/app/Http/H.php', $base . '/app/P.php'], [
+            $base . '/app/P.php' => false,
+        ]);
+        $this->assertExcludesAgree($t . '/link/w/proj', ['app'], [$t . '/link/w/*'], [], [
+            $t . '/link/w/proj/app/P.php' => true,
+        ]);
+    }
+
+    public function testAnAbsoluteExcludeWithNoLiteralSegmentCoversNothingUnderARelativeBase(): void
+    {
+        $t = $this->linkedWorkingDirectory();
+        $cwd = (string) getcwd();
+        chdir($t . '/real/w');
+
+        try {
+            foreach (['/*', '/*/app/*'] as $pattern) {
+                $this->assertExcludesAgree('proj', ['app'], [$pattern], ['proj/app/Http/H.php', 'proj/app/P.php'], ['proj/app/P.php' => false], $pattern);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAMiscasedExcludeThroughALinkAboveARelativeBaseApplies(): void
+    {
+        $this->requireCaseInsensitiveFilesystem();
+        $t = $this->linkedWorkingDirectory();
+        $cwd = (string) getcwd();
+        chdir($t . '/real/w');
+
+        try {
+            foreach (['/LINK/w/*', '/link/W/*'] as $pattern) {
+                $this->assertExcludesAgree('proj', ['app'], [$t . $pattern], [], ['proj/app/P.php' => true], $pattern);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnExcludeThroughALinkToAFolderNamedWithAWildcardIsNotRead(): void
+    {
+        // Written into the pattern, the '*' of the folder's name would match
+        // as a wildcard.
+        $t = $this->linkedWorkingDirectory();
+        mkdir($t . '/a*b/x/b/proj', 0777, true);
+        file_put_contents($t . '/a*b/x/b/proj/P.php', "<?php\n");
+        symlink($t . '/a*b', $t . '/starlink');
+        $cwd = (string) getcwd();
+        chdir($t . '/a*b/x/b');
+
+        try {
+            $this->assertExcludesAgree('proj', ['.'], [$t . '/starlink/pro?/*'], ['proj/P.php'], ['proj/P.php' => false]);
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    public function testAnExcludeThroughALinkAboveARelativeBaseFollowsAChdir(): void
+    {
+        $t = $this->linkedWorkingDirectory();
+        $pattern = $t . '/link/w/*';
+        $cwd = (string) getcwd();
+        chdir($t . '/real/w');
+
+        try {
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath('proj')->setExcludePatterns([$pattern]);
+            $this->assertSame([], $analyzer->keptJavaScript(['proj/app/P.php']));
+
+            mkdir($t . '/data/proj');
+            chdir($t . '/data');
+            $this->assertSame(['proj/app/P.php'], $analyzer->keptJavaScript(['proj/app/P.php']));
+
+            chdir($t . '/real/w');
+            $this->assertSame([], $analyzer->keptJavaScript(['proj/app/P.php']), 'back');
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, bool, array<string, string>, 3?: string}>
+     */
+    public static function absoluteExcludesUnderANarrowOpenBasedir(): array
+    {
+        $packages = ['real/w/vendor/s' => '%T/data', 'data/back' => '%T/real/w/packages'];
+
+        return [
+            'the working directory resolved' => ['%T/real/w/*', true, []],
+            'through a link to it' => ['%T/link/w/*', false, []],
+            'through a refused link below it' => ['%T/real/w/vendor/s/back/*', false, $packages, 'packages/app'],
+            'through a miscased link into it' => ['%T/mis/x/*', false, ['mis' => '%T/real/W/vendor', 'real/w/vendor/x' => '%T/real/w/packages'], 'packages/app'],
+            'through a refused link back up' => ['%T/real/up/real/w/*', false, ['real/up' => '..']],
+            'through a refused link aside and back' => ['%T/data/self/link/w/*', false, ['data/self' => '%T']],
+        ];
+    }
+
+    /**
+     * A refused folder cannot be told from a refused link, so no link is
+     * followed past one. Run in a plain subprocess: PHPUnit's own child has
+     * to reach the temp dir, which open_basedir refuses here.
+     *
+     * @param  array<string, string>  $links
+     */
+    #[DataProvider('absoluteExcludesUnderANarrowOpenBasedir')]
+    public function testAnExcludeThroughALinkIsNotReadWhereOpenBasedirRefusesAFolderAboveIt(string $pattern, bool $excluded, array $links, string $base = 'proj'): void
+    {
+        $t = $this->linkedWorkingDirectory();
+
+        mkdir($t . '/real/w/packages/app/app', 0777, true);
+        mkdir($t . '/real/w/vendor');
+        file_put_contents($t . '/real/w/packages/app/app/P.php', "<?php\n");
+        unlink($t . '/real/w/proj/app/Http/H.php');
+
+        foreach ($links as $link => $target) {
+            symlink(str_replace('%T', $t, $target), $t . '/' . $link);
+        }
+
+        $probe = $t . '/real/w/probe.php';
+        file_put_contents($probe, <<<'PHP'
+            <?php
+            require $argv[1] . '/vendor/autoload.php';
+
+            chdir(__DIR__);
+            $probe = new class () extends ShieldCI\AnalyzersCore\Abstracts\AbstractFileAnalyzer {
+                protected function metadata(): ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata
+                {
+                    return new ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata('probe', 'Probe', 'Probe', ShieldCI\AnalyzersCore\Enums\Category::Security, ShieldCI\AnalyzersCore\Enums\Severity::Low);
+                }
+
+                protected function runAnalysis(): ShieldCI\AnalyzersCore\Contracts\ResultInterface
+                {
+                    return $this->passed('ok');
+                }
+
+                public function scan(string $base, string $pattern): array
+                {
+                    return $this->setBasePath($base)->setPaths(['app'])->setExcludePatterns([$pattern])->getPhpFiles();
+                }
+            };
+
+            $warnings = [];
+            set_error_handler(static function (int $severity, string $message) use (&$warnings): bool {
+                $warnings[] = $message;
+
+                return true;
+            });
+            $files = $probe->scan($argv[2], $argv[3]);
+
+            echo 'SHIELDCI-PROBE ' . json_encode([$files, $warnings]) . "\n";
+            PHP);
+        $repo = dirname(__DIR__, 3);
+
+        exec(implode(' ', array_map('escapeshellarg', [
+            PHP_BINARY,
+            '-d', 'open_basedir=' . $repo . PATH_SEPARATOR . $t . '/real/w',
+            '-d', 'auto_prepend_file=',
+            '-d', 'xdebug.mode=off',
+            '-d', 'display_startup_errors=0',
+            $probe, $repo, $base, str_replace('%T', $t, $pattern),
+        ])) . ' 2>&1', $lines);
+
+        $this->assertContains('SHIELDCI-PROBE ' . json_encode([$excluded ? [] : [$base . '/app/P.php'], []]), $lines, implode("\n", $lines));
+    }
+
+    public function testAnExcludeThroughALinkToTheDataVolumeIsNotReadAsAFolderAboveTheLink(): void
+    {
+        // macOS shows '/private' at '/System/Volumes/Data/private' too, with
+        // no link between them.
+        $data = '/System/Volumes/Data';
+        $t = $this->linkedWorkingDirectory();
+
+        if (! str_starts_with($t, '/private/') || ! is_dir($data . $t) || fileinode($data . '/private') !== fileinode('/private')) {
+            $this->markTestSkipped('needs a temp dir macOS also shows below ' . $data);
+        }
+
+        symlink($data, $t . '/fl');
+        $cwd = (string) getcwd();
+        chdir($t . '/real/w');
+
+        try {
+            foreach (['/private/*', $t . '/*'] as $pattern) {
+                $this->assertExcludesAgree('proj', ['app'], [$t . '/fl' . $pattern], ['proj/app/Http/H.php', 'proj/app/P.php'], [
+                    'proj/app/P.php' => false,
+                ], $pattern);
+            }
+        } finally {
+            chdir($cwd);
+        }
+    }
+
+    // =========================================================================
     // Hard-linked spellings below an unlistable directory -
     // ShieldCI/analyzers-core#193, #194
     //
