@@ -14339,8 +14339,8 @@ class AbstractFileAnalyzerTest extends TestCase
 
         // Too few spellings for the links: 'x' has two, its file two links.
         $this->assertFalse($method->invoke(null, $dir, ['x'], $stat));
-        // An inode of 0 tells nothing, no link count proves nothing, and
-        // past 31 links the spellings are not tried.
+        // An inode of 0 tells nothing, no link count proves nothing, and a
+        // spelling that names nothing answers no however many links.
         $this->assertFalse($method->invoke(null, $dir, ['x.php'], ['ino' => 0] + $stat));
         $this->assertFalse($method->invoke(null, $dir, ['x.php'], ['nlink' => 0] + $stat));
         $this->assertFalse($method->invoke(null, $dir, ['abcdefghij.php'], ['nlink' => 31] + $stat));
@@ -15024,7 +15024,7 @@ class AbstractFileAnalyzerTest extends TestCase
 
     // =========================================================================
     // Hard-linked spellings walked twice - ShieldCI/analyzers-core#278, #279,
-    // #280, #282
+    // #280, #282, #300, #301
     //
     // A hard-linked file named under two spellings the volume takes for one
     // name was walked twice: NFC and NFD below 0111 on a case-sensitive
@@ -15204,6 +15204,503 @@ class AbstractFileAnalyzerTest extends TestCase
         }
     }
 
+    public function testCaseSpellingsOfAManyLinkedFileYieldOnceWithNoLetteredDirectoryOnAnApfsImage(): void
+    {
+        // Nothing on the volume but '<mount>/123456/2' and files, so only
+        // the file's own case spellings can tell (#280): 'X.php' has 16 and
+        // 'Controller.php' is tried under 32, however many links there are.
+        $mount = $this->attachedImage('APFS', 'ci280b');
+
+        try {
+            $base = $mount . '/123456';
+            mkdir($base, 0777, true);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($base)->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            foreach ([[2, 'X.php', 'x.php', 16], [3, 'X.php', 'x.php', 32], [4, 'Controller.php', 'controller.php', 32], [5, 'Controller.php', 'controller.php', 40]] as [$d, $name, $other, $links]) {
+                mkdir($base . '/' . $d);
+                file_put_contents($base . '/' . $d . '/' . $name, "<?php\n");
+
+                for ($i = 1; $i < $links; $i++) {
+                    $this->assertTrue(link($base . '/' . $d . '/' . $name, $base . '/' . $d . '/' . $i . '.php'));
+                }
+
+                chmod($base . '/' . $d, 0111);
+                $at = $base . '/' . $d . '/';
+                $this->assertSame([$at . $name], $walk([$d . '/' . $name, $d . '/' . $other]), $name . ' ' . $links);
+                $this->assertSame([$at . $other], $walk([$d . '/' . $other, $d . '/' . $name]), $name . ' ' . $links);
+                $this->assertSame([], $walk([$d . '/' . $name], [$d . '/' . $other]), $name . ' ' . $links);
+                $this->assertSame([], $walk([$d . '/' . $name], ['*/' . $other]), $name . ' ' . $links);
+                // A second link is still its own name, and '1.php' has the 8
+                // case spellings an answer takes.
+                $this->assertSame([$at . $name, $at . '1.php'], $walk([$d . '/' . $name, $d . '/' . $other, $d . '/1.php']), $name . ' ' . $links);
+                $this->assertSame([], $walk([$d . '/1.php'], [$d . '/1.PHP']), $name . ' ' . $links);
+            }
+        } finally {
+            foreach ([2, 3, 4, 5] as $d) {
+                @chmod($mount . '/123456/' . $d, 0755);
+            }
+
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testEveryCaseSpellingTriedReachingAManyLinkedFileIsTakenForCaseFolding(): void
+    {
+        // linksFoldCase() past what st_nlink can prove (#280), on any
+        // volume: where names keep case, every spelling is made a link of
+        // its own. That is the wrong answer accepted there.
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'linksFoldCase');
+        $dir = $this->testDir . '/src';
+        $insensitive = $this->isCaseInsensitiveFilesystem();
+        $cases = static function (string $letters, string $rest): array {
+            $names = [''];
+
+            foreach (str_split($letters) as $letter) {
+                $names = [...array_map(static fn (string $name): string => $name . strtoupper($letter), $names), ...array_map(static fn (string $name): string => $name . strtolower($letter), $names)];
+            }
+
+            return array_map(static fn (string $name): string => $name . $rest, $names);
+        };
+        $spread = static fn (array $names): array => array_map(static fn (string $name): string => $name[0] . '.' . substr($name, 1), $names);
+        $make = function (array $names) use ($dir, $insensitive): array {
+            file_put_contents($dir . '/' . $names[0], '');
+
+            foreach ($insensitive ? [] : array_slice($names, 1) as $name) {
+                if (! @link($dir . '/' . $names[0], $dir . '/' . $name)) {
+                    $this->markTestSkipped('link() is not available here');
+                }
+            }
+
+            $stat = lstat($dir . '/' . $names[0]);
+            $this->assertIsArray($stat);
+
+            return $stat;
+        };
+
+        // All 16 spellings of 'X.php', and 32 of 'Controller.php' - as many
+        // as are tried, its first five letters' - whatever the link count.
+        $stat = $make($spread($cases('xphp', '')));
+        $this->assertTrue($method->invoke(null, $dir, ['X.php'], ['nlink' => 16] + $stat));
+        $this->assertTrue($method->invoke(null, $dir, ['x.php'], ['nlink' => 40] + $stat));
+        $controller = $make($cases('contr', 'oller.php'));
+        $this->assertTrue($method->invoke(null, $dir, ['Controller.php'], ['nlink' => 31] + $controller));
+        $this->assertTrue($method->invoke(null, $dir, ['Controller.php'], ['nlink' => 32] + $controller));
+        $this->assertTrue($method->invoke(null, $dir, ['Controller.php'], ['nlink' => 40] + $controller));
+
+        // Eight spellings are enough, fewer tell nothing past the links.
+        $eight = $make($spread($cases('ajs', '')));
+        $this->assertTrue($method->invoke(null, $dir, ['A.js'], ['nlink' => 40] + $eight));
+        $four = $make($spread($cases('bc', '')));
+        $this->assertTrue($method->invoke(null, $dir, ['B.c'], ['nlink' => 3] + $four));
+        $this->assertFalse($method->invoke(null, $dir, ['B.c'], ['nlink' => 4] + $four));
+        // Three cases of a digraph by two of a letter: six.
+        $six = $make(["\u{1C5}.d", "\u{1C5}.D", "\u{1C4}.d", "\u{1C4}.D", "\u{1C6}.d", "\u{1C6}.D"]);
+        $this->assertTrue($method->invoke(null, $dir, ["\u{1C5}.d"], ['nlink' => 5] + $six));
+        $this->assertFalse($method->invoke(null, $dir, ["\u{1C5}.d"], ['nlink' => 6] + $six));
+        $two = $make(['X.1', 'x.1']);
+        $this->assertFalse($method->invoke(null, $dir, ['x.1'], ['nlink' => 40] + $two));
+        // An inode of 0 still tells nothing.
+        $this->assertFalse($method->invoke(null, $dir, ['X.php'], ['ino' => 0, 'nlink' => 40] + $stat));
+
+        if ($insensitive) {
+            return;
+        }
+
+        // One spelling that reaches nothing, or another file, answers no.
+        unlink($dir . '/x.PHP');
+        $this->assertFalse($method->invoke(null, $dir, ['X.php'], ['nlink' => 40] + $stat));
+        file_put_contents($dir . '/x.PHP', '');
+        $this->assertFalse($method->invoke(null, $dir, ['X.php'], ['nlink' => 40] + $stat));
+    }
+
+    public function testFullCaseFoldSpellingsOfAHardLinkedFileYieldOnceOnAnApfsImage(): void
+    {
+        // Default APFS folds 'ß' with 'ss' and a ligature with its letters,
+        // which simple case folding does not: below 0111 each pair of a
+        // file with a second link is one name there (#300).
+        $this->requireIntl();
+        $mount = $this->attachedImage('APFS', 'ci300');
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            $pairs = [["\u{C9}\u{DF}.php", "\u{C9}SS.php"], ["\u{FB01}.php", 'fi.php']];
+
+            foreach ($pairs as $i => [$name]) {
+                file_put_contents($app . '/' . $name, "<?php\n");
+                $this->assertTrue(link($app . '/' . $name, $app . "/l{$i}.php"));
+            }
+
+            chmod($app, 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            foreach ($pairs as $i => [$name, $other]) {
+                $this->assertSame([$app . '/' . $name], $walk(['app/' . $name, 'app/' . $other]), $other);
+                $this->assertSame([$app . '/' . $other], $walk(['app/' . $other, 'app/' . $name]), $other);
+                $this->assertSame([], $walk(['app/' . $name], ['app/' . $other]), $other);
+                $this->assertSame([], $walk(['app/' . $other], ['app/' . $name]), $other);
+                // A second link is still its own name.
+                $this->assertSame([$app . '/' . $name, $app . "/l{$i}.php"], $walk(['app/' . $name, 'app/' . $other, "app/l{$i}.php"]), $other);
+            }
+        } finally {
+            @chmod($mount . '/proj/app', 0755);
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testCanonicallyEquivalentSpellingsOfAHardLinkedFileYieldOnceOnACaseSensitiveApfsImage(): void
+    {
+        // Case-sensitive APFS takes every canonically equivalent spelling
+        // for one name, KELVIN SIGN for 'K' included, where HFS+ keeps some
+        // apart (#301). Case, and 'ß' and 'ss', stay apart there.
+        $this->requireIntl();
+        $mount = $this->attachedImage('Case-sensitive APFS', 'cs301');
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            $pairs = [['K.php', "\u{212A}.php"], ["\u{C5}.php", "\u{212B}.php"], ["\u{1109A}.php", "\u{11099}\u{110BA}.php"]];
+
+            foreach ($pairs as $i => [$name]) {
+                file_put_contents($app . '/' . $name, "<?php\n");
+                $this->assertTrue(link($app . '/' . $name, $app . "/l{$i}.php"));
+            }
+
+            $links = [["\u{DF}.php", 'ss.php'], ['X.php', 'x.php']];
+
+            foreach ($links as [$name, $other]) {
+                file_put_contents($app . '/' . $name, "<?php\n");
+                $this->assertTrue(link($app . '/' . $name, $app . '/' . $other));
+            }
+
+            chmod($app, 0111);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            foreach ($pairs as [$name, $other]) {
+                $this->assertSame([$app . '/' . $name], $walk(['app/' . $name, 'app/' . $other]), $other);
+                $this->assertSame([$app . '/' . $other], $walk(['app/' . $other, 'app/' . $name]), $other);
+                $this->assertSame([], $walk(['app/' . $name], ['app/' . $other]), $other);
+                $this->assertSame([], $walk(['app/' . $other], ['app/' . $name]), $other);
+            }
+
+            foreach ($links as [$name, $other]) {
+                $this->assertSame([$app . '/' . $name, $app . '/' . $other], $walk(['app/' . $name, 'app/' . $other]), $other);
+                $this->assertSame([$app . '/' . $name], $walk(['app/' . $name], ['app/' . $other]), $other);
+            }
+        } finally {
+            @chmod($mount . '/proj/app', 0755);
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testLinksApfsWouldTakeForOneNameStayApartOnHfsPlusImages(): void
+    {
+        // The true positives for #300 and #301: either HFS+ keeps KELVIN
+        // SIGN and 'K', 'ß' and 'ss', and a ligature and its letters apart,
+        // so they may be two links of one file.
+        $this->requireIntl();
+
+        foreach (['HFS+' => 'hfs300', 'Case-sensitive HFS+' => 'hfs301'] as $fs => $volume) {
+            $mount = $this->attachedImage($fs, $volume);
+
+            try {
+                $app = $mount . '/proj/app';
+                mkdir($app, 0777, true);
+                $pairs = [['K.php', "\u{212A}.php"], ["\u{DF}.php", 'ss.php'], ["\u{FB01}.php", 'fi.php']];
+
+                foreach ($pairs as [$name, $other]) {
+                    file_put_contents($app . '/' . $name, "<?php\n");
+                    $this->assertTrue(link($app . '/' . $name, $app . '/' . $other));
+                }
+
+                chmod($app, 0111);
+                $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+                foreach ($pairs as [$name, $other]) {
+                    $this->assertSame([$app . '/' . $name, $app . '/' . $other], $walk(['app/' . $name, 'app/' . $other]), $fs . ' ' . $other);
+                    $this->assertSame([$app . '/' . $name], $walk(['app/' . $name], ['app/' . $other]), $fs . ' ' . $other);
+                }
+            } finally {
+                @chmod($mount . '/proj/app', 0755);
+                $this->detachMount($mount);
+            }
+        }
+    }
+
+    public function testSpellingsFoldAsApfsDoesWhereTheDirectoryIsOnApfs(): void
+    {
+        // unlistedNamesFold() on any volume: $apfs stands in for onApfs(),
+        // $folds for whether the volume folds case (#300, #301).
+        $this->requireIntl();
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'unlistedNamesFold');
+        $dir = $this->testDir . '/src';
+        // An inode of 0: the file's own case spellings tell nothing.
+        $stat = ['dev' => 1, 'ino' => 0, 'nlink' => 2];
+        $yes = static fn (string $dir): bool => true;
+        $no = static fn (string $dir): bool => false;
+
+        foreach ([['K.php', "\u{212A}.php"], ["\u{C5}.php", "\u{212B}.php"], ["\u{1109A}.php", "\u{11099}\u{110BA}.php"]] as [$a, $b]) {
+            $this->assertTrue($method->invoke(null, $dir, $a, $b, $stat, $no, true, null, true), $b);
+            $this->assertTrue($method->invoke(null, $dir, $b, $a, $stat, $no, true, null, true), $b);
+            $this->assertFalse($method->invoke(null, $dir, $a, $b, $stat, $no, true, null, false), $b);
+            $this->assertFalse($method->invoke(null, $dir, $a, $b, $stat, $no, false, null, true), $b);
+        }
+
+        foreach ([["\u{C9}\u{DF}.php", "\u{C9}SS.php"], ["\u{FB01}.php", 'fi.php']] as [$a, $b]) {
+            $this->assertTrue($method->invoke(null, $dir, $a, $b, $stat, $yes, true, null, true), $b);
+            $this->assertTrue($method->invoke(null, $dir, $b, $a, $stat, $yes, true, null, true), $b);
+            $this->assertFalse($method->invoke(null, $dir, $a, $b, $stat, $no, true, null, true), $b);
+            $this->assertFalse($method->invoke(null, $dir, $a, $b, $stat, $yes, true, null, false), $b);
+            $this->assertFalse($method->invoke(null, $dir, $a, $b, $stat, $yes, false, null, true), $b);
+            $this->assertFalse($method->invoke(null, $dir, $a, $b, $stat, $yes, true, false, true), $b);
+        }
+
+        // Not UTF-8: only ASCII case folds, as anywhere.
+        $this->assertFalse($method->invoke(null, $dir, "\xDF.php", "\u{DF}.php", $stat, $yes, true, null, true));
+        $this->assertFalse($method->invoke(null, $dir, 'a.php', 'b.php', $stat, $yes, true, null, true));
+        // Unstubbed, the directory itself answers.
+        $apfs = (new \ReflectionMethod(AbstractFileAnalyzer::class, 'onApfs'))->invoke(null, $dir);
+        $this->assertSame($apfs, $method->invoke(null, $dir, 'K.php', "\u{212A}.php", $stat, $no, true));
+    }
+
+    public function testADirectoryIsOnApfsWhereItsSizeIs32BytesALink(): void
+    {
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'onApfs');
+
+        $this->assertTrue($method->invoke(null, '/x', ['nlink' => 3, 'size' => 96]));
+        // HFS+: 34 bytes an entry.
+        $this->assertFalse($method->invoke(null, '/x', ['nlink' => 3, 'size' => 102]));
+        $this->assertFalse($method->invoke(null, '/x', ['nlink' => 0, 'size' => 0]));
+        $this->assertFalse($method->invoke(null, $this->testDir . '/missing'));
+
+        // The directory a link leads to answers, and '' is the root.
+        $stat = stat($this->testDir . '/src');
+        $root = stat('/');
+        $this->assertIsArray($stat);
+        $this->assertIsArray($root);
+        $apfs = $stat['size'] === 32 * $stat['nlink'];
+        $this->assertSame($apfs, $method->invoke(null, $this->testDir . '/src'));
+        $this->assertSame($root['size'] === 32 * $root['nlink'], $method->invoke(null, ''));
+
+        if (@symlink($this->testDir . '/src', $this->testDir . '/lnk')) {
+            $linked = $method->invoke(null, $this->testDir . '/lnk');
+            unlink($this->testDir . '/lnk');
+            $this->assertSame($apfs, $linked);
+        }
+    }
+
+    public function testApfsSpellingsOfAHardLinkedFileYieldOnceInAListableDirectory(): void
+    {
+        // Below a listable directory 'ÉSS.php' reaches the listed 'Éß.php',
+        // one of two names of the file. APFS folds case fully, so it can
+        // only be that one, not the link (#300).
+        $this->requireIntl();
+        $mount = $this->attachedImage('APFS', 'ci300b');
+
+        try {
+            $app = $mount . '/proj/app';
+            $pairs = [["\u{C9}\u{DF}.php", "\u{C9}SS.php"], ["\u{3A3}1.php", "\u{3C2}1.php"], ['ss.php', "\u{DF}.php"]];
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            foreach ($pairs as $i => [$name, $other]) {
+                $dir = $app . $i;
+                mkdir($dir, 0777, true);
+                file_put_contents($dir . '/' . $name, "<?php\n");
+                $this->assertTrue(link($dir . '/' . $name, $dir . '/l1.php'));
+
+                $this->assertSame([$dir . '/' . $name], $walk(["app{$i}/{$name}", "app{$i}/{$other}"]), $other);
+                $this->assertSame([$dir . '/' . $name], $walk(["app{$i}/{$other}", "app{$i}/{$name}"]), $other);
+                // An exclude in the other spelling drops that name alone.
+                $this->assertSame([$dir . '/l1.php'], $walk(["app{$i}"], ["app{$i}/{$other}"]), $other);
+                $this->assertSame([], $walk(["app{$i}/{$other}"], ["app{$i}/{$name}"]), $other);
+            }
+        } finally {
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testASpellingTakesTheLinkOfItsNormalFormBeforeOneOfItsAsciiCaseOnACaseSensitiveApfsImage(): void
+    {
+        // Case-sensitive APFS reaches a typed name by normal form alone. A
+        // link that differs from it in ASCII case is another name, and was
+        // taken for it (#301).
+        $this->requireIntl();
+        $mount = $this->attachedImage('Case-sensitive APFS', 'cs301b');
+
+        try {
+            $proj = $mount . '/proj';
+
+            foreach ([['app', "\u{E9}1.php", "E\u{301}1.php"], ['kel', "\u{212A}.php", 'k.php'], ['asc', 'K.php', 'k.php']] as [$dir, $name, $link]) {
+                mkdir($proj . '/' . $dir, 0777, true);
+                file_put_contents($proj . '/' . $dir . '/' . $name, "<?php\n");
+                $this->assertTrue(link($proj . '/' . $dir . '/' . $name, $proj . '/' . $dir . '/' . $link));
+            }
+
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($proj)->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$proj . "/app/\u{E9}1.php"], $walk(["app/e\u{301}1.php"], ["app/E\u{301}1.php"]));
+            $this->assertSame([$proj . "/app/E\u{301}1.php"], $walk(['app'], ["app/e\u{301}1.php"]));
+            $this->assertSame([$proj . "/app/E\u{301}1.php"], $walk(['app'], ["*/e\u{301}1.php"]));
+            $this->assertSame([$proj . "/kel/\u{212A}.php", $proj . '/kel/k.php'], $walk(['kel/K.php', 'kel/k.php']));
+            $this->assertSame([$proj . '/kel/k.php', $proj . "/kel/\u{212A}.php"], $walk(['kel/k.php', 'kel/K.php']));
+            $this->assertSame([$proj . "/kel/\u{212A}.php"], $walk(['kel/K.php'], ['kel/k.php']));
+            // Two listed links that differ in case are two names, and
+            // KELVIN SIGN reaches the capital.
+            $this->assertSame([$proj . '/asc/K.php', $proj . '/asc/k.php'], $walk(['asc/K.php', 'asc/k.php']));
+            $this->assertSame([$proj . '/asc/K.php'], $walk(['asc/K.php'], ['asc/k.php']));
+            $this->assertSame([$proj . '/asc/K.php', $proj . '/asc/k.php'], $walk(["asc/\u{212A}.php", 'asc/k.php']));
+        } finally {
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testListedLinksHfsPlusKeepsApartStayApartOnAnHfsPlusImage(): void
+    {
+        // The true positive for the two above: on HFS+ these are two links.
+        $this->requireIntl();
+        $mount = $this->attachedImage('HFS+', 'hfs300b');
+
+        try {
+            $app = $mount . '/proj/app';
+            mkdir($app, 0777, true);
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            // Typed in NFC, listed in NFD.
+            foreach ([["\u{3A3}1.php", "\u{3C2}1.php", "\u{3A3}1.php", "\u{3C2}1.php"], ["\u{C9}\u{DF}.php", "\u{C9}SS.php", "E\u{301}\u{DF}.php", "E\u{301}SS.php"]] as [$name, $other, $listed, $otherListed]) {
+                file_put_contents($app . '/' . $name, "<?php\n");
+                $this->assertTrue(link($app . '/' . $name, $app . '/' . $other));
+                $this->assertSame([$app . '/' . $listed, $app . '/' . $otherListed], $walk(['app/' . $name, 'app/' . $other]), $other);
+                $this->assertSame([$app . '/' . $listed], $walk(['app/' . $name], ['app/' . $other]), $other);
+            }
+        } finally {
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testOnApfsTheListedNameOfTheSegmentsNormalOrCaselessFormAnswersForAHardLinkedFile(): void
+    {
+        // listedSpelling() on any volume: every listed name is the file, as
+        // for links, and $apfs stands in for onApfs() (#300, #301).
+        $this->requireIntl();
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'listedSpelling');
+        $same = static fn (string $name): string => '1:2';
+        $yes = static fn (): bool => true;
+        $ask = static fn (string $segment, array $names, ?\Closure $apfs, ?\Closure $linked = null, ?bool $mbstring = null): mixed => $method->invoke(null, $segment, ['.', '..', ...$names], $same, null, null, $linked, $mbstring, $apfs);
+
+        foreach ([
+            // The normal form, over an ASCII case variant; then an ASCII one.
+            ['K.php', ["\u{212A}.php", 'k.php'], "\u{212A}.php", 'k.php'],
+            ["e\u{301}1.php", ["\u{E9}1.php", "E\u{301}1.php"], "\u{E9}1.php", "E\u{301}1.php"],
+            ["\u{212A}.php", ['K.php', 'k.php'], 'K.php', null],
+            // The caseless form, and an ASCII one.
+            ["\u{C9}SS.php", ["\u{C9}\u{DF}.php", 'l1.php'], "\u{C9}\u{DF}.php", null],
+            ["\u{DF}.php", ['l1.php', 'SS.php'], 'SS.php', null],
+            // Several names of that form, or none: as anywhere else.
+            ["\u{E9}\u{DF}.php", ["\u{C9}\u{DF}.php", "\u{C9}SS.php"], "\u{C9}\u{DF}.php", "\u{C9}\u{DF}.php"],
+            ["\u{C9}.php", ['l1.php', 'l2.php'], null, null],
+        ] as [$segment, $names, $onApfs, $elsewhere]) {
+            $this->assertSame($onApfs, $ask($segment, $names, $yes), $segment);
+            $this->assertSame($elsewhere, $ask($segment, $names, static fn (): bool => false), $segment);
+            $this->assertSame($elsewhere, $ask($segment, $names, null), $segment);
+        }
+
+        // Not asked of a listed name, a file with no other name, one that is
+        // not UTF-8, or without mbstring.
+        $asked = new \ArrayObject();
+        $count = static function () use ($asked): bool {
+            $asked->append(true);
+
+            return true;
+        };
+        $this->assertSame('K.php', $ask('K.php', ['K.php', 'k.php'], $count));
+        $this->assertSame('k.php', $ask('K.php', ['k.php'], $count, static fn (string $name): bool => false));
+        $this->assertNull($ask("\xE9.php", ['a.php', 'b.php'], $count));
+        $this->assertSame('k.php', $ask('K.php', ["\u{212A}.php", 'k.php'], $count, null, false));
+        $this->assertCount(0, $asked);
+        $this->assertSame('k.php', $ask('K.php', ['k.php'], $count));
+        $this->assertCount(1, $asked);
+    }
+
+    public function testASpellingTakesTheLinkHfsPlusReachesItByAmongCanonicallyEquivalentNames(): void
+    {
+        // HFS+ keeps KELVIN SIGN apart from 'K', so a typed 'Kσ.php' is the
+        // listed 'kΣ.php', not its link with KELVIN SIGN that has the same
+        // NFC (#301).
+        $this->requireIntl();
+        $mount = $this->attachedImage('HFS+', 'hfs301c');
+
+        try {
+            $h = $mount . '/proj/h';
+            mkdir($h, 0777, true);
+            file_put_contents($h . "/k\u{3A3}.php", "<?php\n");
+            $this->assertTrue(link($h . "/k\u{3A3}.php", $h . "/\u{212A}\u{3C3}.php"));
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$h . "/\u{212A}\u{3C3}.php"], $walk(['h'], ["h/K\u{3C3}.php"]));
+            $this->assertSame([$h . "/k\u{3A3}.php", $h . "/\u{212A}\u{3C3}.php"], $walk(["h/K\u{3C3}.php", "h/\u{212A}\u{3C3}.php"]));
+            // KELVIN SIGN typed as itself reaches itself, whatever the case
+            // of the rest.
+            $this->assertSame([$h . "/k\u{3A3}.php"], $walk(['h'], ["h/\u{212A}\u{3C3}.php"]));
+            $this->assertSame([$h . "/k\u{3A3}.php"], $walk(['h'], ["h/\u{212A}\u{3C3}.PHP"]));
+        } finally {
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testANormalFormSpellingTakesTheLinkOfItsOwnCaseOnACaseSensitiveHfsPlusImage(): void
+    {
+        // 'éa.php' typed in NFC is the listed NFD 'éa.php', not its link
+        // 'éA.php' (#301).
+        $this->requireIntl();
+        $mount = $this->attachedImage('Case-sensitive HFS+', 'hfs301d');
+
+        try {
+            $h = $mount . '/proj/h';
+            mkdir($h, 0777, true);
+            file_put_contents($h . "/\u{E9}a.php", "<?php\n");
+            $this->assertTrue(link($h . "/\u{E9}a.php", $h . "/\u{E9}A.php"));
+            $walk = static fn (array $paths, array $patterns = []): array => (new JavaScriptFileAnalyzer())->setBasePath($mount . '/proj')->setPaths($paths)->setExcludePatterns($patterns)->getPhpFilesPublic();
+
+            $this->assertSame([$h . "/e\u{301}A.php"], $walk(['h'], ["h/\u{E9}a.php"]));
+            $this->assertSame([$h . "/e\u{301}a.php"], $walk(["h/\u{E9}a.php", "h/e\u{301}a.php"]));
+            $this->assertSame([$h . "/e\u{301}a.php", $h . "/e\u{301}A.php"], $walk(["h/\u{E9}a.php", "h/\u{E9}A.php"]));
+        } finally {
+            $this->detachMount($mount);
+        }
+    }
+
+    public function testOnMacosTheNormalFormStepKeepsApartTheLinksHfsPlusDoes(): void
+    {
+        // listedSpelling() on any volume: every listed name is the file, as
+        // for links, and $darwin stands in for the host (#301).
+        $this->requireIntl();
+        $method = new \ReflectionMethod(AbstractFileAnalyzer::class, 'listedSpelling');
+        $same = static fn (string $name): string => '1:2';
+        $ask = static fn (string $segment, array $names, bool $darwin, ?\Closure $linked = null, ?bool $mbstring = null): mixed => $method->invoke(null, $segment, ['.', '..', ...$names], $same, null, null, $linked, $mbstring, null, $darwin);
+
+        foreach ([
+            // None with its HFS+ form or case: the caseless step answers.
+            ["K\u{3C3}.php", ["k\u{3A3}.php", "\u{212A}\u{3C3}.php"], "k\u{3A3}.php", "\u{212A}\u{3C3}.php"],
+            // One with its HFS+ form among two.
+            ["\u{E9}a.php", ["e\u{301}a.php", "e\u{301}A.php"], "e\u{301}a.php", null],
+            // None with its HFS+ form, one with its case.
+            ["\u{E9}K.php", ["e\u{301}k.php", "e\u{301}\u{212A}.php"], "e\u{301}k.php", null],
+            // Several with its case: cannot be told.
+            ["\u{E9}ab.php", ["e\u{301}Ab.php", "e\u{301}aB.php"], null, null],
+            // Nothing that reads alike: cannot be told either.
+            ["K\u{3C3}.php", ['l1.php', "\u{212A}\u{3C3}.php"], null, "\u{212A}\u{3C3}.php"],
+        ] as [$segment, $names, $macos, $elsewhere]) {
+            $this->assertSame($macos, $ask($segment, $names, true), $segment);
+            $this->assertSame($elsewhere, $ask($segment, $names, false), $segment);
+        }
+
+        // Not for a file with no other name, nor without mbstring.
+        $this->assertSame("\u{212A}\u{3C3}.php", $ask("K\u{3C3}.php", ["\u{212A}\u{3C3}.php"], true, static fn (string $name): bool => false));
+        $this->assertSame("\u{212A}\u{3C3}.php", $ask("K\u{3C3}.php", ['l1.php', "\u{212A}\u{3C3}.php"], true, null, false));
+        // The name typed as itself still reaches itself.
+        $this->assertSame("\u{212A}\u{3C3}.php", $ask("\u{212A}\u{3C3}.php", ["k\u{3A3}.php", "\u{212A}\u{3C3}.php"], true));
+    }
+
     public function testUnicodeCaseSpellingsSeveralListedLinksMatchTakeTheOneWithTheirCaseForm(): void
     {
         // Case-insensitive HFS+ keeps 'ß' and 'ss', and 'ς' and 'σ', apart,
@@ -15249,9 +15746,11 @@ class AbstractFileAnalyzerTest extends TestCase
             $this->markTestSkipped('link() is not available here');
         }
 
-        // 31 links: more than the file's own case spellings can prove
-        // (linksFoldCase()), so $no stands for a volume that keeps case.
-        $stat = ['nlink' => 31] + (lstat($dir . "/\u{3A3}1.php") ?: []);
+        // With an inode of 0 the file's own case spellings tell nothing
+        // (linksFoldCase()), so with it $no stands for a volume that keeps
+        // case. $apfs false: onApfs() has tests of its own.
+        $stat = lstat($dir . "/\u{3A3}1.php") ?: [];
+        $mute = ['ino' => 0] + $stat;
         $yes = static fn (string $dir): bool => true;
         $no = static fn (string $dir): bool => false;
 
@@ -15261,7 +15760,7 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertTrue($method->invoke(null, $dir, "caf\u{E9}.php", "cafe\u{301}.php", $stat, $yes, false));
         // Not case, and not KELVIN SIGN, which HFS+ keeps apart from 'K'.
         $this->assertFalse($method->invoke(null, $dir, "\u{C9}x.php", "\u{E9}x.php", $stat, $no, true));
-        $this->assertFalse($method->invoke(null, $dir, 'K.php', "\u{212A}.php", $stat, $no, true));
+        $this->assertFalse($method->invoke(null, $dir, 'K.php', "\u{212A}.php", $stat, $no, true, null, false));
         // Without ext-intl's forms, or for a name that is not UTF-8, only
         // ASCII case folds.
         $this->assertFalse($method->invoke(null, $dir, "caf\u{E9}.php", "cafe\u{301}.php", $stat, $no, true, false));
@@ -15274,7 +15773,7 @@ class AbstractFileAnalyzerTest extends TestCase
         // may), where HFS+'s table alone decides.
         $simple = ! file_exists($dir . "/\u{200C}\u{3A3}1.php");
         $this->assertSame($simple, $method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $yes, false));
-        $this->assertFalse($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $no, false));
+        $this->assertFalse($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $mute, $no, false));
         $this->assertFalse($method->invoke(null, $dir, "\u{3A3}1.php", "\u{3C2}1.php", $stat, $yes, false, false));
         // Simple folding keeps 'ß' and 'ss' apart, and so names APFS folds
         // too stay apart: narrower than the volume, never wider.
