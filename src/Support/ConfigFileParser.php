@@ -68,6 +68,25 @@ final class ConfigFileParser
      * applied, is read by the same rules into envDefault, and envDefaultIsLiteral separates
      * `env('X', null)` from a default that could not be read.
      *
+     * Keys are read as PHP builds the array, where a later write replaces an earlier one. A
+     * key is a quoted string or anything else the rules above read as a string, such as
+     * `'sec'.'ure'`; a key read as null is the string key ''. A spread of an array literal,
+     * `...['secure' => false]`, is read as if its items were written in its place. Something
+     * the file alone cannot say may replace a key written before it -- a spread of anything
+     * but an array literal, or a key that is not read, such as `$key` or a constant -- so that
+     * key stays, at the line of its last authored copy, with the "not statically known" shape:
+     * value null and every flag false. Reporting the earlier literal there would be reporting a
+     * value the config may not have. A key written again below it is read as usual, because
+     * that copy is the last word.
+     *
+     * A string key PHP stores as an int, such as '80', comes out under that int, as PHP gives
+     * it. A spread appends int keys instead of writing over them, so a spread replaces no such
+     * key: neither a '80' written inside a spread array literal nor whatever a spread of a
+     * variable brings. A key that is not read outside a spread could be 80, so it still does.
+     * An int, bool or float key and an unkeyed item are int keys too, so they replace no key
+     * stored as a string. Whether one of them replaces a key such as '80' is not worked out:
+     * `['80' => 1, 80 => 2]` reads 1, though PHP gives 2.
+     *
      * An empty array means both "defines no string keys" and "would not parse". Ask the parser
      * you constructed this with which one happened.
      *
@@ -83,8 +102,18 @@ final class ConfigFileParser
 
         $result = [];
 
-        foreach ($array->items as $item) {
-            if (! $item->key instanceof Node\Scalar\String_) {
+        foreach (self::effectiveItems($array) as $key => [$item, $isRead]) {
+            if (! $isRead) {
+                $result[$key] = [
+                    'value' => null,
+                    'line' => $item->getStartLine(),
+                    'isEnvCall' => false,
+                    'envDefault' => null,
+                    'envHasDefault' => false,
+                    'isLiteral' => false,
+                    'envDefaultIsLiteral' => false,
+                ];
+
                 continue;
             }
 
@@ -128,7 +157,7 @@ final class ConfigFileParser
                 [$isLiteral, $value] = self::readLiteral($item->value);
             }
 
-            $result[$item->key->value] = [
+            $result[$key] = [
                 'value' => $value,
                 'line' => $item->getStartLine(),
                 'isEnvCall' => $isEnvCall,
@@ -153,7 +182,11 @@ final class ConfigFileParser
      * line of `'single' => [` within `'channels' => [...]`.
      *
      * A key written twice keeps its last value in PHP, as it does in parseArray(), so for a
-     * duplicated parent or child key the last copy is the one read.
+     * duplicated parent or child key the last copy is the one read. Keys are read as
+     * parseArray() reads them, a spread of an array literal included, so a copy written inside
+     * `...['channels' => [...]]` counts and can be that last copy. A spread or key the file
+     * alone cannot read hides nothing here, unlike in parseArray(): it may change a value, but
+     * the key was still written where it was written, and that line is the question.
      *
      * Null means both "no such authored key" and "would not parse". Ask the parser you
      * constructed this with which one happened.
@@ -177,15 +210,9 @@ final class ConfigFileParser
             return null;
         }
 
-        $line = null;
+        $entry = self::effectiveItems($parentArray)[$childKey] ?? null;
 
-        foreach ($parentArray->items as $item) {
-            if ($item->key instanceof Node\Scalar\String_ && $item->key->value === $childKey) {
-                $line = $item->getStartLine();
-            }
-        }
-
-        return $line;
+        return $entry === null ? null : $entry[0]->getStartLine();
     }
 
     /**
@@ -388,19 +415,130 @@ final class ConfigFileParser
      * Return the value node of the array item with the given string key, or null.
      *
      * A key written twice keeps its last value in PHP, as it does in parseArray(), so the last
-     * copy is the one returned.
+     * copy is the one returned, also when it sits in a spread array literal. A barrier does not
+     * hide it: the caller asks where a key was written, not what it holds.
      */
     private static function findArrayItemValue(Array_ $array, string $key): ?Node
     {
-        $value = null;
+        $entry = self::effectiveItems($array)[$key] ?? null;
 
-        foreach ($array->items as $item) {
-            if ($item->key instanceof Node\Scalar\String_ && $item->key->value === $key) {
-                $value = $item->value;
-            }
+        return $entry === null ? null : $entry[0]->value;
+    }
+
+    /**
+     * The keys written as strings in an array literal, as PHP would store them and in order of
+     * first write, each with the item of its last authored copy and whether that copy is still
+     * the value.
+     *
+     * PHP stores a string such as '80' as the int key 80, so such a key comes out as an int.
+     *
+     * A spread of an array literal is read as if its items were written in its place, with one
+     * difference PHP makes: a spread appends int keys instead of writing over them, so a key
+     * stored as an int inside a spread replaces nothing and is passed over.
+     *
+     * A key that cannot be read is a barrier: it may replace any key written before it, so
+     * those keys are no longer read. A spread of anything but an array literal, or a key that
+     * cannot be read inside a spread, is a barrier for keys stored as strings only, because
+     * whatever int keys it brings are appended.
+     *
+     * Rather than revisit every key at each barrier, each write and each barrier take the next
+     * number from one counter, and a key is read when its last write came after the last
+     * barrier that applies to it -- one pass, however many barriers there are.
+     *
+     * The int keys a file writes itself, such as `80 => 2`, are not matched against a key
+     * stored as an int here, so `['80' => 1, 80 => 2]` still reads 1. That is not handled.
+     *
+     * @return array<array-key, array{Node\ArrayItem, bool}>
+     */
+    private static function effectiveItems(Array_ $array): array
+    {
+        $writes = [];
+        $clock = 0;
+        $barrier = 0;
+        $stringBarrier = 0;
+
+        self::collectItems($array, false, $writes, $clock, $barrier, $stringBarrier);
+
+        $items = [];
+
+        foreach ($writes as $key => [$item, $writtenAt]) {
+            $items[$key] = [$item, $writtenAt > $barrier && (is_int($key) || $writtenAt > $stringBarrier)];
         }
 
-        return $value;
+        return $items;
+    }
+
+    /**
+     * effectiveItems()'s walk, into a spread array literal as into the array itself.
+     *
+     * @param  array<array-key, array{Node\ArrayItem, int}>  $writes  key => [last copy, its clock]
+     * @param  int  $barrier  clock of the last barrier for every key
+     * @param  int  $stringBarrier  clock of the last barrier for keys stored as strings
+     */
+    private static function collectItems(Array_ $array, bool $inSpread, array &$writes, int &$clock, int &$barrier, int &$stringBarrier): void
+    {
+        foreach ($array->items as $item) {
+            if ($item->unpack) {
+                if ($item->value instanceof Array_) {
+                    self::collectItems($item->value, true, $writes, $clock, $barrier, $stringBarrier);
+                } else {
+                    $stringBarrier = ++$clock;
+                }
+
+                continue;
+            }
+
+            if ($item->key === null) {
+                continue;
+            }
+
+            $key = self::readKey($item->key);
+
+            if ($key === null) {
+                if ($inSpread) {
+                    $stringBarrier = ++$clock;
+                } else {
+                    $barrier = ++$clock;
+                }
+
+                continue;
+            }
+
+            if ($key === false) {
+                continue;
+            }
+
+            // The key PHP stores: '80' becomes 80, which a spread appends instead of writing.
+            $stored = array_key_first([$key => true]);
+
+            if (! ($inSpread && is_int($stored))) {
+                $writes[$stored] = [$item, ++$clock];
+            }
+        }
+    }
+
+    /**
+     * The key an item key gives as read, before PHP turns a numeric string such as '80' into an
+     * int; false when the key is an int, a bool or a float; null when the file alone cannot say.
+     *
+     * Read by readLiteral(): null is the string key ''. The caller makes the int conversion, so
+     * '80' comes back as a string here. A key that is an int, a bool or a float never replaces a
+     * key PHP stores as a string, so the caller can let it pass; an unread key may be any key,
+     * so it cannot.
+     */
+    private static function readKey(Node\Expr $key): string|false|null
+    {
+        [$isLiteral, $value] = self::readLiteral($key);
+
+        if (! $isLiteral) {
+            return null;
+        }
+
+        return match (true) {
+            is_string($value) => $value,
+            $value === null => '',
+            default => false,
+        };
     }
 
     /**
