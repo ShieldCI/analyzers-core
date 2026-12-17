@@ -115,6 +115,13 @@ class MessageHelper
      */
     private const NON_SECRET_STRING_START = '/(?:\A|[{,\[\s])(?<q>\\\\?+["\'])(?<key>[\w.-]++)\k<q>[ \t]*+:[ \t]*+(?<quote>\k<q>)\z/';
 
+    /**
+     * The same start in a pair that is not JSON: a quoted key and '=>' (['msg'=>'), or an
+     * unquoted key and ':' or '=>' ({msg:', msg => "). The value's quote may be of either
+     * kind, whatever the key's.
+     */
+    private const NON_SECRET_PAIR_START = '/(?:\A|[{,\[(\s])(?<q>\\\\?+["\'])?+(?<key>[\w.-]++)(?(<q>)\k<q>[ \t]*+=>|[ \t]*+(?:=>|:))[ \t]*+(?<quote>\\\\?+["\'])\z/';
+
     /** Literal values the floor does not scrub (compared case-insensitively). */
     private const FLOOR_KEEP_WORDS = ['null', 'true', 'false', 'none', 'undefined'];
 
@@ -440,9 +447,21 @@ class MessageHelper
      * not a word here ("The password is hunter2."), and a number has at most three
      * digits. Checked only for a
      * quoted or bracketed key with ':' or '=>', and not when another literal is
-     * concatenated to it ('The token has expired.' . 'abc123').
+     * concatenated to it ('The token has expired.' . 'abc123', NOT_CONCATENATED).
      */
-    private const QUOTED_SENTENCE = '/\G(?:(\\\\?["\'])'.self::SENTENCE.'\1(?![ \t]*+\.)|'.self::SENTENCE.'(?=[ \t]*+(?:[\r\n]|\z)))/A';
+    private const QUOTED_SENTENCE = '/\G(?:(\\\\?["\'])'.self::SENTENCE.'\1'.self::NOT_CONCATENATED.'|'.self::SENTENCE.'(?=[ \t]*+(?:[\r\n]|\z)))/A';
+
+    /**
+     * What may follow the closing quote of a kept message: no '.', which may join another
+     * literal to it ("Wrong password" . "abc123"), except a sentence's full stop (password:
+     * "Wrong password".). That one is right after the quote and before the end, whitespace
+     * or closing punctuation, and what comes next, also on a later line, is no quote,
+     * backtick, '$', '(', backslash or ESC, which may start another expression. A '}' does
+     * not end a plain value, so text right after one may be part of the secret: it may be
+     * the last closer only at the end of the message. After a JSON-escaped double quote the
+     * full stop may also end the string around the key ({"msg":"password: \"Wrong password\"."}).
+     */
+    private const NOT_CONCATENATED = '(?:(?![ \t]*+\.)|(?=\.(?:(?=[\s)\]},;]|\z)[\s)\]},;]*+(?:(?<!\})|\z)(?!["\'`$(\\\\\x1B])|(?<=\\\\"\.)"'.self::AFTER_CLOSING_QUOTE.')))';
 
     /** The words of a message value; see QUOTED_SENTENCE. */
     private const SENTENCE = '(?:[A-Z][a-z]*+|[A-Z]{2,5}+)(?:[ \t]++(?:[a-z][a-z-]*+(?:\'[a-z]++)?|\d{1,3}+),?){2,}+\.?';
@@ -455,7 +474,7 @@ class MessageHelper
      * (ENCLOSING_END). isStatusPhrase() decides whether its words make it an outcome
      * message.
      */
-    private const QUOTED_PHRASE = '/\G(?:(\\\\?["\'])('.self::PHRASE_WORDS.')[.!]?\1(?![ \t]*+\.)|('.self::PHRASE_WORDS.')[.!]?(?=[ \t]*+(?:[\r\n]|\z)|'.self::ENCLOSING_END.'))/A';
+    private const QUOTED_PHRASE = '/\G(?:(\\\\?["\'])('.self::PHRASE_WORDS.')[.!]?\1'.self::NOT_CONCATENATED.'|('.self::PHRASE_WORDS.')[.!]?(?=[ \t]*+(?:[\r\n]|\z)|'.self::ENCLOSING_END.'))/A';
 
     private const PHRASE_WORDS = '(?:[A-Z]?[a-z]++|[A-Z]{2,5}+)(?:[ \t]++(?:[A-Z]?[a-z]++|[A-Z]{2,5}+)){0,3}+';
 
@@ -510,7 +529,7 @@ class MessageHelper
      * password has expired. Use sunshine instead.").
      * (*NO_START_OPT) changes no match; see CLOSING_TAG.
      */
-    private const LARAVEL_AUTH_MESSAGE = '/(*NO_START_OPT)\G(?:(\\\\?["\'])'.self::LARAVEL_AUTH_TEXT.'\1(?![ \t]*+\.)'
+    private const LARAVEL_AUTH_MESSAGE = '/(*NO_START_OPT)\G(?:(\\\\?["\'])'.self::LARAVEL_AUTH_TEXT.'\1'.self::NOT_CONCATENATED
         .'|'.self::LARAVEL_AUTH_TEXT.'(?=[ \t]*+(?:[\r\n]|\z)|'.self::ENCLOSING_END.'))/A';
 
     private const LARAVEL_AUTH_TEXT = '(?:These credentials do not match our records\.'
@@ -916,9 +935,12 @@ class MessageHelper
         // that key's value, however far from it, so its closing quote is not trusted.
         $found = preg_match(self::KEY_CANDIDATE, $message, $key, PREG_OFFSET_CAPTURE);
         $firstKey = $found === 0 ? PHP_INT_MAX : ($found === 1 ? $key[0][1] : 0);
+        // An escape sequence may part such a key from its separator, which hides it here.
+        $firstEscape = strpos($message, "\x1B");
+        $firstEscape = $firstEscape === false ? PHP_INT_MAX : $firstEscape;
 
         foreach ($matches as [[$whole, $offset], [$scheme]]) {
-            $output .= substr($message, $cursor, $offset - $cursor).self::redactBearerToken($message, $whole, $offset, $scheme, $offset < $firstKey);
+            $output .= substr($message, $cursor, $offset - $cursor).self::redactBearerToken($message, $whole, $offset, $scheme, $offset < $firstKey, $offset < $firstEscape);
             $cursor = $offset + strlen($whole);
         }
 
@@ -931,29 +953,40 @@ class MessageHelper
      * around it (AFTER_CLOSING_QUOTE: {"msg":"Bearer abc"}) is kept with what follows it
      * in the token; the token before it is redacted.
      * Only with evidence that the string is no secret's value: the token opens the value
-     * of a quoted key that names no secret ({"msg":"Bearer abc"}, {'msg':'Bearer abc'},
-     * {\"Authorization\":\"Bearer abc\"}), closed by the same kind of quote, and no key of
-     * a secret comes before it in the message ($beforeKeys), which a value nested under
-     * one ({"password":{"v":"Bearer ab"]cd"}}) would need. Anywhere else the whole token
+     * of a key that names no secret, quoted ({"msg":"Bearer abc"}, {'msg':'Bearer abc'},
+     * {\"Authorization\":\"Bearer abc\"}, ['msg' => 'Bearer abc']) or not ({msg:'Bearer abc'}),
+     * closed by the same kind of quote, and no key of a secret with its separator right
+     * after it (KEY_CANDIDATE) comes before it in the message ($beforeKeys), which a value
+     * nested under one ({"password":{"v":"Bearer ab"]cd"}}) would need. A colour code
+     * between a key and its separator hides that key from this check, so outside the JSON
+     * form (NON_SECRET_PAIR_START) no ESC may come before the token either
+     * ($beforeEscapes); the JSON form does not check that. Anywhere else the whole token
      * is redacted, as the previous release did, and the rule of a key around it redacts
      * the rest. Only the first quote of the string's kind is looked at, over a bounded
      * stretch, so a long run of them stays linear.
      */
-    private static function redactBearerToken(string $message, string $whole, int $offset, string $scheme, bool $beforeKeys): string
+    private static function redactBearerToken(string $message, string $whole, int $offset, string $scheme, bool $beforeKeys, bool $beforeEscapes): string
     {
         $tokenStart = strlen($whole) - strlen(ltrim(substr($whole, strlen($scheme)), " \t"));
         $window = substr($message, max(0, $offset - 128), min(128, $offset));
-        $opened = $beforeKeys && preg_match(self::NON_SECRET_STRING_START, $window, $start) === 1
-            && preg_match(self::ASSIGNMENT_KEY, self::keyTail($start['key'])) === 0 && preg_match(self::COLON_KEY, self::keyTail($start['key'])) === 0;
+        $json = preg_match(self::NON_SECRET_STRING_START, $window, $start) === 1;
+        // A match over the whole of a cut window may start inside a longer word, not at a key.
+        $pair = ! $json && $beforeEscapes && preg_match(self::NON_SECRET_PAIR_START, $window, $start) === 1 && ($offset <= 128 || strlen($start[0]) < 128);
+        $key = self::keyTail($start['key'] ?? '');
+        $opened = $beforeKeys && ($json || $pair)
+            && preg_match(self::ASSIGNMENT_KEY, $key) === 0 && preg_match(self::COLON_KEY, $key) === 0;
         $closing = '/\G'.preg_quote($start['quote'] ?? '"', '/').self::AFTER_CLOSING_QUOTE.'/';
 
         // Inside such a string the first quote of its kind closes it: one in the text is escaped.
         $at = strpos($whole, $start['quote'] ?? '"', $tokenStart);
 
-        // A single quote is kept only when nothing but quotes, braces and backslashes follows
-        // it in the token, which may hold an escape sequence with a quote in it.
+        // A single quote, or any quote outside the JSON form, is kept only when nothing but
+        // quotes, braces and backslashes follows it in the token, which may hold an escape
+        // sequence with a quote in it.
         $tail = $at === false ? '' : substr($whole, $at);
-        $closes = ! str_ends_with($start['quote'] ?? '"', "'") || strspn($tail, '"\'}\\') === strlen($tail);
+        $closes = ($json && ! str_ends_with($start['quote'] ?? '"', "'")) || strspn($tail, '"\'}\\') === strlen($tail);
+        // Outside the JSON form an escaped quote does not close a string that a plain one opened.
+        $closes = $closes && ($json || strlen($start['quote'] ?? '') !== 1 || substr($whole, (int) $at - 1, 1) !== '\\');
 
         if ($opened && $closes && $at > $tokenStart && preg_match($closing, $message, $unused, 0, $offset + $at) === 1) {
             return $scheme.' ***'.$tail;
