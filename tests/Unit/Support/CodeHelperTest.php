@@ -2153,6 +2153,391 @@ class CodeHelperTest extends TestCase
     }
 
     /**
+     * Words side by side in a fragment that leaves a string open at its end are the text of a
+     * string the fragment starts inside, when that string closes on the first line and all the
+     * rest is PHP (#285).
+     */
+    public function testAFragmentStartsInsideAStringOfPlainWords(): void
+    {
+        $bs = chr(92);
+
+        foreach (["ile was not found.'", 'ile was not found."', "he file isn{$bs}'t found.'", "he {$bs}\"file{$bs}\" was not found.\""] as $text) {
+            foreach (["\n", "\r\n", "\r"] as $eol) {
+                $code = "{$text}, 404); // c{$eol}if (\$a) {}";
+                $this->assertSame("{$text}, 404); if (\$a) {}", CodeHelper::normalizeCode($code), bin2hex($eol));
+                $this->assertSame(2, CodeHelper::calculateComplexity($code), $text.bin2hex($eol));
+                $this->assertTrue(CodeHelper::hasPhpDoc("{$text}, 404);{$eol}/** D */{$eol}function f() {}"), $text.bin2hex($eol));
+            }
+        }
+    }
+
+    /**
+     * Words side by side and an open end are not enough: the string must close on the first
+     * line, have text in it, and not be that of a docblock's tail.
+     */
+    public function testWordsBeforeAStringCutOffAtTheEndKeepTheFragmentReading(): void
+    {
+        $bs = chr(92);
+
+        // The quote is on a later line: the words are those of a comment.
+        $this->assertSame(2, CodeHelper::calculateComplexity("strip words here\nif (\$a) {}\n\$v = '; \$y = 1;"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("strip words here\nif (\$a) {}\n\$v = \"; \$y = 1;"));
+        $this->assertSame(
+            "of the ('x {$bs}\" y \$v = \"; \$y = 1; // c",
+            CodeHelper::normalizeCode("of the ('x {$bs}\" y\n\$v = \"; \$y = 1; // c")
+        );
+
+        // The quote opens the input.
+        $this->assertSame("\"; 'x \" b c '; // z", CodeHelper::normalizeCode("\"; 'x \" b c '; // z"));
+
+        // The words are those of a docblock at the end of a class.
+        $this->assertSame('} if ($a) {}', CodeHelper::normalizeCode(" * The foo bar.' /* x\n */\n}\nif (\$a) {} // c"));
+
+        // What follows the string is no PHP, or has no statement.
+        $this->assertSame("The foo class's own name; // c", CodeHelper::normalizeCode("The foo class's own name; // c"));
+        $this->assertSame("The foo class's // c", CodeHelper::normalizeCode("The foo class's // c"));
+    }
+
+    /**
+     * A fragment cut from inside a heredoc or nowdoc starts in its body, which runs up to the
+     * line its label is on (#287).
+     */
+    public function testAFragmentStartsInsideAHeredoc(): void
+    {
+        foreach ([";\n", ");\n", "\n);\n", "\n    , 1);\n", ", 1);\n", "\n];\n", "];\n", " . 'x';\n", "\n;\n"] as $after) {
+            foreach (["\n", "\r\n", "\r"] as $eol) {
+                foreach (["  It's text", "  A \"quoted\" word, a `tick, it's <b>bold</b>"] as $text) {
+                    $head = str_replace("\n", $eol, "{$text}\n  if (\$z) {} and so on\n  EOT{$after}");
+                    $kept = trim((string) preg_replace('/\s+/', ' ', $head));
+                    $label = $text.bin2hex($eol.$after);
+
+                    $this->assertSame(2, CodeHelper::calculateComplexity("{$head}if (\$a) {}"), $label);
+                    $this->assertSame("{$kept} if (\$a) {}", CodeHelper::normalizeCode("{$head}if (\$a) {} // c"), $label);
+                    $this->assertTrue(CodeHelper::hasPhpDoc("{$head}/** D */{$eol}function f() {}"), $label);
+                    $this->assertFalse(CodeHelper::hasPhpDoc("  /** D */ function f() {}{$eol}{$head}"), $label);
+                }
+            }
+        }
+    }
+
+    /**
+     * A word on a line of its own is the label of a heredoc only in capitals, and not when the
+     * heredoc opens in the fragment itself.
+     */
+    public function testALineThatLooksLikeAHeredocLabelIsNotAlwaysOne(): void
+    {
+        $this->assertSame('return; if ($a) {}', CodeHelper::normalizeCode("ment, don't\nreturn;\nif (\$a) {}"));
+
+        foreach (['EOT', '"EOT"', "'EOT'", ' EOT'] as $opener) {
+            $this->assertSame(
+                "\$s = <<<{$opener} x EOT; if (\$a) {}",
+                CodeHelper::normalizeCode("ment, don't\n\$s = <<<{$opener}\nx\nEOT;\nif (\$a) {}")
+            );
+        }
+
+        // A constant on a line of its own.
+        $code = "\$x = [\n    FOO,\n    BAR\n];\n\$y = \$a ??\nBAZ;";
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+        $this->assertSame('$x = [ FOO, BAR ]; $y = $a ?? BAZ;', CodeHelper::normalizeCode($code));
+        $this->assertSame('$x = [ FOO, ]; if ($a) {}', CodeHelper::normalizeCode("ment, don't\n\$x = [\nFOO,\n];\nif (\$a) {}"));
+    }
+
+    /**
+     * A constant alone on its line, where the code before it goes on, is no heredoc label: the
+     * fragment starts inside a comment.
+     */
+    public function testAConstantAloneOnItsLineIsNoHeredocLabel(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("the \"x\" flag\n\$y = f(\$a ?? 1,\n    FOO\n);"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("se `foo` here\n\$x = json_encode(\n    \$a ?? 1,\n    JSON_PRETTY_PRINT\n);\n"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("ment, don't care\n\$x = json_encode(\n    \$a ?? 1,\n    JSON_PRETTY_PRINT\n);\n"));
+        $this->assertTrue(CodeHelper::hasPhpDoc("the \"x\" flag\n/** D */\nfunction f() { return g(1,\n    FOO\n); }"));
+
+        foreach (['f(', '[', '$b |', '$b &&', '$b =', "['k' =>", '$b ??'] as $before) {
+            foreach (["\n", "\r\n", "\r"] as $eol) {
+                $code = "ment, don't care{$eol}if (\$a) {}{$eol}{$before}{$eol}  FOO;";
+                $this->assertSame(
+                    "if (\$a) {} {$before} FOO;",
+                    CodeHelper::normalizeCode($code),
+                    $before.bin2hex($eol)
+                );
+            }
+        }
+
+        // A heredoc of markup, with nothing else wrong.
+        $this->assertSame(
+            'it</return> # 1 HELP ); if ($a) {}',
+            CodeHelper::normalizeCode("it</return>\n# 1\nHELP\n );\nif (\$a) {} // c")
+        );
+
+        // After the tail of a docblock it is code.
+        $this->assertSame('BAR; $x = 1;', CodeHelper::normalizeCode(" * The foo bar </b> /* x\n */\nBAR;\n\$x = 1; // c"));
+
+        // On the first line, or after a `>`, such a character may well be text.
+        $this->assertSame("It's a, EOT; if (\$a) {}", CodeHelper::normalizeCode("It's a,\nEOT;\nif (\$a) {}"));
+        $this->assertSame("Don't <b>x</b> EOT; if (\$a) {}", CodeHelper::normalizeCode("Don't\n<b>x</b>\nEOT;\nif (\$a) {}"));
+    }
+
+    /**
+     * A `</` in HTML further on says nothing about where a fragment starts, unless that is
+     * inside a quoted attribute.
+     */
+    public function testAClosingTagFurtherOnLeavesTheStartOfAFragmentAlone(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("white',\n 'b' => \$x ? 'c' : 'd',\n];\n@endphp\n<b>{{ \$y }}</b>"));
+        $this->assertSame('Name</label> <script> foo();', CodeHelper::normalizeCode("Name</label>\n<script>\nfoo();"));
+    }
+
+    /**
+     * A keyword cut at the start puts a word beside the next one, which is no sign of a string
+     * of words, though the fragment is cut off in a string at its end.
+     */
+    public function testAKeywordCutBeforeANameAndAStringCutOffAtTheEndKeepTheFragment(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity("eturn foo('; if (\$a) {}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("eturn preg_match('/{.*?}/"));
+        $this->assertSame(1, CodeHelper::calculateComplexity('eturn foo("; if ($a) {}'));
+    }
+
+    /**
+     * A quote after any number of backslashes opens the input too.
+     */
+    public function testAQuoteAfterSeveralBackslashesOpensTheInput(): void
+    {
+        $quote = str_repeat(chr(92), 3)."'";
+
+        $this->assertSame(
+            "{$quote}, 'a' => \$a ? 1 : 2]; if (\$b) {}",
+            CodeHelper::normalizeCode("{$quote}, 'a' => \$a ? 1 : 2];\nif (\$b) {}")
+        );
+    }
+
+    /**
+     * A fragment cut from inside a `//` or `#` comment starts in it, and its first line is
+     * text (#287).
+     */
+    public function testAFragmentStartsInsideALineComment(): void
+    {
+        foreach (["ment here, don't care", "ment: the user's `name", '/ a "quoted" 5" word', "don't see <b>x</b> here", 'run `ls` first'] as $text) {
+            foreach (["\n", "\r\n", "\r"] as $eol) {
+                $label = $text.bin2hex($eol);
+                $this->assertSame(2, CodeHelper::calculateComplexity("{$text}{$eol}if (\$a) {}"), $label);
+                $this->assertSame('if ($a) {}', CodeHelper::normalizeCode("{$text}{$eol}if (\$a) {} // c"), $label);
+                $this->assertTrue(CodeHelper::hasPhpDoc("{$text}{$eol}/** D */{$eol}function f() {}"), $label);
+            }
+        }
+    }
+
+    /**
+     * Text of a template with HTML or Blade echoes after it is no `//` comment before PHP.
+     */
+    public function testTextBeforeHtmlOrBladeIsNoLineComment(): void
+    {
+        $this->assertSame("Don't panic <p>{{ \$x }}</p>", CodeHelper::normalizeCode("Don't panic\n<p>{{ \$x }}</p>"));
+        $this->assertSame("Don't panic {!! f(\$x) !!}", CodeHelper::normalizeCode("Don't panic\n{!! f(\$x) !!}"));
+        $this->assertSame("Don't panic <p>\$x;</p>", CodeHelper::normalizeCode("Don't panic\n<p>\$x;</p>"));
+
+        $attribute = "btn\"\n   id=\"x\">\n  {{ \$head ?? '' }}\n</a>";
+        $this->assertSame("btn\" id=\"x\"> {{ \$head ?? '' }} </a>", CodeHelper::normalizeCode($attribute));
+        $this->assertSame(1, CodeHelper::calculateComplexity($attribute));
+
+        $this->assertSame(1, CodeHelper::calculateComplexity("You can't\n{{ \$a ?? '' }}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("Don't panic\n@foreach (\$a as \$b)\n  <li>{{ \$b }}</li>\n@endforeach"));
+    }
+
+    /**
+     * HTML or Blade echoes on the comment's own line, or in the strings and comments of the PHP
+     * after it, do not make it a template.
+     */
+    public function testALineCommentBeforePhpWhoseStringsHoldMarkupIsStillOne(): void
+    {
+        $code = "ment, don't use <b>{{ \$x }}</b> {!! here\n\$a = '<p>{{ x }}</p>'; \$b = \"see this {\$a}{{ y }}<i>{{\$a}} {!! \$a !!}</i>\"; // </b> {{ y }}\nif (\$a) { { \$c = ! ! \$b; } }";
+
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+        $this->assertSame(
+            "\$a = '<p>{{ x }}</p>'; \$b = \"see this {\$a}{{ y }}<i>{{\$a}} {!! \$a !!}</i>\"; if (\$a) { { \$c = ! ! \$b; } }",
+            CodeHelper::normalizeCode($code)
+        );
+
+        // Markup after the PHP says nothing against a start inside a command.
+        $this->assertSame('ls -la`; if ($a) {} @endphp <b>x</b>', CodeHelper::normalizeCode("ls -la`; if (\$a) {} // c\n@endphp\n<b>x</b>"));
+    }
+
+    /**
+     * A keyword cut at the start before a backtick command keeps its line, as before a string.
+     */
+    public function testAKeywordCutBeforeABacktickCommandKeepsTheFragment(): void
+    {
+        $this->assertSame('turn `ls $x`; if ($a) {}', CodeHelper::normalizeCode("turn `ls \$x`;\nif (\$a) {}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("cho `ls` ?: 'x';\nfoo();"));
+    }
+
+    /**
+     * The `>` of `->`, `?->` or `=>` ends no HTML tag, so a string before one is no attribute.
+     */
+    public function testAnArrowAfterAStringDoesNotMakeItAnAttribute(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("\$x = \$r[\"a\"]->b ? 1 : 2;\n@endphp\n<b>{{ \$y }}</b>"));
+
+        foreach (['$u["x"]->name;', '$u["x"]?->name;', '$x, "a" => $b;'] as $line) {
+            $this->assertSame("{$line} @endphp <b>x</b>", CodeHelper::normalizeCode("{$line} // note\n@endphp\n<b>x</b>"), $line);
+        }
+    }
+
+    /**
+     * A comparison or a ternary after `"key"]` ends no HTML tag either, while a tag does that
+     * has further attributes.
+     */
+    public function testAComparisonAfterAStringDoesNotMakeItAnAttribute(): void
+    {
+        $blade = "\n@endphp\n<b>{{ \$y }}</b>";
+
+        foreach ([
+            'if ($u["n"] > 1) { $y = 1; }' => 2,
+            'if ($u["n"]>1) { $y = 1; }' => 2,
+            'if (count($u["n"]) > 1) { $y = $b ?? 1; }' => 3,
+            'if (count($u["n"])>1) { $y = $b ?? 1; }' => 3,
+            '$x = $r["a"] >= 1 ? 1 : 2;' => 2,
+            '$x = $r["a"]>=1 ? 1 : 2;' => 2,
+            'if ("a" . B>=$c) { $y = 1; }' => 2,
+        ] as $line => $complexity) {
+            $this->assertSame($complexity, CodeHelper::calculateComplexity("{$line} // note{$blade}"), $line);
+            $this->assertSame("{$line} @endphp <b>{{ \$y }}</b>", CodeHelper::normalizeCode("{$line} // note{$blade}"), $line);
+        }
+
+        foreach (['1">', 'btn" id="x">', "btn\" id='x' disabled>", 'btn"/>', 'btn" x-data="{ a: [1] }">'] as $tag) {
+            $this->assertSame(1, CodeHelper::calculateComplexity("{$tag}\n  {{ \$a ?? '' }}\n</a>"), $tag);
+        }
+    }
+
+    /**
+     * An attribute in the markup of a heredoc is followed by the label and PHP, which is read
+     * also when the fragment ends inside a later string.
+     */
+    public function testAnAttributeInAHeredocLeavesThePhpAfterItWhenTheEndIsOpen(): void
+    {
+        $code = "btn\">\n  <b>x</b>\nHTML;\n\$z = \$b ?? 1; // c\n\$y = 'b";
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+        $this->assertSame("btn\"> <b>x</b> HTML; \$z = \$b ?? 1; \$y = 'b", CodeHelper::normalizeCode($code));
+
+        $code = "mx-2\">\n  <b>x</b>\n</div>\nHTML;\n/** D */\nfunction f() { if (\$a) {} return 'b";
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+        $this->assertTrue(CodeHelper::hasPhpDoc($code));
+
+        // With a closed end, and with the label as an argument.
+        $this->assertSame(
+            'btn"> <b>x</b> HTML; if ($a) {}',
+            CodeHelper::normalizeCode("btn\">\n  <b>x</b>\nHTML;\nif (\$a) {} // c")
+        );
+        $this->assertSame(2, CodeHelper::calculateComplexity("btn\">\n  <b>x</b>\nHTML, \$b ?? 1);\n\$y = 'b"));
+    }
+
+    /**
+     * A close tag ends a `//` comment, so a first line that holds one is not text up to its end.
+     */
+    public function testALineWithACloseTagIsNoLineComment(): void
+    {
+        $code = "don`t ?>\n<b>x</b>\n<?php if (\$a) {}";
+
+        $this->assertSame('don`t ?> <b>x</b> <?php if ($a) {}', CodeHelper::normalizeCode($code));
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+    }
+
+    /**
+     * A fragment cut from inside a backtick command starts in it: a backtick right after an
+     * operand opens no command (#287).
+     */
+    public function testAFragmentStartsInsideABacktickCommand(): void
+    {
+        foreach (['ls -la`', "ls\n  'a'`", 'ls $dir[0]`', 'ls $dir`'] as $text) {
+            $kept = (string) preg_replace('/\s+/', ' ', $text);
+            $this->assertSame(2, CodeHelper::calculateComplexity("{$text}; if (\$a) {}"), $text);
+            $this->assertSame("{$kept}; if (\$a) {}", CodeHelper::normalizeCode("{$text}; if (\$a) {} // c"), $text);
+            $this->assertTrue(CodeHelper::hasPhpDoc("{$text}; /** D */ function f() {}"), $text);
+        }
+
+        // A keyword is no operand: the backtick after it opens a command.
+        $this->assertSame('class`; // z', CodeHelper::normalizeCode('class`; // z'));
+
+        // A backtick that closes a command, or is text of a string.
+        $this->assertSame(2, CodeHelper::calculateComplexity('$x = `ls $a`; if ($b) {}'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('$x = "$a`$b`"; if ($b) {}'));
+    }
+
+    /**
+     * A fragment cut from inside a quoted HTML attribute is the rest of a template, when a
+     * closing tag in it would be code otherwise (#287).
+     */
+    public function testAFragmentStartsInsideAnHtmlAttribute(): void
+    {
+        $code = "1\">\n    {{ \$head ?? '' }}\n</head>\n<body>{{ \$slot ?? '' }}";
+
+        $this->assertSame(1, CodeHelper::calculateComplexity($code));
+        $this->assertSame("1\"> {{ \$head ?? '' }} </head> <body>{{ \$slot ?? '' }}", CodeHelper::normalizeCode($code));
+        $this->assertSame('btn"> # 1 </a> // x', CodeHelper::normalizeCode("btn\">\n# 1\n</a> // x"));
+        $this->assertFalse(CodeHelper::hasPhpDoc("btn\" id=\"x\">\n/** D */ function f() {}\n</a>"));
+
+        // No closing tag, or no attribute the input starts in.
+        $this->assertSame('x "a">', CodeHelper::normalizeCode('x "a"> // z'));
+        $this->assertSame(2, CodeHelper::calculateComplexity('x</b> $y ?? 1'));
+        $this->assertSame("x 'a' </b>", CodeHelper::normalizeCode("x 'a' </b> // z"));
+    }
+
+    /**
+     * The text readings are for input no other reading explains: not for a keyword cut at the
+     * start before a string, for input that opens with a quote, escaped or not, or for prose.
+     */
+    public function testInputThatIsNoTextUpToACloserKeepsTheFragmentReading(): void
+    {
+        $bs = chr(92);
+
+        $this->assertSame("turn 'x'; if (\$a) {}", CodeHelper::normalizeCode("turn 'x';\nif (\$a) {}"));
+        $this->assertSame("cho \"x\"; EOT; if (\$a) {}", CodeHelper::normalizeCode("cho \"x\";\nEOT;\nif (\$a) {}"));
+
+        foreach (["'a' 'b;", "{$bs}'a' 'b;", ' "a" "b;', " {$bs}\"a\" \"b;"] as $start) {
+            $this->assertSame(
+                trim($start).' if ($a) {} // c',
+                CodeHelper::normalizeCode("{$start}\nif (\$a) {} // c"),
+                $start
+            );
+        }
+
+        // The code after the first line is cut off in a string, or a tag is lexed as code in it.
+        $this->assertSame("It's if (\$a) {} \$s = 'x;", CodeHelper::normalizeCode("It's\nif (\$a) {}\n\$s = 'x; // z"));
+        $this->assertSame('don`t; <?php // z', CodeHelper::normalizeCode('don`t; <?php // z'));
+
+        $this->assertSame("Don't panic", CodeHelper::normalizeCode("Don't\npanic"));
+        $this->assertSame("I can't say, # it is so", CodeHelper::normalizeCode("I can't say,\n# it is so"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("It's the `if` or the\n`else` of it"));
+    }
+
+    /**
+     * Each start reads the same in input longer than the piece TokenPieces lexes at a time.
+     */
+    public function testAFragmentThatStartsInsideTextIsReadBeyondOnePiece(): void
+    {
+        $code = str_repeat("\$x = foo('a', 1); // c\n", 4000);
+        $stripped = rtrim(str_repeat("\$x = foo('a', 1); ", 4000));
+
+        foreach (["ile was not found.', 404);" => true, "It's\nEOT;" => true, "ment, don't care" => false] as $head => $kept) {
+            $input = "{$head}\n{$code}if (\$a) {}";
+            $this->assertSame(2, CodeHelper::calculateComplexity($input), $head);
+            $this->assertSame(
+                ($kept ? strtr($head, "\n", ' ').' ' : '').$stripped.' if ($a) {}',
+                CodeHelper::normalizeCode($input),
+                $head
+            );
+            $this->assertTrue(CodeHelper::hasPhpDoc("{$head}\n{$code}/** D */\nfunction f() {}"), $head);
+        }
+
+        $this->assertSame(2, CodeHelper::calculateComplexity(str_repeat("It's text, if any\n", 8000)."EOT;\nif (\$a) {}"));
+
+        $calls = str_repeat("\$x = foo('a', 1); ", 4000);
+        $this->assertSame(2, CodeHelper::calculateComplexity('ls -la`; '.$calls.'if ($a) {}'));
+        $this->assertSame('ls -la`; '.$calls.'if ($a) {}', CodeHelper::normalizeCode('ls -la`; '.$calls.'if ($a) {} // c'));
+    }
+
+    /**
      * Lines of an expression that start with `*` are no docblock tail for what comes after
      * them: a string cut off at the end, words side by side or a quote after a word.
      */
@@ -2300,7 +2685,7 @@ class CodeHelperTest extends TestCase
     /**
      * The lexer makes a doc comment of `/**` followed by a space, tab, line feed or carriage
      * return and of nothing else, wherever the input is read after: no prefix a tagless input
-     * gets (`<?php `, `<?php ?>`, a quote, `<?php /* `) ends in a way that completes a `/**`
+     * gets (`<?php `, `<?php ?>`, a quote, `<?php /* `, a heredoc's first line) ends in a way that completes a `/**`
      * the input does not hold (#224).
      */
     public function testHasPhpDocFindsADocCommentOpenedByAnyWhitespace(): void
