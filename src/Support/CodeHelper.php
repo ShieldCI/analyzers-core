@@ -1285,7 +1285,8 @@ class CodeHelper
      * does this. A statement that changes by one character counts as a whole miss, so a
      * score can drop where the differing span grows past the cap, and an input that is one
      * long statement scores 0.0 there. See statementEditDistance() for how the work stays
-     * bounded.
+     * bounded. The statements are read one at a time and never listed, as the lists of two
+     * multi-megabyte inputs do not fit in memory_limit=128M (#315).
      */
     public static function calculateSimilarity(string $code1, string $code2): float
     {
@@ -1310,103 +1311,140 @@ class CodeHelper
             return round((1 - (levenshtein($middle1, $middle2) / $maxLength)) * 100, 2);
         }
 
-        $statements1 = self::statements($code1);
-        $statements2 = self::statements($code2);
+        unset($rest1, $rest2, $middle1, $middle2); // copies of the input the statements need the room of
 
-        // Above the cap, an input is non-empty normalized code, so this is at least 1.
-        $maxStatements = max(count($statements1), count($statements2));
+        $count1 = iterator_count(self::statements($code1));
+        $count2 = iterator_count(self::statements($code2));
+        $distance = $count1 < $count2
+            ? self::statementEditDistance($code1, $count1, $code2, $count2)
+            : self::statementEditDistance($code2, $count2, $code1, $count1);
 
-        return round((1 - (self::statementEditDistance($statements1, $statements2) / $maxStatements)) * 100, 2);
+        // Above the cap, an input is non-empty normalized code, so there is at least 1 statement.
+        return round((1 - ($distance / max($count1, $count2))) * 100, 2);
     }
 
     /**
-     * Normalized code cut after each `;`, `{` and `}`, each piece trimmed, empty ones dropped.
+     * Normalized code cut after each `;`, `{` and `}`, each piece trimmed, empty ones dropped;
+     * the statements from number $from on, $count of them at most, numbered from 0.
      *
-     * @return list<string>
+     * @return \Generator<int, string, void, void>
      */
-    private static function statements(string $normalized): array
+    private static function statements(string $normalized, int $from = 0, int $count = PHP_INT_MAX): \Generator
     {
-        $statements = [];
-        foreach (preg_split('/(?<=[;{}])/', $normalized) ?: [] as $statement) {
-            $statement = trim($statement);
-            if ($statement !== '') {
-                $statements[] = $statement;
+        $length = strlen($normalized);
+        $number = 0;
+
+        for ($at = 0; $at < $length && $count > 0; $at += $size) {
+            $size = strcspn($normalized, ';{}', $at) + 1;
+            $statement = trim(substr($normalized, $at, $size));
+
+            if ($statement !== '' && $number++ >= $from) {
+                $count--;
+
+                yield $statement;
             }
         }
-
-        return $statements;
     }
 
     /**
-     * Edit distance between two lists of statements, counting one inserted, deleted or
-     * substituted as 1.
-     *
-     * Each distinct statement is mapped to an integer, and the statements the two lists share
-     * at the start and at the end are set aside, as they add nothing. When what remains is at
-     * most SIMILARITY_STATEMENT_PAIR_BUDGET (1,000,000) pairs, as 1000 against 1000, the
-     * distance is the exact one, from the usual dynamic programme over those pairs: about 50 ms
-     * at the budget on a loaded machine, and 250 ms at twice the budget under heavier load,
-     * which is why it is not higher. Beyond it, the order is no longer compared: the distance
-     * is the longer remaining count less the statements the two have in common, counted as a
-     * multiset. That is never more than the exact distance, equals it when the statements that
-     * differ were changed in place, and reads statements that only moved as unchanged.
-     *
-     * @param  list<string>  $statements1
-     * @param  list<string>  $statements2
+     * How many statements two codes share at the end, $limit at most.
      */
-    private static function statementEditDistance(array $statements1, array $statements2): int
+    private static function sharedLastStatements(string $code1, string $code2, int $limit): int
     {
-        $ids = [];
-        $a = [];
-        foreach ($statements1 as $statement) {
-            $a[] = $ids[$statement] ??= count($ids);
-        }
-        $b = [];
-        foreach ($statements2 as $statement) {
-            $b[] = $ids[$statement] ??= count($ids);
+        // Backwards, a statement starts with the `;`, `{` or `}` that ends it.
+        $code1 = strrev($code1);
+        $code2 = strrev($code2);
+        $next = static function (string $code, int &$at): string {
+            do {
+                $size = 1 + strcspn($code, ';{}', $at + 1);
+                $statement = trim(substr($code, $at, $size));
+                $at += $size;
+            } while ($statement === '');
+
+            return $statement;
+        };
+
+        $at1 = $at2 = $shared = 0;
+        while ($shared < $limit && $next($code1, $at1) === $next($code2, $at2)) {
+            $shared++;
         }
 
+        return $shared;
+    }
+
+    /**
+     * Edit distance between the statements of two normalized codes, counting one inserted,
+     * deleted or substituted as 1. $short has no more statements than $long.
+     *
+     * The statements the two share at the start and at the end are set aside, as they add
+     * nothing. When what remains is at most SIMILARITY_STATEMENT_PAIR_BUDGET (1,000,000) pairs,
+     * as 1000 against 1000, the distance is the exact one, from the usual dynamic programme
+     * over those pairs: about 50 ms at the budget on a loaded machine, and 250 ms at twice the
+     * budget under heavier load, which is why it is not higher. Beyond it, the order is no
+     * longer compared: the distance is the longer remaining count less the statements the two
+     * have in common, counted as a multiset. That is never more than the exact distance, equals
+     * it when the statements that differ were changed in place, and reads statements that only
+     * moved as unchanged.
+     *
+     * Either way only the distinct statements of $short are held, and $long is read past them:
+     * within the budget $short has 1000 statements left at most.
+     */
+    private static function statementEditDistance(string $short, int $shortCount, string $long, int $longCount): int
+    {
         $start = 0;
-        $end1 = count($a);
-        $end2 = count($b);
-        while ($start < $end1 && $start < $end2 && $a[$start] === $b[$start]) {
+        $others = self::statements($long);
+        foreach (self::statements($short) as $statement) {
+            if ($statement !== $others->current()) {
+                break;
+            }
             $start++;
-        }
-        while ($end1 > $start && $end2 > $start && $a[$end1 - 1] === $b[$end2 - 1]) {
-            $end1--;
-            $end2--;
+            $others->next();
         }
 
-        $a = array_slice($a, $start, $end1 - $start);
-        $b = array_slice($b, $start, $end2 - $start);
-        $n = count($a);
-        $m = count($b);
+        $end = self::sharedLastStatements($short, $long, $shortCount - $start);
+        $n = $shortCount - $start - $end;
+        $m = $longCount - $start - $end;
+
+        if ($n === 0) {
+            return $m;
+        }
 
         if ($n * $m > self::SIMILARITY_STATEMENT_PAIR_BUDGET) {
-            $counts = array_count_values($b);
-            $common = 0;
-            foreach (array_count_values($a) as $id => $count) {
-                $common += min($count, $counts[$id] ?? 0);
+            $unmatched = [];
+            foreach (self::statements($short, $start, $n) as $statement) {
+                $unmatched[$statement] = ($unmatched[$statement] ?? 0) + 1;
             }
 
-            return max($n, $m) - $common;
+            $common = 0;
+            foreach (self::statements($long, $start, $m) as $statement) {
+                if (($unmatched[$statement] ?? 0) > 0) {
+                    $unmatched[$statement]--;
+                    $common++;
+                }
+            }
+
+            return $m - $common;
         }
 
-        $previous = range(0, $m);
-        for ($i = 1; $i <= $n; $i++) {
-            $current = [$i];
-            $statement = $a[$i - 1];
-            for ($j = 1; $j <= $m; $j++) {
-                $current[$j] = min(
-                    $previous[$j - 1] + ($statement === $b[$j - 1] ? 0 : 1),
-                    $previous[$j] + 1,
-                    $current[$j - 1] + 1,
-                );
+        // Integers compare faster than statements; one that $short does not have gets -1.
+        $ids = [];
+        $row = [];
+        foreach (self::statements($short, $start, $n) as $statement) {
+            $row[] = $ids[$statement] ??= count($ids);
+        }
+
+        $previous = range(0, $n);
+        $i = 0;
+        foreach (self::statements($long, $start, $m) as $statement) {
+            $id = $ids[$statement] ?? -1;
+            $current = [++$i];
+            foreach ($row as $j => $other) {
+                $current[] = min($previous[$j] + ($id === $other ? 0 : 1), $previous[$j + 1] + 1, $current[$j] + 1);
             }
             $previous = $current;
         }
 
-        return $previous[$m];
+        return $previous[count($previous) - 1];
     }
 
     /**
@@ -2151,51 +2189,55 @@ class CodeHelper
         $depth = 0;
         $attributeDepth = 0;
 
-        foreach (@\PhpToken::tokenize('<?php '.$methodSignature) as $token) {
-            // A single character token's id is its byte; string text (T_ENCAPSED_AND_WHITESPACE)
-            // and the like are never punctuation, whatever they hold.
-            $text = $token->id < 256 || $token->is([T_ATTRIBUTE, T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])
-                ? $token->text
-                : '';
-
-            if ($depth === 0) {
-                // Skip everything before the list opens, attribute groups included.
-                if ($attributeDepth > 0) {
-                    if ($text === '[' || $text === '#[') {
-                        $attributeDepth++;
-                    } elseif ($text === ']') {
-                        $attributeDepth--;
-                    }
-                } elseif ($text === '#[') {
-                    $attributeDepth = 1;
-                } elseif ($text === '(') {
-                    $depth = 1;
-                }
-
-                continue;
-            }
-
-            if (in_array($text, $openers, true)) {
-                $depth++;
-            } elseif (in_array($text, $closers, true)) {
-                $depth--;
+        // Lexed a piece at a time, and no further than the list: a multi-megabyte method does not
+        // fit in memory_limit=128M as tokens (#314).
+        foreach (TokenPieces::of('<?php '.$methodSignature) as $tokens) {
+            foreach ($tokens as $token) {
+                // A single character token's id is its byte; string text (T_ENCAPSED_AND_WHITESPACE)
+                // and the like are never punctuation, whatever they hold.
+                $text = $token->id < 256 || $token->is([T_ATTRIBUTE, T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])
+                    ? $token->text
+                    : '';
 
                 if ($depth === 0) {
-                    break;
-                }
-            } elseif ($depth === 1 && $text === ',') {
-                if ($hasCode) {
-                    $params[] = trim($current);
+                    // Skip everything before the list opens, attribute groups included.
+                    if ($attributeDepth > 0) {
+                        if ($text === '[' || $text === '#[') {
+                            $attributeDepth++;
+                        } elseif ($text === ']') {
+                            $attributeDepth--;
+                        }
+                    } elseif ($text === '#[') {
+                        $attributeDepth = 1;
+                    } elseif ($text === '(') {
+                        $depth = 1;
+                    }
+
+                    continue;
                 }
 
-                $current = '';
-                $hasCode = false;
+                if (in_array($text, $openers, true)) {
+                    $depth++;
+                } elseif (in_array($text, $closers, true)) {
+                    $depth--;
 
-                continue;
+                    if ($depth === 0) {
+                        break 2;
+                    }
+                } elseif ($depth === 1 && $text === ',') {
+                    if ($hasCode) {
+                        $params[] = trim($current);
+                    }
+
+                    $current = '';
+                    $hasCode = false;
+
+                    continue;
+                }
+
+                $current .= $token->text;
+                $hasCode = $hasCode || ! $token->is([T_WHITESPACE, T_COMMENT, T_DOC_COMMENT]);
             }
-
-            $current .= $token->text;
-            $hasCode = $hasCode || ! $token->is([T_WHITESPACE, T_COMMENT, T_DOC_COMMENT]);
         }
 
         if ($hasCode) {

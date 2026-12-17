@@ -2620,6 +2620,44 @@ class CodeHelperTest extends TestCase
         $this->assertSame(99.8, CodeHelper::calculateSimilarity(implode("\n", $statements), implode("\n", array_reverse($other))));
     }
 
+    /**
+     * @param  list<string>  $statements1
+     * @param  list<string>  $statements2
+     */
+    #[DataProvider('statementLists')]
+    public function testCalculateSimilarityScoresTheStatementsThatDiffer(array $statements1, array $statements2, float $expected): void
+    {
+        $this->assertSame($expected, CodeHelper::calculateSimilarity(implode("\n", $statements1), implode("\n", $statements2)));
+        $this->assertSame($expected, CodeHelper::calculateSimilarity(implode("\n", $statements2), implode("\n", $statements1)));
+    }
+
+    /**
+     * @return array<string, array{list<string>, list<string>, float}>
+     */
+    public static function statementLists(): array
+    {
+        $shared = array_map(static fn (string $statement): string => str_replace('$v', '$shared', $statement), self::numberedStatements(300));
+        $between = static fn (string ...$middle): array => [...$shared, ...array_values($middle), ...$shared];
+        $v = self::numberedStatements(2001);
+        $reversed = static fn (int $count): array => array_reverse(array_slice($v, 0, $count));
+        $repeated = static fn (int $a, int $b): array => [...array_fill(0, $a, '$a = 1;'), ...array_fill(0, $b, '$b = 2;')];
+
+        return [
+            // In order, two reversed lists have one statement in place; as a bag they are the same.
+            'under the budget, between shared ends' => [$between(...array_slice($v, 0, 999)), $between(...$reversed(999)), 37.59],
+            'at the budget, between shared ends' => [$between(...array_slice($v, 0, 1000)), $between(...$reversed(1000)), 37.5],
+            'over the budget, between shared ends' => [$between(...array_slice($v, 0, 1001)), $between(...$reversed(1001)), 100.0],
+            'at the budget, of two lengths' => [array_slice($v, 0, 500), $reversed(2000), 0.05],
+            'over the budget, of two lengths' => [array_slice($v, 0, 500), $reversed(2001), 24.99],
+            'statements repeated a different number of times' => [$repeated(1500, 700), ['$c = 3;', ...$repeated(900, 1200)], 72.73],
+            'only insertions between shared ends' => [$between(), $between(...array_slice($v, 0, 900)), 40.0],
+            'only insertions next to repeats of them' => [array_fill(0, 600, '$a = 1;'), array_fill(0, 2000, '$a = 1;'), 30.0],
+            'numbers for a last statement, in order' => [[...array_slice($v, 0, 900), '7'], [...$reversed(900), '07'], 0.0],
+            'numbers for a last statement, as a bag' => [[...array_slice($v, 0, 1100), '7'], [...$reversed(1100), '07'], 99.91],
+            'the same number for a last statement' => [['$x = 0;', ...array_slice($v, 0, 1100), '7'], ['$y = 0;', ...$reversed(1100), '7'], 99.91],
+        ];
+    }
+
     public function testCalculateSimilarityOfLargeMultiLineInputsIsFast(): void
     {
         $statements = self::numberedStatements(8000);
