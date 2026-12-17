@@ -1234,6 +1234,223 @@ PHP);
     }
 
     /**
+     * PHP arrays are last-write-wins, so a spread of something the file cannot show may replace
+     * any string key written before it. The key stays, at the line of its last authored copy,
+     * but its value is no longer known.
+     */
+    public function test_a_spread_of_a_variable_after_a_string_key_leaves_the_key_unread(): void
+    {
+        $result = $this->parseSource("<?php\nreturn ['secure' => 1, ...\$o];\n");
+
+        $this->assertArrayHasKey('secure', $result);
+        $this->assertFalse($result['secure']['isLiteral']);
+        $this->assertNull($result['secure']['value']);
+    }
+
+    public function test_a_spread_of_a_variable_after_an_env_call_leaves_the_key_unread_and_not_an_env_call(): void
+    {
+        $result = $this->parseSource("<?php\nreturn ['secure' => env('S', true), ...\$o];\n");
+
+        $this->assertArrayHasKey('secure', $result);
+        $this->assertFalse($result['secure']['isEnvCall']);
+        $this->assertFalse($result['secure']['envHasDefault']);
+        $this->assertNull($result['secure']['envDefault']);
+    }
+
+    public function test_a_variable_key_after_a_string_key_leaves_the_key_unread(): void
+    {
+        $result = $this->parseSource("<?php\nreturn ['secure' => 1, \$k => 0];\n");
+
+        $this->assertArrayHasKey('secure', $result);
+        $this->assertFalse($result['secure']['isLiteral']);
+        $this->assertNull($result['secure']['value']);
+    }
+
+    public function test_a_constant_key_after_a_string_key_leaves_the_key_unread(): void
+    {
+        $result = $this->parseSource("<?php\nreturn ['secure' => 1, K => 0, Cfg::KEY => 0];\n");
+
+        $this->assertArrayHasKey('secure', $result);
+        $this->assertFalse($result['secure']['isLiteral']);
+        $this->assertNull($result['secure']['value']);
+    }
+
+    public function test_a_concatenated_literal_key_is_read_as_its_string_and_replaces_the_earlier_copy(): void
+    {
+        $result = $this->parseSource("<?php\nreturn [\n    'secure' => 1,\n    'sec'.'ure' => 0,\n];\n");
+
+        $this->assertTrue($result['secure']['isLiteral']);
+        $this->assertSame(0, $result['secure']['value']);
+        $this->assertSame(4, $result['secure']['line']);
+    }
+
+    public function test_a_spread_array_literal_is_read_as_if_its_items_were_written_in_place(): void
+    {
+        $result = $this->parseSource("<?php\nreturn [\n    'secure' => 1,\n    ...['secure' => 0],\n];\n");
+
+        $this->assertTrue($result['secure']['isLiteral']);
+        $this->assertSame(0, $result['secure']['value']);
+        $this->assertSame(4, $result['secure']['line']);
+    }
+
+    public function test_string_keys_inside_a_leading_spread_array_literal_are_read(): void
+    {
+        $result = $this->parseSource("<?php\nreturn [...['a' => 1], 'b' => 2];\n");
+
+        $this->assertSame(['a', 'b'], array_keys($result));
+        $this->assertTrue($result['a']['isLiteral']);
+        $this->assertSame(1, $result['a']['value']);
+        $this->assertTrue($result['b']['isLiteral']);
+        $this->assertSame(2, $result['b']['value']);
+    }
+
+    public function test_a_spread_array_literal_nested_in_another_is_read(): void
+    {
+        $result = $this->parseSource("<?php\nreturn [...[...['a' => 1]]];\n");
+
+        $this->assertTrue($result['a']['isLiteral']);
+        $this->assertSame(1, $result['a']['value']);
+    }
+
+    public function test_a_spread_of_a_variable_inside_a_spread_array_literal_leaves_earlier_keys_unread(): void
+    {
+        $result = $this->parseSource("<?php\nreturn ['a' => 1, ...[...\$o]];\n");
+
+        $this->assertArrayHasKey('a', $result);
+        $this->assertFalse($result['a']['isLiteral']);
+        $this->assertNull($result['a']['value']);
+    }
+
+    public function test_an_unread_entry_has_the_not_statically_known_shape_at_the_line_of_its_last_authored_copy(): void
+    {
+        $result = $this->parseSource("<?php\nreturn [\n    'secure' => 1,\n    'secure' => env('S', true),\n    ...\$o,\n    ...['debug' => false],\n    \$k => 0,\n];\n");
+
+        $unread = [
+            'value' => null,
+            'line' => 4,
+            'isEnvCall' => false,
+            'envDefault' => null,
+            'envHasDefault' => false,
+            'isLiteral' => false,
+            'envDefaultIsLiteral' => false,
+        ];
+
+        $this->assertSame($unread, $result['secure']);
+        $this->assertSame(array_replace($unread, ['line' => 6]), $result['debug']);
+    }
+
+    /**
+     * A key written after whatever might replace it is the last word, and keys that cannot be
+     * string keys -- an int, a bool, a float, a list item -- replace no string key.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function keysThatLeaveAnEarlierStringKeyRead(): array
+    {
+        return [
+            'a key written after a spread' => ["[...\$o, 'secure' => 1]"],
+            'a key written again after a spread' => ["['secure' => 0, ...\$o, 'secure' => 1]"],
+            'a spread of a list literal' => ["['secure' => 1, ...[5, 6]]"],
+            'an int key' => ["['secure' => 1, 5 => 0, -1 => 0]"],
+            'a bool or float key' => ["['secure' => 1, true => 0, 1.5 => 0]"],
+            'an unkeyed item' => ["['secure' => 1, \$o]"],
+        ];
+    }
+
+    #[DataProvider('keysThatLeaveAnEarlierStringKeyRead')]
+    public function test_an_item_that_cannot_replace_a_string_key_leaves_it_read(string $array): void
+    {
+        $result = $this->parseSource("<?php\nreturn {$array};\n");
+
+        $this->assertTrue($result['secure']['isLiteral']);
+        $this->assertSame(1, $result['secure']['value']);
+    }
+
+    public function test_a_spread_array_literal_with_other_keys_leaves_an_earlier_key_read(): void
+    {
+        $result = $this->parseSource("<?php\nreturn ['secure' => 1, ...['x' => 2]];\n");
+
+        $this->assertTrue($result['secure']['isLiteral']);
+        $this->assertSame(1, $result['secure']['value']);
+        $this->assertTrue($result['x']['isLiteral']);
+        $this->assertSame(2, $result['x']['value']);
+    }
+
+    public function test_a_null_key_is_the_empty_string_key(): void
+    {
+        $result = $this->parseSource("<?php\nreturn ['' => 1, null => 2];\n");
+
+        $this->assertSame([''], array_keys($result));
+        $this->assertSame(2, $result['']['value']);
+    }
+
+    public function test_find_nested_array_key_line_reads_the_last_parent_copy_inside_a_spread_array_literal(): void
+    {
+        $file = $this->tempDir.'/config/logging.php';
+        file_put_contents($file, "<?php\nreturn [\n'p' => ['c' => 1],\n...['p' => [\n'c' => 2]],\n];\n");
+
+        $this->assertSame(5, (new ConfigFileParser(new AstParser()))->findNestedArrayKeyLine($file, 'p', 'c'));
+    }
+
+    /**
+     * Lines are authored lines only: a barrier makes a value unknown, but the key was still
+     * written where it was written.
+     */
+    public function test_find_nested_array_key_line_is_not_hidden_by_a_barrier(): void
+    {
+        $file = $this->tempDir.'/config/logging.php';
+        file_put_contents($file, "<?php\nreturn [\n    'channels' => [\n        'single' => [],\n        ...\$more,\n    ],\n    ...\$o,\n];\n");
+
+        $this->assertSame(4, (new ConfigFileParser(new AstParser()))->findNestedArrayKeyLine($file, 'channels', 'single'));
+    }
+
+    public function test_find_nested_array_key_line_reads_a_child_inside_a_spread_array_literal(): void
+    {
+        $file = $this->tempDir.'/config/logging.php';
+        file_put_contents($file, "<?php\nreturn [\n    'chan'.'nels' => [\n        'single' => [],\n        ...['single' => []],\n    ],\n];\n");
+
+        $this->assertSame(5, (new ConfigFileParser(new AstParser()))->findNestedArrayKeyLine($file, 'channels', 'single'));
+    }
+
+    /**
+     * PHP stores '0' as the int key 0, and a spread appends int keys rather than writing over
+     * them: `['0' => 'a', ...['0' => 'b']]` is `[0 => 'a', 1 => 'b']`.
+     */
+    public function test_a_numeric_string_key_inside_a_spread_array_literal_does_not_replace_the_earlier_key(): void
+    {
+        $result = $this->parseSourceWithIntKeys("<?php\nreturn [\n    '0' => 'a',\n    ...['0' => 'b'],\n];\n");
+
+        $this->assertTrue($result[0]['isLiteral']);
+        $this->assertSame('a', $result[0]['value']);
+        $this->assertSame(3, $result[0]['line']);
+    }
+
+    public function test_find_nested_array_key_line_does_not_read_a_numeric_string_child_inside_a_spread_as_a_copy(): void
+    {
+        $file = $this->tempDir.'/config/logging.php';
+        file_put_contents($file, "<?php\nreturn [\n    'p' => [\n        '0' => [],\n        ...['0' => []],\n    ],\n];\n");
+
+        $this->assertSame(4, (new ConfigFileParser(new AstParser()))->findNestedArrayKeyLine($file, 'p', '0'));
+    }
+
+    /**
+     * A spread of something the file cannot show, or an unread key inside a spread, can only
+     * append under an int key, so a key PHP stores as an int stays read. An unread key outside
+     * a spread may be that very int, so it still hides everything above it.
+     */
+    public function test_a_spread_does_not_hide_a_key_stored_as_an_int(): void
+    {
+        $this->assertTrue($this->parseSourceWithIntKeys("<?php\nreturn [\n    '80' => 1,\n    ...\$x,\n];\n")[80]['isLiteral']);
+        $this->assertTrue($this->parseSourceWithIntKeys("<?php\nreturn ['80' => 1, ...[\$k => 2]];\n")[80]['isLiteral']);
+
+        $hidden = $this->parseSourceWithIntKeys("<?php\nreturn ['80' => 1, 'secure' => 1, ...[\$k => 2]];\n");
+        $this->assertTrue($hidden[80]['isLiteral']);
+        $this->assertFalse($hidden['secure']['isLiteral']);
+
+        $this->assertFalse($this->parseSourceWithIntKeys("<?php\nreturn ['80' => 1, \$k => 2];\n")[80]['isLiteral']);
+    }
+
+    /**
      * @return array<string, array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool, isLiteral: bool, envDefaultIsLiteral: bool}>
      */
     private function parseSource(string $source): array
@@ -1242,5 +1459,16 @@ PHP);
         file_put_contents($file, $source);
 
         return (new ConfigFileParser(new AstParser()))->parseArray($file);
+    }
+
+    /**
+     * parseSource() typed as PHP gives it: a key such as '80' comes out as the int 80, which
+     * parseArray()'s array<string, ...> does not say.
+     *
+     * @return array<array-key, array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool, isLiteral: bool, envDefaultIsLiteral: bool}>
+     */
+    private function parseSourceWithIntKeys(string $source): array
+    {
+        return $this->parseSource($source);
     }
 }
