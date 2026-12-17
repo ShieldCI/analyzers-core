@@ -176,6 +176,217 @@ class TokenPiecesTest extends TestCase
         return $asExpected ? 'as expected' : 'something else';
     }
 
+    #[DataProvider('readersOfDeclarations')]
+    public function testDeclarationsAroundAMultiMegabyteClassmapAreReadWithinA128MegabyteLimit(string $method): void
+    {
+        // Made here, as a child that runs out of memory would leave it behind.
+        $file = (string) tempnam(sys_get_temp_dir(), 'shieldci');
+
+        try {
+            $this->assertSame('as expected', $this->runInASubprocess('128M', 'readDeclarations', "{$method} {$file}"));
+        } finally {
+            unlink($file);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function readersOfDeclarations(): array
+    {
+        return [
+            'extractClassName' => ['extractClassName'],
+            'extractNamespace' => ['extractNamespace'],
+            'extractFullyQualifiedClassName' => ['extractFullyQualifiedClassName'],
+            'extractClassLikes' => ['extractClassLikes'],
+        ];
+    }
+
+    /**
+     * 5 MB of one array, with the declarations in front of it and then behind it, as a file, as
+     * source and as a fragment without an open tag (#314).
+     *
+     * @param  string  $methodAndFile  The extractor and a file to write to, with a space between
+     */
+    public static function readDeclarations(string $methodAndFile): string
+    {
+        [$method, $file] = explode(' ', $methodAndFile, 2);
+        $entries = self::classmapEntries();
+        $declarations = 'namespace App\Models; final class A {}';
+        $expected = match ($method) {
+            'extractClassName' => 'A',
+            'extractNamespace' => 'App\Models',
+            'extractFullyQualifiedClassName' => 'App\Models\A',
+            default => [['name' => 'App\Models\A', 'kind' => 'class']],
+        };
+        $extract = [FileParser::class, $method];
+        $extractFromSource = [FileParser::class, $method.'FromSource'];
+        \assert(is_callable($extract) && is_callable($extractFromSource));
+
+        foreach (["{$declarations}\n\$map = array(\n{$entries});", "\$map = array(\n{$entries});\n{$declarations}"] as $code) {
+            file_put_contents($file, "<?php\n{$code}");
+
+            if ($extract($file) !== $expected || $extractFromSource("<?php\n{$code}") !== $expected || $extractFromSource($code) !== $expected) {
+                return 'something else';
+            }
+        }
+
+        return 'as expected';
+    }
+
+    #[DataProvider('signatures')]
+    public function testExtractMethodParametersReadsAMultiMegabyteMethodWithinA128MegabyteLimit(string $where): void
+    {
+        $this->assertSame('as expected', $this->runInASubprocess('128M', 'readSignature', $where));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function signatures(): array
+    {
+        return ['a large body' => ['body'], 'a large default' => ['default']];
+    }
+
+    public static function readSignature(string $where): string
+    {
+        $array = "array(\n".self::classmapEntries().')';
+        [$signature, $expected] = $where === 'body'
+            ? ["function f(int \$a, \$b = [1, 2]) { return {$array}; }", ['int $a', '$b = [1, 2]']]
+            : ["function f(int \$a, \$b = {$array}, ...\$c) {}", ['int $a', "\$b = {$array}", '...$c']];
+
+        return CodeHelper::extractMethodParameters($signature) === $expected ? 'as expected' : 'something else';
+    }
+
+    private static function classmapEntries(): string
+    {
+        $bs = chr(92);
+        $entry = "    'Vendor{$bs}{$bs}Pkg{$bs}{$bs}ClassName' => __DIR__ . '/..' . '/vendor/pkg/src/ClassName.php',\n";
+
+        return str_repeat($entry, intdiv(5_000_000, strlen($entry)));
+    }
+
+    #[DataProvider('differingInputs')]
+    public function testCalculateSimilarityComparesMultiMegabyteInputsWithinA128MegabyteLimit(string $shape, string $expected): void
+    {
+        $this->assertSame($expected, $this->runInASubprocess('128M', 'compareLargeInputs', $shape));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function differingInputs(): array
+    {
+        return [
+            'one statement repeated' => ['repeated', '0'],
+            'the shortest statements there are' => ['dense', '0'],
+            'two of three statements shared' => ['lines', '66.67'],
+            'every statement distinct' => ['distinct', '0'],
+            'a short input and a long one, compared in order' => ['lopsided', '0'],
+        ];
+    }
+
+    /**
+     * Up to 5 MB a side (#315): as much as it takes to run out with the statements in lists. Only
+     * the last shape fits either way: 1 against 999,999 statements, the most that are still
+     * compared in order.
+     */
+    public static function compareLargeInputs(string $shape): string
+    {
+        $repeat = static fn (string $text, int $length): string => str_repeat($text, intdiv($length, strlen($text)));
+        $distinct = static function (string $name): string {
+            $code = '';
+            for ($i = 0; strlen($code) < 5_000_000; $i++) {
+                $code .= "{$name}{$i}={$i};";
+            }
+
+            return $code;
+        };
+
+        [$code1, $code2] = match ($shape) {
+            'repeated' => [$repeat('$a=1;', 4_000_000), $repeat('$b=1;', 4_000_000)],
+            'dense' => [$repeat('a;', 2_000_000), $repeat('b;', 2_000_000)],
+            'lines' => [$repeat("if (\$a) { \$s = 'x'; } // c\n", 5_000_000), $repeat("if (\$b) { \$s = 'x'; } // c\n", 5_000_000)],
+            'distinct' => [$distinct('$v'), $distinct('$w')],
+            default => ['b;', str_repeat('a;', 999_999)],
+        };
+
+        return (string) CodeHelper::calculateSimilarity('<?php '.$code1, '<?php '.$code2);
+    }
+
+    /**
+     * @param  list<array{string, string}>  $classLikes  Names and kinds
+     */
+    #[DataProvider('snippetsWithDeclarations')]
+    public function testTheExtractorsReadDeclarationsAcrossACutAsAWhole(string $snippet, ?string $namespace, ?string $class, array $classLikes): void
+    {
+        $classes = array_column(array_filter($classLikes, static fn (array $classLike): bool => $classLike[1] === 'class'), 0);
+        $classLikes = array_map(static fn (array $classLike): array => ['name' => $classLike[0], 'kind' => $classLike[1]], $classLikes);
+
+        foreach (['<?php ', ''] as $openTag) {
+            foreach ($this->straddling($openTag, $snippet) as $at => [, $code]) {
+                $this->assertSame($namespace, FileParser::extractNamespaceFromSource($code), "window ending at byte {$at}");
+                $this->assertSame($class, FileParser::extractClassNameFromSource($code), "window ending at byte {$at}");
+                $this->assertSame($classes[0] ?? null, FileParser::extractFullyQualifiedClassNameFromSource($code), "window ending at byte {$at}");
+                $this->assertSame($classLikes, FileParser::extractClassLikesFromSource($code), "window ending at byte {$at}");
+            }
+        }
+    }
+
+    /**
+     * @return array<string, array{string, ?string, ?string, list<array{string, string}>}>
+     */
+    public static function snippetsWithDeclarations(): array
+    {
+        return [
+            'a namespace after labels' => ['$a; b: c: namespace A\B; f(1, 2); final class C {} interface D {}', 'A\B', 'C', [['A\B\C', 'class'], ['A\B\D', 'interface']]],
+            'a namespace after what only looks like a label' => ['f(1, a: namespace A; class B {}', null, 'B', [['B', 'class']]],
+            'a namespace after a comma' => ['f(1, namespace A; class B {}', null, 'B', [['B', 'class']]],
+            'comments around the names' => ['$a; namespace /* b, c; */ A /* d, */ ; class /* e; */ B {}', 'A', 'B', [['A\B', 'class']]],
+            'keywords that declare nothing' => ['namespace A; [B::class, B:: /* , ; */ class, new class(1, 2) {}]; namespace\f(1); enum(1, 2); enum C: int {}', 'A', null, [['A\C', 'enum']]],
+            'braced and global namespaces' => ['namespace { class A {} } namespace Match { trait B {} f(1, 2); class C {} }', 'Match', 'A', [['A', 'class'], ['Match\B', 'trait'], ['Match\C', 'class']]],
+            'a namespace that is not one' => ['namespace A; class B {} namespace C, D; class E {}', 'A', 'B', [['A\B', 'class'], ['E', 'class']]],
+            'a namespace run into a class' => ['namespace A; namespace class B {} class C {}', 'A', 'B', [['B', 'class'], ['C', 'class']]],
+        ];
+    }
+
+    /**
+     * Whether source is a fragment is decided by any open tag in it, however far in.
+     */
+    public function testTheExtractorsTellATemplateFromAFragmentWhateverItsLength(): void
+    {
+        foreach ([1, 10000] as $times) {
+            $html = str_repeat("class H; <b>text, text;</b>\n", $times);
+            $this->assertSame('A\B', FileParser::extractFullyQualifiedClassNameFromSource("{$html}<?php namespace A; class B {}"));
+
+            $statements = str_repeat("f(1, 2);\n", $times);
+            $this->assertSame('A\B', FileParser::extractFullyQualifiedClassNameFromSource("{$statements}namespace A; class B {}"));
+            // An open tag in a string makes it a template, read from that tag on.
+            $this->assertSame('C', FileParser::extractFullyQualifiedClassNameFromSource("namespace A; {$statements}\$a = '<?php class C {}'; class B {}"));
+        }
+    }
+
+    public function testExtractMethodParametersReadsASignatureAcrossACutAsAWhole(): void
+    {
+        $snippet = '#[A(1, [2])] function f(int $a = [1, 2][0], #[B(3, 4)] $b = "x, {$c[1]}, y", /* $d, */ ...$e) { g($h, 1); }';
+
+        foreach ($this->straddling('', $snippet) as $at => [, $code]) {
+            $this->assertSame(
+                ['int $a = [1, 2][0]', '#[B(3, 4)] $b = "x, {$c[1]}, y"', '/* $d, */ ...$e'],
+                CodeHelper::extractMethodParameters($code),
+                "window ending at byte {$at}"
+            );
+        }
+    }
+
+    public function testExtractMethodParametersStopsAtTheEndOfTheListNotOfItsPiece(): void
+    {
+        // The string puts the second call in a piece of its own.
+        $code = 'function f($a, $b) { $q = 1; $p = "'.str_repeat('x', 70000).'"; g($c, $d); }';
+
+        $this->assertSame(['$a', '$b'], CodeHelper::extractMethodParameters($code));
+    }
+
     /**
      * One token for every two bytes: 900 KB of it took calculateComplexity() 102 MB.
      */

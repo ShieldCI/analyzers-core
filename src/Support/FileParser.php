@@ -48,6 +48,13 @@ class FileParser
     private const IMPORT_GROUP = '/^\\\\?([A-Za-z_\x80-\xff][\w\x80-\xff]*(?:\\\\[A-Za-z_\x80-\xff][\w\x80-\xff]*)*)\\\\\{(.*)\}$/';
 
     /**
+     * The keywords declarations() reads. One lookup, as most tokens are none of these.
+     */
+    private const DECLARATION_KEYWORDS = [
+        T_NAMESPACE => 'namespace', T_CLASS => 'class', T_INTERFACE => 'interface', T_TRAIT => 'trait', T_ENUM => 'enum',
+    ];
+
+    /**
      * Extract namespace from PHP file.
      *
      * Reads the first named `namespace` declaration from the tokenized source, so the word
@@ -58,7 +65,7 @@ class FileParser
      */
     public static function extractNamespace(string $filePath): ?string
     {
-        return self::findNamespace(self::tokenizeIfMentions(self::readFile($filePath), 'namespace'));
+        return self::findNamespace(self::piecesOfFile($filePath, 'namespace'));
     }
 
     /**
@@ -67,7 +74,7 @@ class FileParser
      */
     public static function extractNamespaceFromSource(string $code): ?string
     {
-        return self::findNamespace(self::tokenizeSource($code, 'namespace'));
+        return self::findNamespace(self::piecesOfSource($code, 'namespace'));
     }
 
     /**
@@ -80,7 +87,7 @@ class FileParser
      */
     public static function extractClassName(string $filePath): ?string
     {
-        return self::className(self::tokenizeIfMentions(self::readFile($filePath), 'class'));
+        return self::className(self::piecesOfFile($filePath, 'class'));
     }
 
     /**
@@ -89,7 +96,7 @@ class FileParser
      */
     public static function extractClassNameFromSource(string $code): ?string
     {
-        return self::className(self::tokenizeSource($code, 'class'));
+        return self::className(self::piecesOfSource($code, 'class'));
     }
 
     /**
@@ -101,8 +108,8 @@ class FileParser
      */
     public static function extractFullyQualifiedClassName(string $filePath): ?string
     {
-        // Tokenize once for both lookups; any file declaring a class mentions "class".
-        return self::fullyQualifiedClassName(self::tokenizeIfMentions(self::readFile($filePath), 'class'));
+        // Any file declaring a class mentions "class".
+        return self::fullyQualifiedClassName(self::piecesOfFile($filePath, 'class'));
     }
 
     /**
@@ -111,7 +118,7 @@ class FileParser
      */
     public static function extractFullyQualifiedClassNameFromSource(string $code): ?string
     {
-        return self::fullyQualifiedClassName(self::tokenizeSource($code, 'class'));
+        return self::fullyQualifiedClassName(self::piecesOfSource($code, 'class'));
     }
 
     /**
@@ -203,7 +210,7 @@ class FileParser
      */
     public static function extractClassLikes(string $filePath): array
     {
-        return self::classLikes(self::tokenizeIfMentions(self::readFile($filePath), 'class', 'interface', 'trait', 'enum'));
+        return self::classLikes(self::piecesOfFile($filePath, 'class', 'interface', 'trait', 'enum'));
     }
 
     /**
@@ -214,40 +221,39 @@ class FileParser
      */
     public static function extractClassLikesFromSource(string $code): array
     {
-        return self::classLikes(self::tokenizeSource($code, 'class', 'interface', 'trait', 'enum'));
+        return self::classLikes(self::piecesOfSource($code, 'class', 'interface', 'trait', 'enum'));
     }
 
     /**
      * Name of the first `class` declaration.
      *
-     * @param  array<int, \PhpToken>  $tokens
+     * @param  iterable<list<\PhpToken>>  $pieces
      */
-    private static function className(array $tokens): ?string
+    private static function className(iterable $pieces): ?string
     {
-        $name = self::findClassNameIndex($tokens);
+        foreach (self::declarations($pieces) as $declaration) {
+            if ($declaration['kind'] === 'class') {
+                return $declaration['name'];
+            }
+        }
 
-        return $name === null ? null : $tokens[$name]->text;
+        return null;
     }
 
     /**
      * Name of the first `class` declaration, qualified with its enclosing namespace.
      *
-     * @param  array<int, \PhpToken>  $tokens
+     * @param  iterable<list<\PhpToken>>  $pieces
      */
-    private static function fullyQualifiedClassName(array $tokens): ?string
+    private static function fullyQualifiedClassName(iterable $pieces): ?string
     {
-        $name = self::findClassNameIndex($tokens);
-        if ($name === null) {
-            return null;
+        foreach (self::declarations($pieces) as $declaration) {
+            if ($declaration['kind'] === 'class') {
+                return self::qualified($declaration);
+            }
         }
 
-        $className = $tokens[$name]->text;
-        $namespace = self::enclosingNamespace($tokens, $name);
-        if ($namespace === null) {
-            return $className;
-        }
-
-        return "{$namespace}\\{$className}";
+        return null;
     }
 
     /**
@@ -490,71 +496,71 @@ class FileParser
     /**
      * Every named class-like declaration, qualified with its enclosing namespace.
      *
-     * @param  array<int, \PhpToken>  $tokens
+     * @param  iterable<list<\PhpToken>>  $pieces
      * @return list<array{name: string, kind: 'class'|'interface'|'trait'|'enum'}>
      */
-    private static function classLikes(array $tokens): array
+    private static function classLikes(iterable $pieces): array
     {
         $found = [];
-        $namespace = null;
 
-        foreach ($tokens as $i => $token) {
-            // The nearest namespace statement so far, as enclosingNamespace() reads it.
-            if ($token->id === T_NAMESPACE && self::startsStatement($tokens, $i)) {
-                $namespace = self::declaredNamespace($tokens, $i);
-
-                continue;
-            }
-
-            $kind = match ($token->id) {
-                T_CLASS => 'class',
-                T_INTERFACE => 'interface',
-                T_TRAIT => 'trait',
-                T_ENUM => 'enum',
-                default => null,
-            };
-
-            $name = $kind === null ? null : self::declaredName($tokens, $i);
-            if ($kind === null || $name === null) {
-                continue;
-            }
-
-            $found[] = [
-                'name' => $namespace === null ? $tokens[$name]->text : "{$namespace}\\{$tokens[$name]->text}",
-                'kind' => $kind,
-            ];
+        foreach (self::declarations($pieces) as $declaration) {
+            $found[] = ['name' => self::qualified($declaration), 'kind' => $declaration['kind']];
         }
 
         return $found;
     }
 
     /**
-     * The first named namespace declaration.
+     * Every named class-like declaration in source order, each found as it is asked for, with
+     * the name declared by the nearest namespace declaration before it: null when there is none
+     * or it opens a global `namespace { ... }` block.
      *
-     * @param  array<int, \PhpToken>  $tokens
+     * @param  iterable<list<\PhpToken>>  $pieces
+     * @return \Generator<int, array{name: string, kind: 'class'|'interface'|'trait'|'enum', namespace: ?string}, void, void>
      */
-    private static function findNamespace(array $tokens): ?string
+    private static function declarations(iterable $pieces): \Generator
     {
-        foreach ($tokens as $i => $token) {
-            if ($token->id === T_NAMESPACE && self::startsStatement($tokens, $i) && ($name = self::declaredNamespace($tokens, $i)) !== null) {
-                return $name;
+        $namespace = null;
+
+        foreach ($pieces as $tokens) {
+            foreach ($tokens as $i => $token) {
+                if (! isset(self::DECLARATION_KEYWORDS[$token->id])) {
+                    continue;
+                }
+
+                $kind = self::DECLARATION_KEYWORDS[$token->id];
+
+                if ($kind === 'namespace') {
+                    if (self::startsStatement($tokens, $i)) {
+                        $namespace = self::declaredNamespace($tokens, $i);
+                    }
+                } elseif (($name = self::declaredName($tokens, $i)) !== null) {
+                    yield ['name' => $name, 'kind' => $kind, 'namespace' => $namespace];
+                }
             }
         }
-
-        return null;
     }
 
     /**
-     * The name declared by the nearest namespace declaration before position $i, or null when
-     * there is none or it opens a global `namespace { ... }` block.
-     *
-     * @param  array<int, \PhpToken>  $tokens
+     * @param  array{name: string, namespace: ?string, ...}  $declaration
      */
-    private static function enclosingNamespace(array $tokens, int $i): ?string
+    private static function qualified(array $declaration): string
     {
-        for ($j = $i - 1; $j >= 0; $j--) {
-            if ($tokens[$j]->id === T_NAMESPACE && self::startsStatement($tokens, $j)) {
-                return self::declaredNamespace($tokens, $j);
+        return $declaration['namespace'] === null ? $declaration['name'] : "{$declaration['namespace']}\\{$declaration['name']}";
+    }
+
+    /**
+     * The first named namespace declaration.
+     *
+     * @param  iterable<list<\PhpToken>>  $pieces
+     */
+    private static function findNamespace(iterable $pieces): ?string
+    {
+        foreach ($pieces as $tokens) {
+            foreach ($tokens as $i => $token) {
+                if ($token->id === T_NAMESPACE && self::startsStatement($tokens, $i) && ($name = self::declaredNamespace($tokens, $i)) !== null) {
+                    return $name;
+                }
             }
         }
 
@@ -644,30 +650,14 @@ class FileParser
     }
 
     /**
-     * Index of the name token of the first `class` declaration.
-     *
-     * @param  array<int, \PhpToken>  $tokens
-     */
-    private static function findClassNameIndex(array $tokens): ?int
-    {
-        foreach ($tokens as $i => $token) {
-            if ($token->id === T_CLASS && ($name = self::declaredName($tokens, $i)) !== null) {
-                return $name;
-            }
-        }
-
-        return null;
-    }
-
-    /**
-     * Index of the name declared by the class-like keyword at position $i, or null when it
+     * The name declared by the class-like keyword at position $i, or null when it
      * declares none: `Foo::class`, an anonymous class (`new class {`, `new class(...)`,
      * `new class extends ...`), `namespace Class;`, or `enum` lexed as a keyword but used as
      * a name, which is never followed by a T_STRING name.
      *
      * @param  array<int, \PhpToken>  $tokens
      */
-    private static function declaredName(array $tokens, int $i): ?int
+    private static function declaredName(array $tokens, int $i): ?string
     {
         $prev = self::adjacentIndex($tokens, $i, -1);
         if ($prev !== null && $tokens[$prev]->is(T_DOUBLE_COLON)) {
@@ -676,33 +666,108 @@ class FileParser
 
         $next = self::adjacentIndex($tokens, $i, 1);
 
-        return $next !== null && $tokens[$next]->is(T_STRING) ? $next : null;
+        return $next !== null && $tokens[$next]->is(T_STRING) ? $tokens[$next]->text : null;
     }
 
     /**
-     * Tokenize PHP source, or return no tokens when it is missing or mentions none of the
-     * keywords. The case-insensitive pre-check skips the tokenizer, which costs far more
-     * memory and time than a string search, for files that cannot match.
+     * The tokens of a file for the extractors that find declarations, a piece at a time
+     * (TokenPieces) so that a multi-megabyte classmap fits in memory_limit=128M (#314). None
+     * when the file cannot be read or mentions none of the keywords.
      *
-     * The extractors look back and ahead in the tokens, so unlike the strippers (TokenPieces,
-     * #292) they hold all of them, about 160 bytes each: 135 MB for an 8.5 MB
-     * autoload_static.php that does mention a keyword.
+     * Each piece is led by the last token of the piece before it, and every check of a keyword
+     * can then be made within its piece. That token is a `,` or `;`, and nothing further back
+     * matters: a keyword or label starts a statement after a `;` and does not after a `,`.
+     * Nothing further on does either: both end what a `class` or `namespace` before them
+     * could declare.
      *
-     * @return array<int, \PhpToken>
+     * @return iterable<list<\PhpToken>>
      */
-    private static function tokenizeIfMentions(?string $content, string ...$keywords): array
+    private static function piecesOfFile(string $filePath, string ...$keywords): iterable
     {
-        if ($content === null) {
+        $content = self::readFile($filePath);
+
+        return $content !== null && self::mentions($content, ...$keywords) ? self::ledByThePieceBefore(TokenPieces::of($content)) : [];
+    }
+
+    /**
+     * piecesOfFile() for source passed to a *FromSource() extractor, which is read as a
+     * fragment when tokenizeSource() would. The first piece tells: there is no cut outside of
+     * code, so it runs to the first open tag and past it, if there is any.
+     *
+     * @return iterable<list<\PhpToken>>
+     */
+    private static function piecesOfSource(string $code, string ...$keywords): iterable
+    {
+        if (! self::mentions($code, ...$keywords)) {
             return [];
         }
 
+        $pieces = TokenPieces::of($code);
+
+        return self::ledByThePieceBefore(self::hasOpenTag($pieces->current()) ? $pieces : TokenPieces::of('<?php '.$code));
+    }
+
+    /**
+     * @param  \Generator<int, list<\PhpToken>, void, void>  $pieces
+     * @return \Generator<int, list<\PhpToken>, void, void>
+     */
+    private static function ledByThePieceBefore(\Generator $pieces): \Generator
+    {
+        $last = null;
+
+        foreach ($pieces as $tokens) {
+            if ($last !== null) {
+                array_unshift($tokens, $last);
+            }
+            $last = $tokens[count($tokens) - 1] ?? null;
+
+            yield $tokens;
+        }
+    }
+
+    /**
+     * Whether $content mentions any of the keywords, in any case. The extractors ask before
+     * they tokenize, which costs far more memory and time than a string search, as a file that
+     * mentions none cannot match.
+     */
+    private static function mentions(string $content, string ...$keywords): bool
+    {
         foreach ($keywords as $keyword) {
             if (stripos($content, $keyword) !== false) {
-                return @\PhpToken::tokenize($content);
+                return true;
             }
         }
 
-        return [];
+        return false;
+    }
+
+    /**
+     * @param  array<int, \PhpToken>  $tokens
+     */
+    private static function hasOpenTag(array $tokens): bool
+    {
+        foreach ($tokens as $token) {
+            if ($token->is([T_OPEN_TAG, T_OPEN_TAG_WITH_ECHO])) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Tokenize PHP source, or return no tokens when it is missing or does not mention the
+     * keyword.
+     *
+     * The extractors of `use` statements walk ahead through whole statements, so unlike those
+     * of declarations (piecesOfFile()) they hold all the tokens, about 160 bytes each: 135 MB
+     * for an 8.5 MB autoload_static.php that does mention `use`.
+     *
+     * @return array<int, \PhpToken>
+     */
+    private static function tokenizeIfMentions(?string $content, string $keyword): array
+    {
+        return $content !== null && self::mentions($content, $keyword) ? @\PhpToken::tokenize($content) : [];
     }
 
     /**
@@ -723,16 +788,11 @@ class FileParser
      *
      * @return array<int, \PhpToken>
      */
-    private static function tokenizeSource(string $code, string ...$keywords): array
+    private static function tokenizeSource(string $code, string $keyword): array
     {
-        $tokens = self::tokenizeIfMentions($code, ...$keywords);
-        foreach ($tokens as $token) {
-            if ($token->is([T_OPEN_TAG, T_OPEN_TAG_WITH_ECHO])) {
-                return $tokens;
-            }
-        }
+        $tokens = self::tokenizeIfMentions($code, $keyword);
 
-        return $tokens === [] ? [] : @\PhpToken::tokenize('<?php '.$code);
+        return $tokens === [] || self::hasOpenTag($tokens) ? $tokens : @\PhpToken::tokenize('<?php '.$code);
     }
 
     /**
