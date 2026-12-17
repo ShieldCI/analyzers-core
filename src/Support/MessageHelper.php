@@ -109,10 +109,11 @@ class MessageHelper
 
     /**
      * The start of a quoted value right before a Bearer token, under a quoted key
-     * ({"msg":", {\\"Authorization\\":\\"), at the end of what precedes the token: the key
-     * and the quote, plain or JSON-escaped, that opens the value (see redactBearerToken()).
+     * ({"msg":", {'msg':', {\\"Authorization\\":\\"), at the end of what precedes the token:
+     * the key and the quote, double or single, plain or JSON-escaped, that opens the value.
+     * The key and the value have the same kind of quote (see redactBearerToken()).
      */
-    private const NON_SECRET_STRING_START = '/(?:\A|[{,\[\s])(?<q>\\\\?+")(?<key>[\w.-]++)\k<q>[ \t]*+:[ \t]*+(?<quote>\k<q>)\z/';
+    private const NON_SECRET_STRING_START = '/(?:\A|[{,\[\s])(?<q>\\\\?+["\'])(?<key>[\w.-]++)\k<q>[ \t]*+:[ \t]*+(?<quote>\k<q>)\z/';
 
     /** Literal values the floor does not scrub (compared case-insensitively). */
     private const FLOOR_KEEP_WORDS = ['null', 'true', 'false', 'none', 'undefined'];
@@ -258,6 +259,21 @@ class MessageHelper
     private const DOUBLE_QUOTED_TEXT = '(?:[^"\\\\\r\n\x1B]++|'.self::QUOTED_STRING_SEQUENCE.'|\x1B|\\\\.)*+';
 
     private const SINGLE_QUOTED_TEXT = '(?:[^\'\\\\\r\n\x1B]++|'.self::QUOTED_STRING_SEQUENCE.'|\x1B|\\\\.)*+';
+
+    /**
+     * Call arguments that hold no bare word, long number or operator next to their quoted
+     * strings: a comma-separated list, also in nested ( ) or [ ], of complete quoted
+     * strings, variables and property reads ($y, $this->id, $a?->b), null, true, false and
+     * numbers of up to three digits (a longer one may be a PIN).
+     */
+    private const PLAIN_ARGUMENTS = '/\A(?:[ \t(\[]*+(?:'.self::DOUBLE_QUOTED.'|'.self::SINGLE_QUOTED.'|\$[a-z_]\w*+(?:\??+->[a-z_]\w*+)*+'
+        .'|(?:null|true|false|\d{1,3}+)(?![\w.]))?+[ \t)\]]*+(?:,|\z))*+\z/i';
+
+    /**
+     * A complete quoted string, plain or JSON-escaped, with no backslash or ESC in it, at
+     * the start of a kept message's value (see keptMessage()).
+     */
+    private const KEPT_STRING = '/\G(?:(["\'])(?:(?!\1)[^\\\\\r\n\x1B])*+\1|\\\\(["\'])[^\\\\\r\n\x1B]*+\\\\\2)/';
 
     /** A string sequence (OSC, DCS, SOS, PM, APC) up to its BEL or ST, as ESCAPE_SEQUENCE reads one. */
     private const QUOTED_STRING_SEQUENCE = '\x1B[\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\)';
@@ -462,6 +478,9 @@ class MessageHelper
 
     /** The outcome words that count only in a phrase of two words or more ("Wrong password", "Token not found"). */
     private const PHRASE_OUTCOME = '/\b(?:wrong|not[ \t]++found)\b/i';
+
+    /** The verbs of STATUS_PHRASE_WORD, which make a phrase a sentence ("The password has expired."); see isPhraseValue(). */
+    private const PHRASE_VERB = '/\b(?:is|has|been)\b/i';
 
     /**
      * Where an unquoted message or constant ends when it is the last thing in the quoted
@@ -909,16 +928,16 @@ class MessageHelper
     /**
      * A Bearer token found at $offset of $message ($whole, the scheme and the token)
      * redacted. A quote, or a JSON-escaped one, in the token that closes the string
-     * around it (AFTER_CLOSING_QUOTE: {"msg":"Bearer abc"}) is kept with what follows it,
-     * which holds only quotes, braces and backslashes; the token before it is redacted.
-     * Only with evidence that the string is no secret's value: the token opens the
-     * value of a quoted key that names no secret ({"msg":"Bearer abc"},
-     * {\"Authorization\":\"Bearer abc\"}), closed by the same kind of quote, and no
-     * key of a secret comes before it in the message ($beforeKeys), which a value
-     * nested under one ({"password":{"v":"Bearer ab"]cd"}}) would need. Anywhere else
-     * the whole token is redacted, as the previous release did, and the rule of a key
-     * around it redacts the rest. Only the first quote of the string's kind is looked
-     * at, over a bounded stretch, so a long run of them stays linear.
+     * around it (AFTER_CLOSING_QUOTE: {"msg":"Bearer abc"}) is kept with what follows it
+     * in the token; the token before it is redacted.
+     * Only with evidence that the string is no secret's value: the token opens the value
+     * of a quoted key that names no secret ({"msg":"Bearer abc"}, {'msg':'Bearer abc'},
+     * {\"Authorization\":\"Bearer abc\"}), closed by the same kind of quote, and no key of
+     * a secret comes before it in the message ($beforeKeys), which a value nested under
+     * one ({"password":{"v":"Bearer ab"]cd"}}) would need. Anywhere else the whole token
+     * is redacted, as the previous release did, and the rule of a key around it redacts
+     * the rest. Only the first quote of the string's kind is looked at, over a bounded
+     * stretch, so a long run of them stays linear.
      */
     private static function redactBearerToken(string $message, string $whole, int $offset, string $scheme, bool $beforeKeys): string
     {
@@ -931,8 +950,13 @@ class MessageHelper
         // Inside such a string the first quote of its kind closes it: one in the text is escaped.
         $at = strpos($whole, $start['quote'] ?? '"', $tokenStart);
 
-        if ($opened && $at !== false && $at > $tokenStart && preg_match($closing, $message, $unused, 0, $offset + $at) === 1) {
-            return $scheme.' ***'.substr($whole, $at);
+        // A single quote is kept only when nothing but quotes, braces and backslashes follows
+        // it in the token, which may hold an escape sequence with a quote in it.
+        $tail = $at === false ? '' : substr($whole, $at);
+        $closes = ! str_ends_with($start['quote'] ?? '"', "'") || strspn($tail, '"\'}\\') === strlen($tail);
+
+        if ($opened && $closes && $at > $tokenStart && preg_match($closing, $message, $unused, 0, $offset + $at) === 1) {
+            return $scheme.' ***'.$tail;
         }
 
         return $scheme.' ***';
@@ -1221,7 +1245,9 @@ class MessageHelper
      * - in the colon form only, a variable or $this property whose name starts lower-case
      *   and is the key itself, in camelCase or snake_case ("api_key: $this->apiKey",
      *   "Foo::make(api_key: $apiKey)"), so "password = $uperSecret", "token=$Token" and
-     *   "api_key: $uperApiKey" are still scrubbed.
+     *   "api_key: $uperApiKey" are still scrubbed;
+     * - in the colon form only, the first word of a quoted outcome phrase that the keyed
+     *   rule keeps (api_key: "Invalid API key", isPhraseValue()).
      * $before is the matched text in front of the value: the key and its separator.
      */
     private static function isKeptFloorValue(string $message, string $before, string $value, int $at): bool
@@ -1240,8 +1266,15 @@ class MessageHelper
             return true;
         }
 
-        return preg_match('/:[ \t]*+\z/', $before) === 1 && preg_match(self::FLOOR_CODE_VARIABLE, $message, $variable, 0, $at) === 1
-            && $variable[0] === $value && strcasecmp(str_replace(['_', '-', '.'], '', $variable['name']), str_replace(['_', '-', '.'], '', rtrim($before, " \t:"))) === 0;
+        if (preg_match('/:[ \t]*+\z/', $before) !== 1) {
+            return false;
+        }
+
+        $key = rtrim($before, " \t:");
+
+        return self::isPhraseValue($message, $at, $key, '', true)
+            || (preg_match(self::FLOOR_CODE_VARIABLE, $message, $variable, 0, $at) === 1 && $variable[0] === $value
+                && strcasecmp(str_replace(['_', '-', '.'], '', $variable['name']), str_replace(['_', '-', '.'], '', $key)) === 0);
     }
 
     /**
@@ -1621,8 +1654,9 @@ class MessageHelper
     /**
      * Redact the value that starts at $offset, after a secret key's separator.
      *
-     * Returns [length consumed, replacement], null when the value is not a secret
-     * (a literal, a rule, a config lookup, prose), or false when a pattern failed.
+     * Returns [length consumed, replacement] (the same text for a kept message, see
+     * keptMessage()), null when the value is not a secret (a literal, a rule, a config
+     * lookup, prose), or false when a pattern failed.
      * The guards for an empty value and for prose read $view, the message as
      * guardView() gives it, at $viewOffset, so an escape sequence in a sentence does
      * not make it a value; the value itself is matched in the message.
@@ -1664,13 +1698,16 @@ class MessageHelper
 
         // A message under a quoted or bracketed key ({"token":"CSRF token mismatch."}).
         if ($close !== '' && ! str_contains(str_replace('=>', '', $sep), '=') && self::isMessageValue($view, $viewOffset, $key, $enclosing)) {
-            return null;
+            return self::keptMessage($message, $offset);
         }
 
-        // After an unquoted key and ':' only Laravel's stock texts are one, in quotes: a
-        // sentence there may state the secret (password: "The password is sunshine.").
-        if ($close === '' && ! str_contains($sep, '=') && self::isStockMessage($view, $viewOffset, $key, '')) {
-            return null;
+        // After an unquoted key and ':' only Laravel's stock texts and a quoted outcome phrase
+        // (password: "Wrong password") are one: a sentence there may state the secret
+        // (password: "The password is sunshine."). The phrase is read in the message, as the
+        // floor reads it (isKeptFloorValue()), so one with an escape sequence is redacted.
+        if ($close === '' && ! str_contains($sep, '=')
+            && (self::isStockMessage($view, $viewOffset, $key, '') || self::isPhraseValue($message, $offset, $key, '', true))) {
+            return self::keptMessage($message, $offset);
         }
 
         // Colour codes before the value ("DB_PASSWORD=\e[39m\e[37;41mx", VarDumper's
@@ -1681,6 +1718,20 @@ class MessageHelper
         $redaction = self::redactValueAt($message, $offset + $skip, $open, $key, $close, $sep, $start, $sequences, $view, $viewAt, $enclosing);
 
         return is_array($redaction) ? [$skip + $redaction[0], substr($message, $offset, $skip).$redaction[1]] : $redaction;
+    }
+
+    /**
+     * The result of redactKeyedValue() for a kept message at $offset: a complete quoted
+     * string (KEPT_STRING) is consumed unchanged, so its last word and closing quote are not
+     * read as a key (password: "Wrong password": login failed). Null, so that the scan goes
+     * on inside the value, for any other, also one with an escape sequence: the guards read
+     * the message without it, so its closing quote may not be the one found here.
+     *
+     * @return array{int, string}|null
+     */
+    private static function keptMessage(string $message, int $offset): ?array
+    {
+        return preg_match(self::KEPT_STRING, $message, $string, 0, $offset) === 1 ? [strlen($string[0]), $string[0]] : null;
     }
 
     /**
@@ -2056,8 +2107,23 @@ class MessageHelper
         // redacted, as in the previous release ("string(25) \"The password is sunshine.\"").
         $offset += preg_match(self::DUMP_STRING_PREFIX, $view, $prefix, 0, $offset) === 1 ? strlen($prefix[0]) : 0;
 
-        return preg_match(self::QUOTED_PHRASE, $view, $phrase, 0, $offset) === 1 && self::endsWith($phrase, $enclosing)
-            && self::isStatusPhrase(($phrase[2] ?? '') !== '' ? $phrase[2] : $phrase[3] ?? '', $key, ($phrase['enclosing'] ?? '') === '');
+        return self::isPhraseValue($view, $offset, $key, $enclosing);
+    }
+
+    /**
+     * Whether the value at $offset of $text is a short outcome phrase (QUOTED_PHRASE,
+     * isStatusPhrase()). After an unquoted key and ':' ($colonForm) only a quoted one of two
+     * words or more without a PHRASE_VERB: a single word (token: "Expired") and a phrase
+     * with is, has or been (password: "The password has expired.") are redacted there.
+     */
+    private static function isPhraseValue(string $text, int $offset, string $key, string $enclosing, bool $colonForm = false): bool
+    {
+        if (preg_match(self::QUOTED_PHRASE, $text, $phrase, 0, $offset) !== 1 || ! self::endsWith($phrase, $enclosing)
+            || ($colonForm && (($phrase[1] ?? '') === '' || preg_match(self::PHRASE_VERB, $phrase[0]) !== 0))) {
+            return false;
+        }
+
+        return self::isStatusPhrase(($phrase[2] ?? '') !== '' ? $phrase[2] : $phrase[3] ?? '', $key, ! $colonForm && ($phrase['enclosing'] ?? '') === '');
     }
 
     /** Whether the value at $offset of $view is one of Laravel's stock password messages (LARAVEL_AUTH_MESSAGE) under a password key. */
@@ -2142,11 +2208,13 @@ class MessageHelper
      * Redact a call's arguments, after its name or its hash algorithm: each quoted
      * string, or, when they hold a key and its separator (['password' => x],
      * secret: x), everything up to the call's closing ')', since a key's value there may
-     * be bare. A failed search counts as a key.
+     * be bare. Arguments that are only strings, variables and literals (PLAIN_ARGUMENTS)
+     * hold no bare word, so a key in one of their strings ('token: x') does not count. A
+     * failed search counts as a key.
      */
     private static function redactCallArguments(string $arguments): string
     {
-        if (preg_match(self::KEY_CANDIDATE, $arguments) === 0) {
+        if (preg_match(self::KEY_CANDIDATE, $arguments) === 0 || preg_match(self::PLAIN_ARGUMENTS, $arguments) === 1) {
             return self::redactQuotedStrings($arguments);
         }
 
