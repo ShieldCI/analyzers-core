@@ -305,6 +305,21 @@ class ConfigFileHelper
      * the key, the named item's own line, or failing both the parent's line there. The whole
      * file is read only when the returned array does not hold the parent.
      *
+     * The search follows brackets, whatever the indentation: the item has to be a key of the
+     * parent's own array, and the nested key one of the item's, not of an array that is itself
+     * an element of either. An array passed to a call, picked by a ternary or spread with
+     * `...` counts as the value's own (`array_merge(['driver' => ...], $x)`). An item whose
+     * value is no array (`'redis' => $redis,`) answers its own line.
+     *
+     * When the parent key is written more than once, only the copies inside the fewest
+     * brackets count, so `'legacy' => ['stores' => ...]` never answers for `'stores'`. Among
+     * those, and among copies of the item in one parent, the first that leads to the nested
+     * key answers, then the first copy of the item, then the first of the parent.
+     *
+     * A file that does not parse is read as plain text: the search starts at the first copy of
+     * the parent, the item has to be written `'redis' => [`, its first sub-array ends it, and
+     * a top-level key (one at column 4 or less) ends the parent.
+     *
      * Answers 1 both when the file cannot be read and when the parent key is absent.
      * Use locateNestedConfigKey() when those two need telling apart.
      *
@@ -337,30 +352,170 @@ class ConfigFileHelper
             return null;
         }
 
-        [$lines, $range] = $read;
+        [$lines, $range, $parsed] = $read;
+
+        if ($parsed) {
+            return self::inRangeFirst($range, static fn (?array $within): ?int => self::walkForNestedKey($lines, $parentKey, $nestedKey, $nestedValue, $within));
+        }
 
         // Fallback: the parent key's own line.
-        return self::inRangeFirst(
-            $range,
-            static fn (?array $within): ?int => self::scanForNestedKey($lines, $parentKey, $nestedKey, $nestedValue, $within)
-                ?? self::scanForKey($lines, $parentKey, null, $within, false)
-        );
+        return self::scanForNestedKey($lines, $parentKey, $nestedKey, $nestedValue)
+            ?? self::scanForKey($lines, $parentKey, null, null, false);
     }
 
     /**
-     * The findNestedKeyLine() text scan over the lines from $within's first to its last, or
-     * over the whole file when $within is null. Null when the named item was not found.
+     * The findNestedKeyLine() search of a file that parsed, over the lines from $within's
+     * first to its last, or over the whole file when $within is null. Null when they do not
+     * hold the parent.
      *
      * @param  array<int, array{string, string, string}>  $lines
      * @param  array{int, int}|null  $within
      */
-    private static function scanForNestedKey(array $lines, string $parentKey, string $nestedKey, string $nestedValue, ?array $within): ?int
+    private static function walkForNestedKey(array $lines, string $parentKey, string $nestedKey, string $nestedValue, ?array $within): ?int
+    {
+        $lines = self::linesWithin($lines, $within);
+        $text = implode("\n", array_column($lines, 1));
+        $code = self::shortArrays(implode("\n", array_column($lines, 2)));
+        $parents = self::shallowest($code, self::keyOffsets($text, $parentKey));
+
+        if ($parents === []) {
+            return null;
+        }
+
+        $items = self::keyOffsets($text, $nestedValue);
+        $keys = self::keyOffsets($text, $nestedKey);
+        $lineAt = static fn (int $offset): int => (int) array_key_first($lines) + substr_count($text, "\n", 0, $offset) + 1;
+        $firstItem = null;
+
+        foreach (array_keys($parents) as $parentValue) {
+            foreach (self::directKeys($code, $parentValue, $items) as $itemValue => $itemOffset) {
+                foreach (self::directKeys($code, $itemValue, $keys) as $keyOffset) {
+                    return $lineAt($keyOffset);
+                }
+
+                $firstItem ??= $itemOffset;
+            }
+        }
+
+        return $lineAt($firstItem ?? reset($parents));
+    }
+
+    /**
+     * The offset of every $key in $text, by the offset just after its arrow, where its value
+     * starts.
+     *
+     * @return array<int, int>
+     */
+    private static function keyOffsets(string $text, string $key): array
+    {
+        preg_match_all(self::keyPattern($key), $text, $matches, PREG_OFFSET_CAPTURE);
+        $offsets = [];
+
+        foreach ($matches[0] as [$match, $offset]) {
+            $offsets[$offset + strlen($match)] = $offset;
+        }
+
+        return $offsets;
+    }
+
+    /**
+     * $code with the `(` of each `array(` turned into a `[`, the length kept. A method named
+     * array (`$config->array(...)`) is a call and stays as it is.
+     */
+    private static function shortArrays(string $code): string
+    {
+        return preg_replace('/(?:->|::)\s*+array\b(*SKIP)(*FAIL)|(?<![\w\\\\$\x80-\xff])(array\s*+)\(/i', '$1[', $code) ?? $code;
+    }
+
+    /**
+     * Those of $keys (see keyOffsets()) that are inside the fewest brackets.
+     *
+     * @param  array<int, int>  $keys
+     * @return array<int, int>
+     */
+    private static function shallowest(string $code, array $keys): array
+    {
+        $byDepth = [];
+        $depth = 0;
+        $from = 0;
+
+        foreach ($keys as $value => $offset) {
+            [$depth] = self::countBrackets(substr($code, $from, $value - $from), $depth, false);
+            $byDepth[$depth][$value] = $offset;
+            $from = $value;
+        }
+
+        return $byDepth === [] ? [] : $byDepth[min(array_keys($byDepth))];
+    }
+
+    /**
+     * Those of $keys (see keyOffsets()) that are direct keys of the value starting at $from.
+     *
+     * A direct key is one of an array the value is made of: the array itself, or one in a
+     * call, ternary, closure or match arm (`array_merge([...], $x)`). What an element of such
+     * an array holds is not the value's own, unless the element is spread (`...[...]`).
+     *
+     * $code is shortArrays()'s, with every string blanked, so each bracket and comma in it is
+     * code and each array opens with a `[`.
+     *
+     * @param  array<int, int>  $keys
+     * @return \Generator<int, int>
+     */
+    private static function directKeys(string $code, int $from, array $keys): \Generator
+    {
+        // For each open bracket, whether the current element of its array is spread, or null
+        // when it is no array's. $hidden counts the brackets open in an element that is not.
+        $open = [];
+        $hidden = 0;
+        $length = strlen($code);
+
+        for ($i = $from + strcspn($code, '[](){},=', $from); $i < $length; $i += 1 + strcspn($code, '[](){},=', $i + 1)) {
+            $char = $code[$i];
+            $spread = $open === [] ? null : $open[count($open) - 1];
+
+            if ($char === '[' || $char === '(' || $char === '{') {
+                if ($hidden > 0 || $spread === false) {
+                    $hidden++;
+                } else {
+                    $open[] = $char === '[' ? self::isSpread($code, $i + 1) : null;
+                }
+            } elseif ($hidden > 0) {
+                $hidden -= str_contains('])}', $char) ? 1 : 0;
+            } elseif ($char === '=') {
+                if ($spread !== null && isset($keys[$i + 2])) {
+                    yield $i + 2 => $keys[$i + 2];
+                }
+            } elseif ($open === []) {
+                break;
+            } elseif ($char !== ',') {
+                array_pop($open);
+            } elseif ($spread !== null) {
+                $open[count($open) - 1] = self::isSpread($code, $i + 1);
+            }
+        }
+    }
+
+    /**
+     * Whether the array element starting at $offset is spread.
+     */
+    private static function isSpread(string $code, int $offset): bool
+    {
+        return substr_compare($code, '...', $offset + strspn($code, " \t\r\n", $offset), 3) === 0;
+    }
+
+    /**
+     * The findNestedKeyLine() text scan of a file that did not parse. Null when the named item
+     * was not found.
+     *
+     * @param  array<int, array{string, string, string}>  $lines
+     */
+    private static function scanForNestedKey(array $lines, string $parentKey, string $nestedKey, string $nestedValue): ?int
     {
         $inParentArray = false;
         $inNestedArray = false;
         $nestedArrayStartLine = 1; // Default to line 1 (never 0, as line numbers are 1-indexed)
 
-        foreach (self::linesWithin($lines, $within) as $lineNumber => [$line, $lineWithoutComments]) {
+        foreach ($lines as $lineNumber => [$line, $lineWithoutComments]) {
             // Detect when we enter the parent array
             if (! $inParentArray) {
                 $inParentArray = preg_match(self::keyPattern($parentKey), $lineWithoutComments) === 1;
@@ -474,9 +629,10 @@ class ConfigFileHelper
      * it, or null when it returns none. A file that does not parse keeps its strings -- an
      * unbalanced quote would otherwise blank every key after it -- and has no range.
      *
-     * When no line holds $key as a key even with the strings kept, blanking can only take
-     * matches away, so the file is not parsed: the lookup is answered from the lines as
-     * they are, with no range.
+     * When the text does not hold $key as a key even with the strings kept, blanking can only
+     * take matches away, so the file is not parsed: the lookup is answered from the lines as
+     * they are, with no range. The whole text is matched, not each line, because an arrow may
+     * be on the line after its key.
      *
      * @return array{array<int, array{string, string, string}>, array{int, int}|null, bool}|null
      */
@@ -499,7 +655,7 @@ class ConfigFileHelper
             return $lastRead['read'];
         }
 
-        if (preg_grep(self::keyPattern($key), array_column($lastRead['lines'], 1)) === []) {
+        if (preg_match(self::keyPattern($key), $lastRead['stripped']) === 0) {
             return [$lastRead['lines'], null, false];
         }
 
