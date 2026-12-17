@@ -3478,6 +3478,13 @@ class AbstractFileAnalyzerTest extends TestCase
             ['c:\\', 'C:\\', '', null],
             ['d:\\proj\\app', 'C:\\proj', null, null],
             ['c:\\PROJ\\app', 'C:\\proj', null, null],
+            ['\\\\?\\c:\\app', '\\\\?\\C:\\', 'app', null],
+            ['\\\\?\\c:\\proj\\app', '\\\\?\\C:\\proj', 'app', null],
+            ['//?/c:/app', '\\\\?\\C:\\', 'app', null],
+            ['\\\\.\\c:\\app', '\\\\.\\C:\\', 'app', null],
+            ['//?/c:/app', '///?/c:/', 'app', 'app'],
+            ['\\\\?\\d:\\app', '\\\\?\\C:\\', null, null],
+            ['\\\\?\\c:\\PROJ\\app', '\\\\?\\C:\\proj', null, null],
         ];
 
         foreach ($cases as [$path, $base, $windows, $posix]) {
@@ -4250,6 +4257,20 @@ class AbstractFileAnalyzerTest extends TestCase
             ['\\', true, '\\'],
             ['C:\\', true, 'C:\\'],
             ['C:/', true, 'C:/'],
+            // An extended-length or device prefix names a root the same way.
+            ['\\\\?\\C:\\', true, '\\\\?\\C:\\'],
+            ['\\\\?\\c:\\\\', true, '\\\\?\\c:\\'],
+            ['//?/C:/', true, '//?/C:/'],
+            ['\\\\.\\C:\\', true, '\\\\.\\C:\\'],
+            ['\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}\\', true, '\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}\\'],
+            ['\\\\?\\C:\\proj\\', true, '\\\\?\\C:\\proj'],
+            ['\\\\?\\C:', true, '\\\\?\\C:'],
+            ['\\\\server\\share\\', true, '\\\\server\\share'],
+            ['\\\\?\\UNC\\server\\share\\', true, '\\\\?\\UNC\\server\\share'],
+            ['Volume{b75e2c83-0000-0000-0000-602f00000000}\\', true, 'Volume{b75e2c83-0000-0000-0000-602f00000000}'],
+            ["C:\n\\", true, "C:\n"],
+            ['\\\\?\\C:\\', false, '\\\\?\\C:\\'],
+            ['//?/C:/', false, '//?/C:'],
             // A drive root only exists on Windows: on POSIX 'C:' is a name.
             ['C:/', false, 'C:'],
             ['app/C:/', false, 'app/C:'],
@@ -12675,6 +12696,12 @@ class AbstractFileAnalyzerTest extends TestCase
             'drive root, doubled separator' => ['C:\\\\', 'C:', 'C:\\'],
             'drive root, mixed separators' => ['C:/\\', 'C:', 'C:/'],
             'lowercase drive root' => ['c:/', 'c:', 'c:/'],
+            'extended-length drive root' => ['\\\\?\\C:\\', '\\\\?\\C:', '\\\\?\\C:\\'],
+            'extended-length drive root, doubled separator' => ['\\\\?\\c:\\\\', '\\\\?\\c:', '\\\\?\\c:\\'],
+            'extended-length drive root, forward slashes' => ['//?/C:/', '//?/C:', '//?/C:/'],
+            'device drive root' => ['\\\\.\\C:\\', '\\\\.\\C:', '\\\\.\\C:\\'],
+            'extended-length drive root, separator doubled after the prefix' => ['//?//C:/', '//?//C:', '//?//C:/'],
+            'volume root' => ['\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}\\', '\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}', '\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}\\'],
         ];
     }
 
@@ -12705,6 +12732,12 @@ class AbstractFileAnalyzerTest extends TestCase
             'trailing slashes' => ['/srv/proj//', '/srv/proj'],
             'trailing backslash' => ['C:\\proj\\', 'C:\\proj'],
             'drive-relative' => ['C:', 'C:'],
+            'extended-length directory' => ['\\\\?\\C:\\proj\\', '\\\\?\\C:\\proj'],
+            'extended-length drive, no separator' => ['\\\\?\\C:', '\\\\?\\C:'],
+            'UNC share' => ['\\\\server\\share\\', '\\\\server\\share'],
+            'extended-length UNC share' => ['\\\\?\\UNC\\server\\share\\', '\\\\?\\UNC\\server\\share'],
+            'volume name with no prefix' => ['Volume{b75e2c83-0000-0000-0000-602f00000000}\\', 'Volume{b75e2c83-0000-0000-0000-602f00000000}'],
+            'drive letter and newline' => ["C:\n\\", "C:\n"],
             'relative' => ['proj/', 'proj'],
             'none' => ['', ''],
         ];
@@ -12716,6 +12749,73 @@ class AbstractFileAnalyzerTest extends TestCase
         $analyzer = (new ConcreteFileAnalyzer())->setBasePath($given);
 
         $this->assertSame($stored, (new \ReflectionProperty($analyzer, 'basePath'))->getValue($analyzer));
+
+        $trimmed = new \ReflectionMethod(AbstractFileAnalyzer::class, 'trimmedBasePath');
+        $this->assertSame($stored, $trimmed->invoke(null, $given, false), 'POSIX');
+        $this->assertSame($stored, $trimmed->invoke(null, $given, true), 'Windows');
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function rootsWithAWindowsPrefix(): array
+    {
+        return [
+            'extended-length drive' => ['\\\\?\\C:', '\\\\?\\C:/'],
+            'extended-length drive, forward slashes' => ['//?/C:', '//?/C:/'],
+            'volume' => ['\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}', '\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}/'],
+        ];
+    }
+
+    #[DataProvider('rootsWithAWindowsPrefix')]
+    public function testAPrefixedRootDirectoryIsReadAsTheRoot(string $dir, string $expected): void
+    {
+        $this->assertSame($expected, (new \ReflectionMethod(AbstractFileAnalyzer::class, 'rootedDirectory'))->invoke(null, $dir));
+    }
+
+    /**
+     * [base, entry, scan root on Windows].
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function scanRootsUnderAWindowsRoot(): array
+    {
+        return [
+            'default entry' => ['C:\\', '', 'C:\\'],
+            'default entry, forward slash' => ['C:/', '', 'C:/'],
+            'dot' => ['C:\\', '.', 'C:\\'],
+            'default entry, extended-length' => ['\\\\?\\C:\\', '', '\\\\?\\C:\\'],
+            'the root itself' => ['C:\\', 'c:\\', 'C:\\'],
+            'the root without its separator' => ['C:\\', 'C:', 'C:\\'],
+            'miscased extended-length entry' => ['\\\\?\\C:\\', '\\\\?\\c:\\app', '\\\\?\\C:/app'],
+            'relative entry' => ['C:\\', 'app', 'C:/app'],
+            'default entry under a directory' => ['C:\\proj', '', 'C:\\proj'],
+        ];
+    }
+
+    #[DataProvider('scanRootsUnderAWindowsRoot')]
+    public function testAScanRootUnderAWindowsRootIsNeverTheBareDrive(string $base, string $entry, string $expected): void
+    {
+        // 'C:' is the current directory on drive C, so the default entry
+        // '' walked that instead of the root.
+        $scanRoot = new \ReflectionMethod(AbstractFileAnalyzer::class, 'scanRoot');
+        $spelling = new \ReflectionMethod(AbstractFileAnalyzer::class, 'onDiskSpelling');
+
+        $this->assertSame($expected, $scanRoot->invoke(null, $base, $entry, true));
+        $this->assertSame($expected, $spelling->invoke(new ConcreteFileAnalyzer(), $base, $expected, true));
+    }
+
+    public function testAnExcludeOfEverythingUnderADriveRootCoversTheRootItself(): void
+    {
+        // The scan root keeps its separator ('C:\'): joined onto it, the
+        // probe's '/' would give 'C:\/', which 'C:/*' does not meet.
+        $analyzer = (new ConcreteFileAnalyzer())->setBasePath('/srv/proj');
+        $covers = new \ReflectionMethod(AbstractFileAnalyzer::class, 'excludesEveryPhpFileIn');
+
+        foreach (['C:\\', 'C:/', 'C:'] as $root) {
+            $this->assertTrue($covers->invoke($analyzer->setExcludePatterns(['C:/*']), $root, true), $root);
+            $this->assertFalse($covers->invoke($analyzer->setExcludePatterns(['D:/*']), $root, true), $root);
+        }
     }
 
     public function testTheRootAsBaseWalksRelativisesAndExcludes(): void

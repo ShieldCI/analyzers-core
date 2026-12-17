@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Support\PathHelper;
 
@@ -485,5 +486,79 @@ class PathHelperTest extends TestCase
         $joined = PathHelper::join('/var/www/project', 'src/File.php');
 
         $this->assertSame('src/File.php', PathHelper::relativeTo($joined, '/var/www/project'));
+    }
+
+    // =========================================================================
+    // join() and a Windows drive or volume root - ShieldCI/analyzers-core#247
+    //
+    // 'C:' is the current directory on drive C, and '\\?\C:' the volume
+    // device: neither is the root the base named.
+    // =========================================================================
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function windowsRoots(): array
+    {
+        return [
+            'drive root' => ['C:\\', 'C:\\'],
+            'drive root, forward slash' => ['C:/', 'C:/'],
+            'lowercase drive root' => ['c:\\', 'c:\\'],
+            'drive root, doubled separator' => ['C:\\\\', 'C:\\'],
+            'drive root, mixed separators' => ['C:/\\', 'C:/'],
+            'extended-length drive root' => ['\\\\?\\C:\\', '\\\\?\\C:\\'],
+            'extended-length drive root, forward slashes' => ['//?/C:/', '//?/C:/'],
+            'device drive root' => ['\\\\.\\C:\\', '\\\\.\\C:\\'],
+            'extended-length drive root, separator doubled after the prefix' => ['//?//C:/', '//?//C:/'],
+            'volume root' => ['\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}\\', '\\\\?\\Volume{b75e2c83-0000-0000-0000-602f00000000}\\'],
+        ];
+    }
+
+    #[DataProvider('windowsRoots')]
+    public function test_join_answers_a_windows_root_as_the_root(string $base, string $root): void
+    {
+        foreach (['', '.', './', '\\'] as $path) {
+            $this->assertSame($root, PathHelper::join($base, $path, windows: true), "'{$path}'");
+        }
+    }
+
+    #[DataProvider('windowsRoots')]
+    public function test_join_keeps_every_other_answer_for_a_windows_root(string $base, string $root): void
+    {
+        $bare = rtrim($base, '/\\');
+
+        $this->assertSame($bare, PathHelper::join($base, '', windows: false));
+        $this->assertSame($bare, PathHelper::join($base, '.', windows: false));
+        $this->assertSame($bare . '/app', PathHelper::join($base, 'app', windows: false));
+        $this->assertSame($bare . '/app', PathHelper::join($base, 'app', windows: true));
+        $this->assertSame($bare . '/app', PathHelper::join($root, '\\app', windows: true));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function basesThatAreNotWindowsRoots(): array
+    {
+        return [
+            'drive-relative' => ['C:', 'C:'],
+            'extended-length drive, no separator' => ['\\\\?\\C:', '\\\\?\\C:'],
+            'directory on a drive' => ['C:\\proj\\', 'C:\\proj'],
+            'extended-length directory' => ['\\\\?\\C:\\proj\\', '\\\\?\\C:\\proj'],
+            'UNC share' => ['\\\\server\\share\\', '\\\\server\\share'],
+            'extended-length UNC share' => ['\\\\?\\UNC\\server\\share\\', '\\\\?\\UNC\\server\\share'],
+            'volume name with no prefix' => ['Volume{b75e2c83-0000-0000-0000-602f00000000}\\', 'Volume{b75e2c83-0000-0000-0000-602f00000000}'],
+            'slash root' => ['/', '/'],
+            'no drive' => ['proj/', 'proj'],
+            'drive letter and newline' => ["C:\n\\", "C:\n"],
+        ];
+    }
+
+    #[DataProvider('basesThatAreNotWindowsRoots')]
+    public function test_join_still_trims_a_base_that_is_not_a_windows_root(string $base, string $expected): void
+    {
+        foreach ([true, false] as $windows) {
+            $this->assertSame($expected, PathHelper::join($base, '', windows: $windows));
+            $this->assertSame($expected, PathHelper::join($base, '.', windows: $windows));
+        }
     }
 }
