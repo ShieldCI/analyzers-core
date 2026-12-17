@@ -627,10 +627,11 @@ $lineNumber = ConfigFileHelper::findNestedKeyLine(
    - Detects when entering/exiting parent array boundaries
    - Handles nested array structures like connections, stores, etc.
 
-4. **Smart Indentation Detection**
-   - Uses indentation level to determine array nesting
-   - Stops searching when encountering top-level keys outside target scope
-   - Prevents false matches in unrelated config sections
+4. **Bracket-Based Scoping**
+   - Follows brackets to determine array nesting, so any indentation works
+   - Stops searching where the target scope's brackets close
+   - `findNestedKeyLine()` reads only the copies of the parent key inside the fewest brackets, so a `'stores'` deeper in another section never answers for the real one
+   - Falls back to indentation level only in a file that does not parse
 
 5. **Fallback Support**
    - Returns line 1 if key not found (safe default)

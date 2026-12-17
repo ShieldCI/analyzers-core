@@ -1180,7 +1180,8 @@ PHP;
 
     /**
      * A key the returned array only reaches through a variable is not in its lines, so the
-     * whole file is read and the variable's array answers, as before.
+     * whole file is read and the variable's array answers, as before. A named item is in
+     * them, whatever its value, so it answers its own line.
      */
     public function test_a_key_the_returned_array_reaches_through_a_variable_is_still_located(): void
     {
@@ -1189,7 +1190,7 @@ PHP;
 
         $this->assertSame(3, ConfigFileHelper::findKeyLine($configFile, 'driver'));
         $this->assertSame(3, ConfigFileHelper::locateConfigKey($this->tempDir, 'cache', 'driver')?->line);
-        $this->assertSame(6, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+        $this->assertSame(7, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
     }
 
     public function test_a_file_that_does_not_parse_is_read_whole_as_before(): void
@@ -1680,5 +1681,261 @@ PHP;
         }
 
         return [$line, $location?->line];
+    }
+
+    // =========================================================================
+    // findNestedKeyLine() follows brackets, not indentation (#296)
+    // =========================================================================
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('indentUnits')]
+    public function test_a_nested_key_is_found_whatever_the_indentation(string $unit): void
+    {
+        $config = "<?php\n\nreturn [\n    'default' => 'redis',\n    'stores' => [\n        'array' => [\n            'driver' => 'array',\n        ],\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ],\n];\n";
+        $configFile = $this->writeConfig(str_replace('    ', $unit, $config));
+
+        $this->assertSame(10, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+        $this->assertSame(10, ConfigFileHelper::locateNestedConfigKey($this->tempDir, 'fixture', 'stores', 'driver', 'redis')?->line);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function indentUnits(): array
+    {
+        return ['4 spaces' => ['    '], '2 spaces' => ['  '], 'tab' => ["\t"], '1 space' => [' '], 'none' => ['']];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('keysAroundASubArray')]
+    public function test_a_nested_key_after_or_holding_a_sub_array_is_found(string $key, int $line): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        'memcached' => [\n            'driver' => 'memcached',\n            'options' => [\n                1 => 2,\n            ],\n            'servers' => [],\n            'lock' => 'x',\n        ],\n    ],\n];\n");
+
+        $this->assertSame($line, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', $key, 'memcached'));
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function keysAroundASubArray(): array
+    {
+        return [
+            'an array value' => ['options', 6],
+            'an array value after a sub-array' => ['servers', 9],
+            'a scalar after a sub-array' => ['lock', 10],
+        ];
+    }
+
+    /**
+     * The named item is a key, however its value is written. Line 4 holds the item and line 6
+     * the key, unless the value takes fewer lines.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('itemValues')]
+    public function test_the_named_item_is_found_however_its_value_is_written(string $item, int $line): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n{$item}\n        'file' => ['driver' => 'file'],\n    ],\n];\n");
+
+        $this->assertSame($line, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function itemValues(): array
+    {
+        return [
+            'array()' => ["        'redis' => array(\n            'driver' => 'redis',\n        ),", 5],
+            'array () with a space' => ["        'redis' => ARRAY (\n            'driver' => 'redis',\n        ),", 5],
+            'the bracket on the next line' => ["        'redis' =>\n        [\n            'driver' => 'redis',\n        ],", 6],
+            'the arrow on the next line' => ["        'redis'\n            => ['url' => 'x'],", 4],
+            'array_merge()' => ["        'redis' => array_merge([\n            'driver' => 'redis',\n        ], \$x),", 5],
+            'array_merge() with the key in a later argument' => ["        'redis' => array_merge(['url' => 'x'], array_filter([\n            'driver' => 'redis',\n        ])),", 5],
+            'array() right after the arrow' => ["        'redis' =>array(\n            'driver' => 'redis',\n        ),", 5],
+            'array and its bracket on separate lines' => ["        'redis' => array\n            (\n            'driver' => 'redis',\n        ),", 6],
+            'a method named array, spaced from its arrow' => ["        'redis' => \$c-> array('x', [\n            'driver' => 'redis',\n        ]),", 5],
+            'a method named array' => ["        'redis' => config()->array('x', [\n            'driver' => 'redis',\n        ]),", 5],
+            'a callback before the array' => ["        'redis' => array_map(fn (\$v) => \$v, [\n            'driver' => 'redis',\n        ]),", 5],
+            'a ternary' => ["        'redis' => \$x ? ['url' => 'x'] : [\n            'driver' => 'redis',\n        ],", 5],
+            'a match arm' => ["        'redis' => match (\$x) {\n            'driver' => ['url' => 'x'],\n            default => ['driver' => 'redis'],\n        },", 6],
+            'a spread after a key' => ["        'redis' => [\n            'url' => 'x',\n            ...(\$x ? ['driver' => 'redis'] : []),\n        ],", 6],
+            'a variable' => ["        'redis' => \$redis,", 4],
+            'a string' => ["        'redis' => 'x',", 4],
+            'the last item before a sibling\'s key' => ["        'redis' => null,\n        'driver' => 'x',", 4],
+            'an array only the key of which is deeper' => ["        'redis' => [\n            'options' => ['driver' => 'no'],\n        ],", 4],
+            'an array holding the key in an unkeyed element' => ["        'redis' => [\n            ['driver' => 'no'],\n        ],", 4],
+            'no item' => ["        'array' => ['driver' => 'array'],", 3],
+            'a static method named array' => ["        'redis' => Config::array('x', [\n            'driver' => 'redis',\n        ]),", 5],
+            'a function whose name ends in array' => ["        'redis' => to_array([\n            'driver' => 'redis',\n        ]),", 5],
+            'a spread as the first element' => ["        'redis' => [...(\$x ? [\n            'driver' => 'redis',\n        ] : []), 'url' => 1],", 5],
+        ];
+    }
+
+    public function test_a_same_named_key_in_a_siblings_sub_array_is_not_the_item(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        'a' => [\n            'redis' => [\n                'driver' => 'no',\n            ],\n        ],\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(10, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    public function test_a_deeper_key_does_not_win_over_the_items_own(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        'redis' => [\n            'o' => env('X', [\n                'driver' => 'no',\n            ]),\n            'driver' => 'redis',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(8, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * A bracket, comma or arrow in a string is text, and `<=>` is not an arrow.
+     */
+    public function test_punctuation_that_is_not_structure_does_not_move_the_nested_key(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        '],' => \"], 'redis' => [ {\$x['a']} (\",\n        'redis' => [\n            'a' => \$x <=> \$y,\n            'b[' => '], ) => ',\n            'driver' => 'redis',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(8, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * The parent inside the fewest brackets is the one read, wherever the deeper copies are,
+     * also when its item does not hold the key.
+     */
+    public function test_a_later_copy_of_the_parent_is_searched_for_the_nested_key(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'a' => ['stores' => 'x'],\n    'b' => ['stores' => [\n        'redis' => [],\n    ]],\n    'stores' => [\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(9, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+        $this->assertSame(8, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'missing', 'redis'));
+    }
+
+    /**
+     * Brackets cannot be followed in a file that does not parse, so its lines are read as text.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('nestedLookupsInAFileThatDoesNotParse')]
+    public function test_a_nested_key_in_a_file_that_does_not_parse_is_read_as_text(string $key, string $item, int $line): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        'file' => [\n            'driver' => 'file',\n        ],\n        'redis' => [\n            'driver' => 'redis',\n            'options' => [\n                'x' => 1,\n            ],\n            'late' => 1,\n        ],\n    ],\n    'bad' => ,\n];\n");
+
+        $this->assertSame($line, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', $key, $item));
+    }
+
+    /**
+     * @return array<string, array{string, string, int}>
+     */
+    public static function nestedLookupsInAFileThatDoesNotParse(): array
+    {
+        return [
+            'the key' => ['driver', 'redis', 8],
+            'a key the item lacks' => ['missing', 'file', 4],
+            'a key after a sub-array' => ['late', 'redis', 7],
+            'an item the parent lacks' => ['driver', 'missing', 3],
+        ];
+    }
+
+    /**
+     * The copies of the parent nearest the top of the returned array are the config's: a
+     * deeper one never answers for them, whether it comes before or after.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('parentsWithADeeperCopy')]
+    public function test_a_deeper_copy_of_the_parent_does_not_answer(string $items, int $line): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n{$items}];\n");
+
+        $this->assertSame($line, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function parentsWithADeeperCopy(): array
+    {
+        $deeper = "    'legacy' => [\n        'stores' => [\n            'redis' => [\n                'driver' => 'no',\n            ],\n        ],\n    ],\n";
+
+        return [
+            'after an item without the key' => ["    'stores' => [\n        'redis' => [\n            'url' => 'x',\n        ],\n    ],\n".$deeper, 4],
+            'after an item without an array' => ["    'stores' => [\n        'redis' => \$redis,\n    ],\n".$deeper, 4],
+            'after a parent without the item' => ["    'stores' => [],\n".$deeper, 3],
+            'before the key' => [$deeper."    'stores' => [\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ],\n", 12],
+            'before a parent without the item' => [$deeper."    'stores' => [],\n", 10],
+        ];
+    }
+
+    /**
+     * Copies of the parent at the same depth are searched in order: the first whose item
+     * holds the key answers, then the first that holds the item, then the first copy.
+     */
+    public function test_copies_of_the_parent_at_the_same_depth_are_searched_in_order(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'a' => ['stores' => 'x'],\n    'b' => ['stores' => [\n        'redis' => [],\n    ]],\n    'c' => ['stores' => [\n        'redis' => ['driver' => 'redis'],\n    ]],\n];\n");
+
+        $this->assertSame(8, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+        $this->assertSame(5, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'missing', 'redis'));
+        $this->assertSame(3, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'missing'));
+    }
+
+    /**
+     * An item written more than once in the parent: the first copy that holds the key
+     * answers, and failing that the first copy.
+     */
+    #[\PHPUnit\Framework\Attributes\DataProvider('parentsHoldingTheItemTwice')]
+    public function test_a_later_copy_of_the_item_is_searched_for_the_nested_key(string $stores, int $item, int $key): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => {$stores},\n];\n");
+
+        $this->assertSame($key, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+        $this->assertSame($item, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'missing', 'redis'));
+    }
+
+    /**
+     * @return array<string, array{string, int, int}>
+     */
+    public static function parentsHoldingTheItemTwice(): array
+    {
+        return [
+            'in two arguments' => ["array_merge([\n        'redis' => ['url' => 1],\n    ], [\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ])", 4, 7],
+            'in a closure' => ["value(static function (): array {\n        if (\$a = ['redis' => 0]) {\n        }\n\n        return [\n            'redis' => [\n                'driver' => 'redis',\n            ],\n        ];\n    })", 4, 9],
+        ];
+    }
+
+    /**
+     * A parent key with its arrow on the next line is found on a first lookup, and on one
+     * after another lookup has had the file parsed.
+     */
+    public function test_a_parent_with_its_arrow_on_the_next_line_is_found_whatever_was_looked_up_before(): void
+    {
+        $other = $this->tempDir.'/config/other.php';
+        file_put_contents($other, "<?php\nreturn ['other' => 1];\n");
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'default' => 'redis',\n    'stores'\n        => [\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ],\n];\n");
+
+        ConfigFileHelper::findKeyLine($other, 'other');
+        $this->assertSame(7, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+
+        ConfigFileHelper::findKeyLine($other, 'other');
+        $this->assertSame(4, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'missing'));
+
+        ConfigFileHelper::findKeyLine($other, 'other');
+        $this->assertSame(3, ConfigFileHelper::findKeyLine($configFile, 'default'));
+        $this->assertSame(7, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+    }
+
+    /**
+     * A parent nested in itself thousands of times is searched once, not once per copy: a
+     * walk per copy takes several seconds here, and one walk a few milliseconds.
+     */
+    public function test_a_parent_nested_in_itself_is_searched_once(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn ".str_repeat("['stores' => \n", 4000).'1'.str_repeat(']', 4000).";\n");
+
+        $start = hrtime(true);
+
+        $this->assertSame(2, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
+        $this->assertLessThan(2.0, (hrtime(true) - $start) / 1e9);
+    }
+
+    /**
+     * The whole file is searched when the returned array does not hold the parent.
+     */
+    public function test_a_parent_only_in_code_above_the_return_is_searched_for_the_nested_key(): void
+    {
+        $configFile = $this->writeConfig("<?php\n\$cache = [\n    'stores' => [\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ],\n];\n\nreturn [\n    'cache' => \$cache,\n];\n");
+
+        $this->assertSame(5, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
     }
 }
