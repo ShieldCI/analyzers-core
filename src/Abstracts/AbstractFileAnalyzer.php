@@ -4657,10 +4657,14 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * before #190, and the one the normal reading's aligner ($normal[4])
      * picks, each read from the empty groups that start the segments and
      * every segment checked against $subject itself; each
-     * puts a folding segment on the earliest name spelling it. Where both
-     * fail, both are tried again with every name that cannot fold blanked,
-     * so that earliest name is one below the base and not yet refused (#249
-     * review). On a volume that folds, one of them is almost always the
+     * puts a folding segment on the earliest name spelling it. The names
+     * already found unable to fold, the base's own 'http' for one, are
+     * blanked first, so that the earliest is one that can (#298), but for
+     * a name some segment matches as written, which is left for that
+     * segment and may still take the second attempt. Where both
+     * fail, both are tried on $subject as it is, then with every name that
+     * cannot fold blanked (#249 review), each text once. On a volume that
+     * folds, one of them is almost always the
      * one (#272). Only where all fail is every alignment
      * searched, and not enumerated: $known says, for each pattern segment
      * and subject segment, whether the pattern from the one matches the
@@ -4692,21 +4696,22 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $names = count($starts);
         $starts[] = strlen($subject) + 1;
 
-        if (! in_array(true, $this->foldableNames($path, $subject, $segments, $starts, $root, $at, false), true)) {
+        $foldable = $this->foldableNames($path, $subject, $segments, $starts, $root, $at, false);
+
+        if (! in_array(true, $foldable, true)) {
             return false;
         }
 
-        // The subject with each name that cannot fold (foldableNames())
+        // The subject with each name that cannot fold ($foldable)
         // blanked to NUL bytes, which '*' and '?' still read: lined up in
         // it, a folding segment passes over the base's own 'http' in
         // '/srv/http/proj', and a name already refused, for a later one
         // (#249 review). Its offsets are the subject's, and it only picks
-        // an alignment, checked against the subject itself. Built only
-        // where the subject's own alignments fail.
-        $blank = function () use ($path, $subject, $segments, $starts, $root, $at, $names): string {
+        // an alignment, checked against the subject itself.
+        $blank = static function (array $foldable) use ($subject, $starts, $names): string {
             $blanked = $subject;
 
-            foreach ($this->foldableNames($path, $subject, $segments, $starts, $root, $at) as $j => $can) {
+            foreach ($foldable as $j => $can) {
                 $length = $starts[$j + 1] - 1 - $starts[$j];
                 $length -= $j === $names - 1 && str_ends_with($subject, "\n") ? 1 : 0;
 
@@ -4721,15 +4726,34 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         // '*' reads as '.*' does (globBody()), stopping at a newline.
         $newline = str_contains($subject, "\n");
 
-        return $this->fenced(function () use ($segments, $subject, $blank, $starts, $names, $newline, $path, $root, $at, $cased, $normal): bool {
+        return $this->fenced(function () use ($segments, $subject, $foldable, $blank, $starts, $names, $newline, $path, $root, $at, $cased, $normal): bool {
+            // A name a segment matches as written may be that segment's, as
+            // the base's 'http' is the 'h*' of '*' + '/h*' + '/HTTP/*.php'.
+            foreach (array_keys($foldable, false, true) as $j) {
+                foreach ($segments as [$regex, , , $span]) {
+                    if ($span !== 0 && preg_match($regex, substr($subject, $starts[$j], $starts[$j + 1] - 1 - $starts[$j])) === 1) {
+                        $foldable[$j] = null;
+                    }
+                }
+            }
+
             // Each regex marks where every segment starts with an empty
             // group; a segment ends a '/' before the next one starts, the
             // last at the end, a trailing newline its '$' read included.
             // Every segment is then checked against the subject itself, so
             // a blanked name never stands for a literal, a NUL byte one
             // included (#249 review).
-            foreach ([false, true] as $blanked) {
-                $read = $blanked ? $blank() : $subject;
+            $tried = [];
+
+            foreach ([$blank($foldable), $subject, null] as $read) {
+                // Every name is asked about only where the others fail.
+                $read ??= $blank($this->foldableNames($path, $subject, $segments, $starts, $root, $at));
+
+                if (in_array($read, $tried, true)) {
+                    continue;
+                }
+
+                $tried[] = $read;
 
                 foreach ([$cased, $normal === null ? null : $normal[4]] as $regex) {
                     if ($regex === null || preg_match($regex, $read, $match, PREG_OFFSET_CAPTURE) !== 1) {
@@ -4791,7 +4815,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * volume keeps 'HTTP' and 'http', or the two forms of 'Café', apart,
      * every file below them costs a string comparison per name rather
      * than a search of every alignment (#190); a false name is passed over
-     * when the pattern is lined up again (#249 review). Not $whole, the
+     * when the pattern is lined up (#249 review, #298). Not $whole, the
      * list stops at the first true name.
      *
      * @param list<array{string, string|null, string|null, int|null}> $segments

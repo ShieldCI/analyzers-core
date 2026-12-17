@@ -10620,6 +10620,120 @@ class AbstractFileAnalyzerTest extends TestCase
         $this->assertLessThan(3 * $times[0] + 0.01, $times[1], sprintf('plain base %.3fs, base holding "http" %.3fs', ...$times));
     }
 
+    /**
+     * How often a path is lined up with a folded exclude (foldsAt()), the
+     * only preg_match() calls that ask for offsets: counted through a
+     * function of the analyzers' namespace, which an unqualified call
+     * resolves to before the global one; defined in a child process before
+     * any analyzer runs, so no other test sees it.
+     *
+     * @runInSeparateProcess
+     * @preserveGlobalState disabled
+     */
+    public function testABaseHoldingTheLiteralTakesNoFurtherAlignment(): void
+    {
+        // '*/HTTP/*.php' was first lined up with the 'http' of the base
+        // '/srv/http/proj', which never folds, so every file took a second
+        // attempt (#298).
+        $this->requireCaseInsensitiveFilesystem();
+        eval('namespace ShieldCI\AnalyzersCore\Abstracts; function preg_match(string $pattern, string $subject, ?array &$matches = null, int $flags = 0, int $offset = 0): int|false { $GLOBALS["__shieldci_alignments"] = ($GLOBALS["__shieldci_alignments"] ?? 0) + ($flags === PREG_OFFSET_CAPTURE ? 1 : 0); return \preg_match($pattern, $subject, $matches, $flags, $offset); }');
+
+        // [base, pattern, excluded, attempts]
+        $cases = [
+            ['/srv/plain/proj', '*/HTTP/*.php', true, 1],
+            ['/srv/http/proj', '*/HTTP/*.php', true, 1],
+            ['/srv/http/proj', '*/HTTP/*', true, 1],
+            ['/srv/http/hTTp/Http', '*/HTTP/*.php', true, 1],
+            // Took one before: a segment matches the base's 'http' as
+            // written, so it is not passed over.
+            ['/srv/http/proj', '*/h*/HTTP/*.php', true, 1],
+            ['/srv/http/proj', '*/http/*/HTTP/*.php', true, 1],
+            // This near miss took two, and takes no third.
+            ['/srv/http/proj', '*/SRV/*/HTTP/*.php', false, 2],
+        ];
+
+        foreach ($cases as [$at, $pattern, $excluded, $attempts]) {
+            $base = $this->testDir . $at;
+            @mkdir($base . '/app/Http', 0777, true);
+            $path = $base . '/app/Http/F.php';
+            touch($path);
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath($base)->setExcludePatterns([$pattern]);
+            $GLOBALS['__shieldci_alignments'] = 0;
+            $this->assertSame($excluded ? [] : [$path], $analyzer->keptJavaScript([$path]), $at . ' ' . $pattern);
+            $this->assertSame($attempts, $GLOBALS['__shieldci_alignments'], $at . ' ' . $pattern);
+        }
+    }
+
+    public function testABaseHoldingTheLiteralChangesNoVerdict(): void
+    {
+        // Passing over the base's names (#298) only picks an alignment: one
+        // that needs such a name as written is still found. On a volume
+        // that keeps case apart none of these names anything.
+        $folds = $this->isCaseInsensitiveFilesystem();
+
+        // [base, path below it, pattern, whether it applies where case folds]
+        $cases = [
+            ['/a/http/proj', 'app/Http/F.php', '*/HTTP/*.php', true],
+            ['/a/http/proj', 'app/Http/F.php', '*/HTTPX/*.php', false],
+            ['/a/http/proj', 'app/Http/F.php', '*/HTTP/proj/*', false],
+            ['/a/http/proj', 'app/Http/F.php', '*/HTTP/http/*', false],
+            ['/a/http/proj', 'app/Http/http/F.php', '*/HTTP/http/*', true],
+            ['/b/http', 'Http/F.php', '*/http/HTTP/*', true],
+            ['/b/http', 'Http/F.php', '*/HTTP/http/*', false],
+            // 'b*p' spans 'b/http', which no single name shows.
+            ['/b/http', 'Http/F.php', '*/b*p/HTTP/*.php', true],
+            ['/c/http/hTTp/Http', 'app/Http/F.php', '*/HTTP/*.php', true],
+            ['/c/http/hTTp/Http', 'app/Http/F.php', '*/HTTP/HTTP/*.php', false],
+            ['/c/http/hTTp/Http', 'app/Http/http/F.php', '*/HTTP/HTTP/*.php', true],
+            ['/c/http/hTTp/Http', 'app/Http/F.php', '*/Http/app/HTTP/*.php', true],
+            // Read without its trailing newline, below such a base too.
+            ['/a/http/proj', "app/Http\n", '*/HTTP', true],
+        ];
+
+        foreach ($cases as [$at, $tail, $pattern, $applies]) {
+            $base = $this->testDir . $at;
+            @mkdir($base . '/' . dirname($tail), 0777, true);
+
+            if (str_ends_with($tail, '.php')) {
+                touch($base . '/' . $tail);
+            }
+
+            $path = $base . '/' . $tail;
+            $analyzer = (new JavaScriptFileAnalyzer())->setBasePath($base)->setExcludePatterns([$pattern]);
+            $this->assertSame($folds && $applies ? [] : [$path], $analyzer->keptJavaScript([$path]), $at . ' ' . $tail . ' ' . $pattern);
+        }
+    }
+
+    public function testABaseHoldingANonAsciiLiteralChangesNoVerdict(): void
+    {
+        // As above for a name that differs in normal form or Unicode case
+        // (#298): the volume decides, whatever the base holds.
+        $this->requireIntl();
+
+        if (! class_exists(\IntlChar::class)) {
+            $this->markTestSkipped('Unicode case folds through IntlChar.');
+        }
+
+        // [name in the base, name on disk, name in the exclude]
+        $cases = [
+            ["cafe\u{0301}", "cafe\u{0301}", "caf\u{00e9}"],
+            ["caf\u{00e9}", "caf\u{00e9}", "cafe\u{0301}"],
+            ["cafe\u{0301}", "caf\u{00e9}", "CAF\u{00c9}"],
+            ["caf\u{00e9}", "Cafe\u{0301}", "CAF\u{00c9}"],
+        ];
+
+        foreach ($cases as $i => [$above, $name, $typed]) {
+            foreach (['plain', $above] as $parent) {
+                $base = $this->testDir . "/n{$i}/{$parent}/proj";
+                mkdir($base . '/app/' . $name, 0777, true);
+                touch($base . '/app/' . $name . '/F.php');
+                $analyzer = new ConcreteFileAnalyzer();
+                $analyzer->setBasePath($base)->setPaths(['app'])->setExcludePatterns(["*/{$typed}/*.php"]);
+                $this->assertCount(is_dir($base . '/app/' . $typed) ? 0 : 1, $analyzer->getPhpFilesPublic(), $i . ' ' . $parent);
+            }
+        }
+    }
+
     public function testABlankedNameNeverStandsForALiteralOfThePattern(): void
     {
         // A name that cannot fold is blanked to NUL bytes only to line the
