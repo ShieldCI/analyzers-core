@@ -124,6 +124,21 @@ class CodeHelper
     private const AMPERSANDS = [38, T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG, T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG];
 
     /**
+     * Keywords (and `#[`) that start a statement, declaration or expression, which no PHP has
+     * right after a name, number or variable (a `const` declaration aside), and whether a
+     * string may follow them: it may not follow `class`, so the quote of `the class's` does not
+     * open one. See 'signAt' in readFragment().
+     */
+    private const FRAGMENT_KEYWORDS = [
+        T_RETURN => true, T_ECHO => true, T_THROW => true, T_CASE => true, T_DO => true, T_ELSE => true,
+        T_IF => false, T_FOR => false, T_FOREACH => false, T_WHILE => false, T_SWITCH => false, T_TRY => false,
+        T_FUNCTION => false, T_CLASS => false, T_INTERFACE => false, T_TRAIT => false, T_NAMESPACE => false, T_USE => false,
+        T_PUBLIC => false, T_PROTECTED => false, T_PRIVATE => false, T_STATIC => false, T_ABSTRACT => false,
+        T_FINAL => false, T_READONLY => false, T_VAR => false, T_CONST => false, T_DEFAULT => false,
+        T_ATTRIBUTE => false, T_NEW => false, T_ARRAY => false, T_LIST => false, T_ISSET => false, T_EMPTY => false, T_CALLABLE => false,
+    ];
+
+    /**
      * Calculate cyclomatic complexity of code: 1, plus one per decision point.
      *
      * Counts on the code's PHP tokens, so a comment, a string or inline HTML adds nothing.
@@ -1535,8 +1550,9 @@ class CodeHelper
 
     /**
      * What goes in front of a tagless input (one isFileOrTemplate() does not take for a file or
-     * template) so that it lexes as what it most likely is. Lexes the input at most four times, and passes over a
-     * reading that cannot win without lexing it (see cannotWin()).
+     * template) so that it lexes as what it most likely is. The tail of a docblock at the start
+     * is cut off $code (see below). Lexes the input at most four times, and passes over a reading
+     * that cannot win without lexing it (see cannotWin()).
      *
      * The input is first read as a PHP fragment, after `<?php `. That reading is broken when it
      * lexes as code something no PHP has (see readFragment()): a `<?` (`<`, `?` side by side),
@@ -1569,20 +1585,28 @@ class CodeHelper
      *     quoted strings that close wins, and on a tie the one that closes first. When none is
      *     left, a string opened after an operand that holds an open tag (`Don't panic <?php`,
      *     `It's <?php … ?> That's all`), or a sign from 1 that came after the break, makes a
-     *     template; otherwise the fragment reading stands. The
-     *     `/*` has a space after it, so that a head starting with `*` is not made into a doc
-     *     comment.
+     *     template, unless the one thing wrong is a keyword cut at the start (`turn '<?php …
+     *     ?>';`, see readFragment()); otherwise the fragment reading stands. The `/*` has a
+     *     space after it, so that a head starting with `*` is not made into a doc comment.
+     *
+     * Before 2 and 3, the input may start inside a docblock: its lines up to a `*` + `/` on a
+     * line of its own start with `*` (see docblockTailLength()) and a sign that they are no PHP
+     * starts among them (see 'signAt' in readFragment()). That tail is cut off and the rest is a
+     * PHP fragment, as the text may hold what no prefix reads past (a `/*`, a `**` + `/` glob).
+     * Not so when the fragment reading is broken and 3 picks a string that closes after the
+     * tail: the tail is then text of that string (`*` + `/5', $x);`).
      *
      * A `#!` line (after any byte order mark) followed by an open tag is the one exception: it
      * stays a fragment, so the `#!` line is a comment as it always was here, and the tag after
      * it does not make the input a template.
      *
+     * @param  string  $code  Set to what follows the docblock tail when the input starts with one
      * @param  list<\PhpToken>|null  $tokens  Set to the tokens of the prefix and input when the
      *                                       reading picked was the last one lexed (the fragment
      *                                       reading when no other was) and they are one piece,
      *                                       so the caller need not lex it again; else null
      */
-    private static function fragmentPrefix(string $code, ?array &$tokens = null): string
+    private static function fragmentPrefix(string &$code, ?array &$tokens = null): string
     {
         $tokens = null;
 
@@ -1596,8 +1620,12 @@ class CodeHelper
             return '<?php ?>';
         }
 
+        $tail = $fragment['signAt'] === PHP_INT_MAX ? 0 : self::docblockTailLength($code);
+        $tail = $fragment['signAt'] < $tail ? $tail : 0;
+
         if (! $fragment['broken']) {
-            $tokens = $fragment['tokens'];
+            $code = substr($code, $tail);
+            $tokens = $tail === 0 ? $fragment['tokens'] : null;
 
             return '<?php ';
         }
@@ -1638,10 +1666,34 @@ class CodeHelper
             $held = $reading['tokens'];
         }
 
+        if ($tail > 0 && ($best === null || $bestHead <= $tail)) {
+            $code = substr($code, $tail);
+
+            return '<?php ';
+        }
+
         $picked = $best ?? ($lateTemplate ? '<?php ?>' : '<?php ');
         $tokens = $picked === $heldPrefix ? $held : null;
 
         return $picked;
+    }
+
+    /**
+     * The length of the docblock tail code starts with, its closer included, or 0 when it does
+     * not start with one. Every line of a tail starts with `*`, and its closer, the first
+     * `*` + `/` that is not the end of a `**` + `/` glob (one with more of a path after it), has
+     * only `*` before it on its line.
+     */
+    private static function docblockTailLength(string $code): int
+    {
+        if (preg_match('/(?<!\*)\*\/|\*\*\/(?![\w*.{\[])/', $code, $match, PREG_OFFSET_CAPTURE) !== 1) {
+            return 0;
+        }
+
+        $length = $match[0][1] + strlen($match[0][0]);
+        $tail = ltrim(substr($code, 0, $length));
+
+        return preg_match('/^(?![ \t]*+\*)/m', $tail) === 0 && preg_match('/^[ \t]*+\*++\/\z/m', $tail) === 1 ? $length : 0;
     }
 
     /**
@@ -1714,10 +1766,19 @@ class CodeHelper
      *    by a `?>` after two operands side by side. An open tag is `<?php` (any case) before
      *    whitespace or the end, `<?=`, or any `<?` when short_open_tag is on;
      *  - 'lateTemplate': whether a string opened after an operand holds an open tag, or either
-     *    sign above (the comment one after a break of any kind) came after the reading broke;
+     *    sign above (the comment one after a break of any kind) came after the reading broke.
+     *    Not when a keyword cut at the start accounts for it (`turn '<?php … ?>';`): the string
+     *    follows the first word, nothing else is broken or side by side, every string closes
+     *    and there is a statement, where prose goes on as prose (`It's <?php … ?> That's all`);
      *  - 'statement': whether a `;`, `{` or `}` is lexed as code, outside any string, after
-     *    the head;
+     *    the head (anywhere in the fragment reading, which has none);
      *  - 'adjacent': whether two operands stand side by side in code (see $adjacent);
+     *  - 'signAt': the offset in code of the first sign that the text there is no PHP, or
+     *    PHP_INT_MAX when there is none: the token before a break (a `<?` aside), before the
+     *    second of two operands side by side, before a `!` or one of FRAGMENT_KEYWORDS right
+     *    after an operand, or before a variable after a name after a `*` (`* see $x`); a keyword
+     *    no string follows before a quote (`class's`); or a `"`, backtick or heredoc left open
+     *    at the end;
      *  - 'newlines': the line breaks inside quoted strings that close (not in one cut off at
      *    the end, nor in heredocs, nowdocs, backtick commands or comments);
      *  - 'tokens': the tokens of prefix and code when they are one piece (see TokenPieces),
@@ -1727,7 +1788,7 @@ class CodeHelper
      * or has two operands side by side: fragmentPrefix() rules it out then whatever the rest
      * holds, so the other entries are left as far as they got.
      *
-     * @return array{head: ?int, broken: bool, template: bool, lateTemplate: bool, statement: bool, adjacent: bool, newlines: int, tokens: list<\PhpToken>|null}
+     * @return array{head: ?int, broken: bool, template: bool, lateTemplate: bool, statement: bool, adjacent: bool, signAt: int, newlines: int, tokens: list<\PhpToken>|null}
      */
     private static function readFragment(string $prefix, string $code, bool $outOnce = false): array
     {
@@ -1743,10 +1804,10 @@ class CodeHelper
         ];
         $names = [T_STRING => true, T_NAME_QUALIFIED => true, T_NAME_FULLY_QUALIFIED => true, T_NAME_RELATIVE => true];
         $head = null;
-        $broken = false;
+        $breaks = 0; // how many times something no PHP has was lexed as code
         $template = false;
         $lateTemplate = false;
-        $statement = false; // whether a `;`, `{` or `}` is lexed as code after the head
+        $statement = false; // whether a `;`, `{` or `}` is lexed as code, after the head if there is one
         // Whether two operands stand side by side (`See https`), which no PHP has either, but
         // which does not break the fragment reading: it decides whether a close tag ending a
         // line comment makes a template, and rules out a start-inside reading.
@@ -1754,8 +1815,17 @@ class CodeHelper
         // attribute (`#[A] int $a`), and a name may follow a name in a typed constant
         // (`const int A`), up to its `=` or `;`. Only in code: `"$a$b"` is PHP.
         $adjacent = false;
+        // Whether they do, or an operand stands before a `!` or a keyword that starts something
+        // (`Done!`, `the class`), or a name between a `*` and a variable (`* see $x`).
+        $prose = false;
         $inConst = false;
-        $last = 0; // what the last token other than whitespace or a comment was: 1 a name, 2 another operand, 3 `]`, 0 anything else
+        $last = 0; // what the last token other than whitespace or a comment was: 1 a name, 2 another operand, 3 `]`, 4 a keyword no string follows, 0 anything else
+        $factor = false; // whether it came after a `*`
+        $words = -1; // how many tokens other than whitespace and comments came before this one, the open tag aside
+        $cut = false; // whether a string follows the first word, as after a keyword cut at the start
+        $unclosed = false; // whether a `'` string never closes
+        $lastAt = $base; // where the last token other than whitespace or a comment starts
+        $signAt = PHP_INT_MAX; // where the first sign that the text is no PHP starts
         $newlines = 0;
         $newlinesAt = []; // per depth of an open `"`, the line breaks counted before it opened
         // Open strings, heredocs and, inside them, braces, innermost last: each entry is the
@@ -1772,7 +1842,7 @@ class CodeHelper
 
         foreach (TokenPieces::of($source) as $tokens) {
             foreach ($tokens as $token) {
-                if ($outOnce && ($broken || $adjacent)) {
+                if ($outOnce && ($breaks > 0 || $adjacent)) {
                     break 2;
                 }
 
@@ -1783,18 +1853,19 @@ class CodeHelper
                     // Evidence of a template met after the reading has broken may come from a
                     // shifted quote instead, so it only counts when no other reading does.
                     if ($prevId === T_COMMENT) {
-                        if (($broken || $adjacent) && $id === T_CLOSE_TAG && preg_match($openTag, $prevText) === 1) {
-                            $lateTemplate = $lateTemplate || $broken;
-                            $template = $template || ! $broken;
+                        if (($breaks > 0 || $adjacent) && $id === T_CLOSE_TAG && preg_match($openTag, $prevText) === 1) {
+                            $lateTemplate = $lateTemplate || $breaks > 0;
+                            $template = $template || $breaks === 0;
                         }
                     } elseif ($prevId === 60 || $prevId === T_SL) { // `<`
                         if (str_starts_with($token->text, '?')) {
-                            $lateTemplate = $lateTemplate || $broken;
-                            $template = $template || ! $broken;
-                            $broken = true;
+                            $lateTemplate = $lateTemplate || $breaks > 0;
+                            $template = $template || $breaks === 0;
+                            $breaks++; // a template, or not the first break, so no $signAt
                         }
                     } elseif ($id === 47 || $id === T_DIV_EQUAL) { // a `/` after `*` or `**`
-                        $broken = true;
+                        $breaks++;
+                        $signAt = min($signAt, $lastAt - $base);
                     }
                 }
 
@@ -1823,11 +1894,16 @@ class CodeHelper
                 if ($id === T_CONSTANT_ENCAPSED_STRING || $id === T_ENCAPSED_AND_WHITESPACE || ($id === 34 && ! $closesQuote)) {
                     $text = $token->text;
                     // A piece of string text can be empty (`"$a["b c"]`).
-                    $unclosedSingle = $id === T_ENCAPSED_AND_WHITESPACE && $depth === 0 && str_starts_with($text, "'");
+                    $unclosedSingle = $id === T_ENCAPSED_AND_WHITESPACE && $depth === 0 && preg_match('/^b?\'/i', $text) === 1;
                     $opens = $id !== T_ENCAPSED_AND_WHITESPACE || $unclosedSingle;
+                    $unclosed = $unclosed || $unclosedSingle;
 
-                    if ($last !== 0 && $opens) {
-                        $broken = true;
+                    if ($last === 4 && $opens) {
+                        $signAt = min($signAt, $lastAt - $base);
+                    } elseif ($last !== 0 && $opens) {
+                        $breaks++;
+                        $signAt = min($signAt, $lastAt - $base);
+                        $cut = $cut || ($words === 1 && $last === 1);
 
                         if ($id === 34) {
                             $glued = $depth + 1;
@@ -1862,18 +1938,35 @@ class CodeHelper
                     $newlinesAt[$depth] = $newlines;
                     $open[] = $pos << 2 | $kind;
                     $depth++;
-                } elseif ($depth === 0 && $head !== null && ($id === 59 || $id === 123 || $id === 125)) { // `;`, `{`, `}`
+                } elseif ($depth === 0 && ($head !== null || ! $outOnce) && ($id === 59 || $id === 123 || $id === 125)) { // `;`, `{`, `}`
                     $statement = true;
                 }
 
-                if (($last === 1 || $last === 2) && ($kind === -1 || $kind === 3) && (isset($names[$id]) || $id === T_LNUMBER || $id === T_DNUMBER || $id === T_VARIABLE)
-                    && ! ($last === 1 && ($id === T_VARIABLE || ($inConst && isset($names[$id]))))) {
-                    $adjacent = true;
+                $mayPrecedeString = self::FRAGMENT_KEYWORDS[$id] ?? null;
+
+                if (($last === 1 || $last === 2) && ($kind === -1 || $kind === 3)) {
+                    $beside = (isset($names[$id]) || $id === T_LNUMBER || $id === T_DNUMBER || $id === T_VARIABLE)
+                        && ! ($last === 1 && ($id === T_VARIABLE || ($inConst && isset($names[$id]))));
+                    $adjacent = $adjacent || $beside;
+
+                    if ($beside || $id === 33 || ($factor && $id === T_VARIABLE) || ($mayPrecedeString !== null && ! $inConst)) { // `!`
+                        $prose = true;
+                        $signAt = min($signAt, $lastAt - $base);
+                    }
                 }
 
                 $inConst = $id === T_CONST || ($inConst && $id !== 61 && $id !== 59); // up to `=` or `;`
-                $last = isset($names[$id]) ? 1 : ($id === 93 ? 3 : (isset($operands[$id]) || $closesQuote ? 2 : 0));
+                $last = match (true) {
+                    isset($names[$id]) => 1,
+                    $id === 93 => 3,
+                    isset($operands[$id]) || $closesQuote => 2,
+                    $mayPrecedeString === false => 4,
+                    default => 0,
+                };
+                $factor = $prevId === 42 || $prevId === T_POW; // `*`
+                $words++;
                 $prevId = $id;
+                $lastAt = $pos;
 
                 if ($id === 60 || $id === T_SL || $id === 42 || $id === T_POW) {
                     $prevEnd = $pos + strlen($token->text);
@@ -1890,9 +1983,14 @@ class CodeHelper
             }
         }
 
+        $unclosed = $unclosed || $open !== [];
+        $signAt = min($signAt, $open === [] ? PHP_INT_MAX : ($open[0] >> 2) - $base);
+
         return [
-            'head' => $head, 'broken' => $broken, 'template' => $template, 'lateTemplate' => $lateTemplate,
-            'statement' => $statement, 'adjacent' => $adjacent, 'newlines' => $newlines, 'tokens' => $onePiece ? $tokens : null,
+            'head' => $head, 'broken' => $breaks > 0, 'template' => $template,
+            'lateTemplate' => $lateTemplate && ! ($cut && $breaks === 1 && ! $prose && ! $unclosed && $statement),
+            'statement' => $statement, 'adjacent' => $adjacent,
+            'signAt' => $signAt, 'newlines' => $newlines, 'tokens' => $onePiece ? $tokens : null,
         ];
     }
 

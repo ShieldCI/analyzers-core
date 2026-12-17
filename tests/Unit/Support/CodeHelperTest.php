@@ -1847,6 +1847,328 @@ class CodeHelperTest extends TestCase
         ));
     }
 
+    public function testAFragmentStartsInsideADocblockWithAnApostropheAfterAKeyword(): void
+    {
+        $code = " * Returns the class's name\n */\npublic function f() { if (\$a) {} }";
+
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+        $this->assertSame('public function f() { if ($a) {} }', CodeHelper::normalizeCode($code));
+        $this->assertSame(2, CodeHelper::calculateComplexity(" * Use an array's keys\n */\nif (\$a) {}"));
+    }
+
+    /**
+     * A quote before a `b` opens a string with a binary prefix (`b' => …`), which after another
+     * string is no PHP either (#285).
+     */
+    public function testAStringOpenedWithABinaryPrefixAfterAnOperandIsNoPhp(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("  world.', 'b' => \$c ? 1 : 2];"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("  world.', 'B' => \$c ? 1 : 2];"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("  world\", 'b' => \$c ? 1 : 2];"));
+    }
+
+    /**
+     * A stub cut off inside a string at its end keeps the fragment reading, also when the text
+     * of that string would read as code.
+     */
+    public function testAStringCutOffAtTheEndWhoseTextReadsAsCodeKeepsTheFragment(): void
+    {
+        $this->assertSame('if ($a) { $css = \'.foo { b: c; } // d', CodeHelper::normalizeCode('if ($a) { $css = \'.foo { b: c; } // d'));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) { \$out .= ');"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) { \$x = implode(', ', \$b); \$y = ';"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("return '; if (\$a) {}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("echo \"; if (\$a) {}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("foo('); if (\$a) {}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity('$x = `ls; if ($a) {}'));
+        $this->assertSame("FOO.'.a { b: c; } // d", CodeHelper::normalizeCode("FOO.'.a { b: c; } // d"));
+        $this->assertSame("message: '.a { b: c; } // d", CodeHelper::normalizeCode("message: '.a { b: c; } // d"));
+        $this->assertSame("FOO . '; url(http://x.y/z", CodeHelper::normalizeCode("FOO . '; url(http://x.y/z"));
+        $this->assertSame("name: 'function() { return 1; } // js", CodeHelper::normalizeCode("name: 'function() { return 1; } // js"));
+        $this->assertSame("FOO . ') { // c", CodeHelper::normalizeCode("FOO . ') { // c"));
+        $this->assertSame(1, CodeHelper::calculateComplexity('FOO.";?'));
+    }
+
+    /**
+     * A keyword cut at the start leaves a word before another (`w Foo(`, `eturn 1`), which is
+     * no sign of prose, whatever the strings after it hold.
+     */
+    public function testAKeywordCutBeforeANameKeepsTheFragment(): void
+    {
+        $code = "w Foo(\sprintf('Invalid \"#%s\" color.', \$x));\nif (\$a) {}";
+        $this->assertSame("w Foo(\sprintf('Invalid \"#%s\" color.', \$x)); if (\$a) {}", CodeHelper::normalizeCode($code));
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+
+        $this->assertSame("eturn 1; \$x = ['.', ';", CodeHelper::normalizeCode("eturn 1; // c\n\$x = ['.', ';"));
+        $this->assertSame("ublic function f() { return ';'; }", CodeHelper::normalizeCode("ublic function f() { return ';'; } // c"));
+    }
+
+    /**
+     * Two words side by side do not move the start when no other reading is better: the code
+     * after them is closed as it stands, and is not once the start is inside a string.
+     */
+    public function testTwoWordsSideBySideKeepTheFragmentReadingWhenNoOtherIsClean(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("foo bar; \$x = '*/'; if (\$a) {}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("foo bar; \$x = ['.', '/']; if (\$a) {}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("foo bar(';'); if (\$a) {}"));
+        $this->assertSame('$a = 1; foo bar', CodeHelper::normalizeCode("\$a = 1; // c\nfoo bar"));
+    }
+
+    /**
+     * Keywords next to names and strings where PHP allows them.
+     */
+    public function testKeywordsNextToNamesAndStringsInValidPhpKeepTheReading(): void
+    {
+        $this->assertSame('const int ARRAY = 1; const string CLASS_NAME = "a";', CodeHelper::normalizeCode("const int ARRAY = 1; // it's\nconst string CLASS_NAME = \"a\";"));
+        $this->assertSame("function f(Foo \$x = ';') {}", CodeHelper::normalizeCode("function f(Foo \$x = ';') {} // '"));
+        $this->assertSame("\$y * foo(';');", CodeHelper::normalizeCode("\$y * foo(';'); // '"));
+        $this->assertSame("const int NEW = 1; \$x = '; ';", CodeHelper::normalizeCode("const int NEW = 1; \$x = '; '; // '"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("if (\$a) return 'x'; echo 'y'; throw 'z';"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("#[A] public function f(int \$a) { if (\$a) {} } // it's"));
+        $this->assertSame('* $b + 1;', CodeHelper::normalizeCode(" * \$b /* note\n * more\n */ + 1;"));
+    }
+
+    /**
+     * Lines that start with `*` up to a `*` + `/` on a line of its own are the tail of a
+     * docblock whatever its text holds: a comment opener, an unpaired quote or backtick, a
+     * glob (#286).
+     */
+    public function testTheTailOfADocblockMayHoldACommentOpenerABacktickOrAGlob(): void
+    {
+        $function = 'function f() { if ($a) {} }';
+
+        foreach ([
+            ' * Ignore files matching "vendor/*".',
+            ' * ```',
+            " * ```php\n * \$x = 'a';\n * ```\n *\n * It's `x",
+            ' * see /* nested',
+            ' * Matches app/**/*.php files',
+            " * Matches '**/foo' and \"**/*.js\"",
+            "\n     * Ignore \"vendor/*\".\r\n     * More",
+            ' * "quoted',
+            " * Don't use \"vendor/*\".",
+            " * Class's \"vendor/*\".",
+        ] as $text) {
+            $code = "{$text}\n */\n{$function}";
+            $this->assertSame($function, CodeHelper::normalizeCode($code), $code);
+            $this->assertSame(2, CodeHelper::calculateComplexity($code), $code);
+            $this->assertTrue(CodeHelper::hasPhpDoc("{$text}\n */\n\$x;\n/** D */\n{$function}"), $code);
+        }
+
+        $this->assertSame('$x = 1;', CodeHelper::normalizeCode(" * see /* nested\n */\n\$x = 1;"));
+        $this->assertSame('#[A] function f() {}', CodeHelper::normalizeCode(" * see /* nested\n */\n#[A]\nfunction f() {}"));
+        $this->assertSame('return $x;', CodeHelper::normalizeCode(" * see /* nested\n **/\nreturn \$x;"));
+
+        $this->assertSame('$x = 1;', CodeHelper::normalizeCode(" ** see /* nested\n */\n\$x = 1;"));
+        $this->assertSame("\$x = foo 'bar';", CodeHelper::normalizeCode(" */\n\$x = foo 'bar'; // c"));
+
+        // A closer further on in its line may be in a string cut off at the end.
+        $this->assertSame('* $b . "a */ c', CodeHelper::normalizeCode('* $b . "a */ c'));
+
+        // A line that does not start with `*` belongs to no docblock.
+        $this->assertSame('foo bar baz; $x = 1;', CodeHelper::normalizeCode("foo bar baz; /* c\n */\n\$x = 1;"));
+
+        // The first closer ends the docblock, and code follows it on its line.
+        $this->assertSame('public $x; function f() {}', CodeHelper::normalizeCode(" * It's x */ public \$x; /**\n * D\n */\nfunction f() {}"));
+    }
+
+    /**
+     * A keyword cut at the start (`turn` of `return`) before a string holding an open tag is
+     * the one thing wrong with the fragment: it is no template (#288).
+     */
+    public function testAKeywordCutBeforeAStringHoldingAnOpenTagKeepsTheFragment(): void
+    {
+        $rest = ";\n}\n\n/** Doc */\npublic function f() { if (\$a) {} }";
+
+        foreach (["'<?php echo 1; ?>'", '"<?php echo {$x}; ?>"', '"<?= 1 ?>"'] as $string) {
+            $this->assertTrue(CodeHelper::hasPhpDoc('turn '.$string.$rest), $string);
+            $this->assertSame(2, CodeHelper::calculateComplexity('turn '.$string.$rest), $string);
+            $this->assertSame("turn {$string}; } public function f() { if (\$a) {} }", CodeHelper::normalizeCode('turn '.$string.$rest));
+        }
+
+        // A keyword names a typed constant: nothing else is wrong.
+        $this->assertSame(1, CodeHelper::calculateComplexity("turn '<?php if (\$a) {} ?>';\nconst int ARRAY = 1;"));
+    }
+
+    /**
+     * Prose with an apostrophe stays a template: the string its apostrophes make is followed
+     * by prose, or by no code at all, or never closes.
+     */
+    public function testProseWithApostrophesAroundAnOpenTagStaysATemplate(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("Dogs' <?php if (\$a) {} ?> and cats'"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Dogs' <?php if (\$a) {} ?> and cats' food; {x}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("It's <?php if (\$a) {} ?> <b class='{{ x }}'>"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Don't <?php if (\$a) { echo ''; } ?>"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Note: Users '<?php if (\$a) {} ?>'; {x}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("\$x '<?php if (\$a) {} ?>'; {x}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Dogs' <?php if (\$a) {} ?> cats' 'x'; {y}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Dogs' <?php if (\$a) {} ?> cats'! {y}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Dogs' <?php if (\$a) {} ?>'; \$x = 'y"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("Dogs' <?php if (\$a) {} ?>'; \$x = \"y"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("He said \"<?php if (\$a) {} ?>\"; {x}"));
+    }
+
+    /**
+     * A fragment cut inside a `//` comment has words side by side and then code, whose quotes
+     * further down do not close a string the fragment starts inside: that string's head would
+     * run over a line break.
+     */
+    public function testWordsOfALineCommentDoNotMakeAQuoteOnALaterLineCloseAString(): void
+    {
+        $bs = chr(92);
+
+        foreach (["\n", "\r\n", "\r"] as $eol) {
+            $code = "strip the quotes here{$eol}if (\$a) {}{$eol}\$v = str_replace('{$bs}'', '', \$v);";
+            $this->assertSame(2, CodeHelper::calculateComplexity($code), bin2hex($eol));
+
+            $code = " no-op patterns{$eol}if (\$a) {}{$eol}\$x = preg_match('/[\"{$bs}']/', \$b);{$eol}if (\$b) {}";
+            $this->assertSame(3, CodeHelper::calculateComplexity($code), bin2hex($eol));
+        }
+
+        $this->assertTrue(CodeHelper::hasPhpDoc(
+            "ment about the thing\n/** Doc */\npublic function f() { return addcslashes(\$x, '{$bs}'{$bs}{$bs}'); }"
+        ));
+
+        // A closer in a string further down ends no comment either.
+        $this->assertSame(3, CodeHelper::calculateComplexity("see the note here\nif (\$a) {}\nif (\$b) {}\n\$x = \"*/; f(); /*\";"));
+
+        // The comment ends in a quote, and the code after it starts with a keyword.
+        $this->assertSame(2, CodeHelper::calculateComplexity("r compose\"\nforeach (\$a as \$b) {}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("r compose'\nif (\$a) {}"));
+    }
+
+    /**
+     * Quotes in a `//` comment and in the code after it pair up across the lines between. A
+     * fragment cut inside that comment does not start inside a string, though its quotes
+     * close when read so.
+     */
+    public function testQuotesOfALineCommentDoNotPairUpWithThoseOfLaterLines(): void
+    {
+        $code = "string separators (\"=\", \"&\") and literal plus signs (\"+\") within the\n"
+            ."    throw new E('must not start with two slashes \"//\"');\n}\nif (\$a) {} // c";
+        $this->assertStringEndsWith("within the throw new E('must not start with two slashes \"//\"'); } if (\$a) {}", CodeHelper::normalizeCode($code));
+        $this->assertSame(3, CodeHelper::calculateComplexity($code)); // the comment's `and` counts
+
+        $bs = chr(92);
+        foreach (["call the foo(';'); // old", "split the line on (';') here", "split the line, ';' first", "old code = ';'; here"] as $text) {
+            foreach (["\n", "\r\n", "\r"] as $eol) {
+                $this->assertSame(2, CodeHelper::calculateComplexity("{$text}{$eol}if (\$a) {}{$eol}\$x = '{$bs}'';"), $text.bin2hex($eol));
+            }
+        }
+    }
+
+    /**
+     * Each keyword that starts something is a sign of text after a word, and so is the quote
+     * after one that no string follows: the lines that start with `*` are a docblock's (#285).
+     */
+    public function testEachKeywordOfProseMarksTheTailOfADocblock(): void
+    {
+        $noStringAfter = [
+            'if', 'for', 'foreach', 'while', 'switch', 'try', 'function', 'class', 'interface', 'trait', 'namespace', 'use',
+            'public', 'protected', 'private', 'static', 'abstract', 'final', 'readonly', 'var', 'const', 'default',
+            '#[', 'new', 'array', 'list', 'isset', 'empty', 'callable',
+        ];
+
+        foreach ([...$noStringAfter, 'return', 'echo', 'throw', 'case', 'do', 'else'] as $keyword) {
+            $this->assertSame('$x = 1;', CodeHelper::normalizeCode(" * The {$keyword} /* x\n */\n\$x = 1;"), $keyword);
+        }
+
+        foreach ($noStringAfter as $keyword) {
+            $this->assertSame('$x = 1;', CodeHelper::normalizeCode(" * {$keyword}'s x\n */\n\$x = 1;"), $keyword);
+        }
+
+        $this->assertSame('$x = 1;', CodeHelper::normalizeCode(" * Done! /* x\n */\n\$x = 1;"));
+    }
+
+    /**
+     * A name cut at a digit (`64_encode(`) lexes as a number and a name, which together are the
+     * one word at the start: no sign of prose, nor is the name after it.
+     */
+    public function testANameCutAtADigitKeepsTheFragment(): void
+    {
+        $this->assertSame("64_encode( 'x');", CodeHelper::normalizeCode("64_encode(// */\n'x');"));
+        $this->assertSame("64_encode('/*' );", CodeHelper::normalizeCode("64_encode('/*'// */\n);"));
+
+        foreach (['64_encode', '5Hash', '2e5foo', '0x1fName', '0b1x', '1_000a', '8_encode', '7Zip\Foo', '2if', '8é'] as $name) {
+            $this->assertSame("{$name}(\$x); if (\$a) {}", CodeHelper::normalizeCode("{$name}(\$x); // see */\nif (\$a) {}"));
+            $this->assertSame("{$name}('}'); if (\$a) {}", CodeHelper::normalizeCode("{$name}('}'); // the users'\nif (\$a) {}"));
+        }
+
+        foreach (['8b', '0x1fName', '2e5foo'] as $type) {
+            $this->assertSame("{$type} NAME = ';';", CodeHelper::normalizeCode("{$type} NAME = ';'; // the users'"));
+        }
+
+        // The digit may stand alone, before a `\`, or before a variable or constant name.
+        $this->assertSame('7\Foo($x); if ($a) {}', CodeHelper::normalizeCode("7\\Foo(\$x); // see */\nif (\$a) {}"));
+        $this->assertSame("7\\Uri('//'.\$host); \$x = '.';", CodeHelper::normalizeCode("7\\Uri('//'.\$host); \$x = '.';"));
+        $this->assertSame('8 $x) {} if ($a) {}', CodeHelper::normalizeCode("8 \$x) {} // see */\nif (\$a) {}"));
+        $this->assertSame("2 NAME = ';'; if (\$a) {}", CodeHelper::normalizeCode("2 NAME = ';'; // the users'\nif (\$a) {}"));
+    }
+
+    /**
+     * When the fragment reading is broken, the words of a comment after the closing quote rule
+     * out no start inside the string, though one is a keyword or a `!` follows one.
+     */
+    public function testAKeywordInTheTextAfterAClosingQuoteDoesNotRuleOutTheStartInsideAString(): void
+    {
+        foreach (['use the class', 'works!', "class 'x';", '2 * int $y;'] as $text) {
+            $code = "bar', {$text}\n\$x = 1; // c\nif (\$a) {}";
+            $this->assertSame(2, CodeHelper::calculateComplexity($code), $text);
+            $this->assertSame("bar', {$text} \$x = 1; if (\$a) {}", CodeHelper::normalizeCode($code));
+        }
+
+        $this->assertTrue(CodeHelper::hasPhpDoc("ew\" for anonymous class\nif (\$a) {}\n\$x = \"b\";\n/** D */\nfunction f() {}"));
+    }
+
+    /**
+     * A fragment cut inside a string at or before a `*` + `/` in it starts inside that string,
+     * not in a docblock, when the string closes after the `*` + `/`.
+     */
+    public function testACommentCloserInsideAStringIsNoDocblockTail(): void
+    {
+        foreach (["*/';", "*/5');", "*/\", \$x);", " * @var string\n */\n  ')];", " * Don't\n */\nclass Foo\";"] as $text) {
+            $code = "{$text} // c\nfunction f() { return \$a ? '1' : \"2\"; } // d";
+            $kept = (string) preg_replace('/\s+/', ' ', trim($text));
+
+            $this->assertSame("{$kept} function f() { return \$a ? '1' : \"2\"; }", CodeHelper::normalizeCode($code));
+            $this->assertSame(2, CodeHelper::calculateComplexity($code), $code);
+            $this->assertTrue(CodeHelper::hasPhpDoc("{$text}\n/** D */\nfunction f() { return '1'.\"2\"; }"), $code);
+        }
+
+        // The strings after a docblock do not make it one.
+        $this->assertSame("\$x = [';', ';'];", CodeHelper::normalizeCode(" * Text\n */\n\$x = [';', ';']; // c"));
+        $this->assertSame("\$x = [';', ';'];", CodeHelper::normalizeCode(" * Don't\n */\n\$x = [';', ';']; // c"));
+    }
+
+    /**
+     * Words side by side are no sign of a string: a `const` or an open tag cut in the middle
+     * leaves them in valid PHP too.
+     */
+    public function testACutConstOrOpenTagKeepsTheFragment(): void
+    {
+        $this->assertSame("st ?string A = ';'; if (\$a) {}", CodeHelper::normalizeCode("st ?string A = ';'; // the users'\nif (\$a) {}"));
+        $this->assertSame("nst string A = '#^-\"?(?<f>[^\"]+)#'; if (\$a) {}", CodeHelper::normalizeCode("nst string A = '#^-\"?(?<f>[^\"]+)#';\nif (\$a) {}"));
+        $this->assertSame('?php namespace Foo; if ($b) {}', CodeHelper::normalizeCode("?php namespace Foo; // see */\nif (\$b) {}"));
+    }
+
+    /**
+     * Lines of an expression that start with `*` are no docblock tail for what comes after
+     * them: a string cut off at the end, words side by side or a quote after a word.
+     */
+    public function testAMultiplicationBeforeACommentIsNoDocblockTailForWhatFollowsIt(): void
+    {
+        $head = "* \$price /*\n* net\n*/ * 2; // c\n";
+
+        foreach (['$s = "cut', '$s = `cut', "\$s = <<<EOT\ncut", 'foo bar baz;', "foo('a' 'b');"] as $rest) {
+            $this->assertSame(
+                (string) preg_replace('/\s+/', ' ', '* $price * 2; '.$rest),
+                CodeHelper::normalizeCode($head.$rest),
+                $rest
+            );
+        }
+    }
+
     /**
      * PHP lexes an empty piece of string text under `"…$a[…`; reading its first character must
      * raise no warning.
