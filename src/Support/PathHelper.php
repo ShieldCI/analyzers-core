@@ -96,9 +96,13 @@ class PathHelper
      * directory or none. With no base, the root kept is the leading '/' run.
      * On Windows '\' is a separator too, and the whole run is trimmed as before.
      *
+     * An empty segment under a Windows drive or volume root answers the root
+     * with its own first separator, 'C:\' for 'C:\' (#247): the 'C:' it trims
+     * to is the current directory on that drive. 'C:' as typed stays 'C:'.
+     *
      * @param  string  $basePath  The root to join onto; '' means no root
      * @param  string  $path  The segment to append; '' means the base path itself
-     * @param  bool  $windows  Whether a leading '\' is a separator; tests pass it
+     * @param  bool  $windows  Whether '\' is a separator and 'C:' a drive; tests pass it
      * @return string The joined path
      */
     public static function join(string $basePath, string $path, bool $windows = DIRECTORY_SEPARATOR === '\\'): string
@@ -134,7 +138,27 @@ class PathHelper
             return $segment === '' ? '/' : '/'.$segment;
         }
 
-        return $segment === '' ? $base : $base.'/'.$segment;
+        if ($segment !== '') {
+            return $base.'/'.$segment;
+        }
+
+        return $windows && self::isWindowsVolume($base) ? $base.substr($basePath, strlen($base), 1) : $base;
+    }
+
+    /**
+     * Whether $trimmed, a path without its trailing separators, is what a
+     * Windows drive or volume root trims to: 'C:', or 'C:' or 'Volume{GUID}'
+     * after '\\?\' or '\\.\' in either separator (#247). Without a separator
+     * after it, it names the drive's current directory or the device, not
+     * the root. A UNC share names its root without one, so it is not one of
+     * these. Ended by \z, as "\n" is a filename byte. Pure string work, with
+     * no platform test: on POSIX 'C:' is an ordinary name.
+     *
+     * @internal
+     */
+    public static function isWindowsVolume(string $trimmed): bool
+    {
+        return preg_match('#^(?:[A-Za-z]:|[/\\\\]{2}[?.][/\\\\]+(?:[A-Za-z]:|Volume\{[0-9a-f-]+\}))\z#i', $trimmed) === 1;
     }
 
     /**

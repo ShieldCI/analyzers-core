@@ -541,7 +541,10 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * '\' is stored as '/' too: '//' and '\\' open a UNC name, which needs
      * a server and a share after them, so neither alone is one, and '/' is
      * what both trimmed towards. There a drive letter followed by
-     * separators keeps the first of them ('C:\', 'C:/'). Only the root is
+     * separators keeps the first of them ('C:\', 'C:/'), and so does a drive
+     * or volume behind an extended-length or device prefix ('\\?\C:\',
+     * '\\?\Volume{...}\', #247), which trimmed names the device
+     * (PathHelper::isWindowsVolume()). Only the root is
      * kept: every other base is trimmed as before, 'C:' with nothing after
      * it included, which is drive-relative as typed. Every consumer trims
      * the base again and appends '/' (PathHelper::join(), relativeTo(),
@@ -585,7 +588,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             return $windows || strspn($path, '/') === strlen($path) ? '/' : '';
         }
 
-        return $windows && preg_match('#^[A-Za-z]:$#', $trimmed) === 1 ? $trimmed.$path[2] : $trimmed;
+        return $windows && PathHelper::isWindowsVolume($trimmed) ? $trimmed.$path[strlen($trimmed)] : $trimmed;
     }
 
     /**
@@ -603,16 +606,16 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * $dir, a directory onDiskSpelling(), onDiskPattern() or foldsOnDisk()
      * built from a base trimmed of its trailing separators, as a path that
      * names it on its own: a root base trims to '' ('/') or to a bare
-     * drive ('C:\'), and each of those, read as a path, is a current
-     * directory - the process's, or the one on drive C (#237). Appending
-     * '/' to them, as every path built below them does, names the root
-     * again. A bare drive letter can only come from a Windows base, and on
-     * POSIX 'C:/' names the same directory 'C:' does, so this needs no
-     * platform test. Pure string work.
+     * drive or volume ('C:\', '\\?\C:\'), and each of those, read as a path,
+     * is a current directory - the process's, or the one on drive C (#237) -
+     * or a device (#247). Appending '/' to them, as every path built below
+     * them does, names the root again. A bare drive or volume can only come
+     * from a Windows base, and on POSIX 'C:/' names the same directory 'C:'
+     * does, so this needs no platform test. Pure string work.
      */
     private static function rootedDirectory(string $dir): string
     {
-        return $dir === '' || preg_match('#^[A-Za-z]:$#', $dir) === 1 ? $dir.'/' : $dir;
+        return $dir === '' || PathHelper::isWindowsVolume($dir) ? $dir.'/' : $dir;
     }
 
     /**
@@ -3810,13 +3813,13 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * names its own directory and is left alone. On Windows both are. A
      * leading pair is kept, since '\\server\share' is a UNC root on Windows.
      * The trim never goes past a root: '/', '\' and, on Windows, a drive
-     * root such as 'C:\' stay as they are, since '' and 'C:' name the working
-     * directory instead. On POSIX 'C:' is an ordinary name and 'C:/' trims.
+     * or volume root such as 'C:\' or '\\?\C:\' stay as they are, since '' and
+     * 'C:' name the working directory instead, and '\\?\C:' the device (#247).
+     * On POSIX 'C:' is an ordinary name and 'C:/' trims.
      */
     private static function normaliseEntry(string $path, bool $windows = DIRECTORY_SEPARATOR === '\\'): string
     {
         $separator = $windows ? '[/\\\\]' : '/';
-        $other = $windows ? '[^/\\\\]' : '[^/]';
         $lead = preg_match('#^'.$separator.'{2}#', $path) === 1 ? substr($path, 0, 2) : '';
         $rest = substr($path, strlen($lead));
 
@@ -3825,11 +3828,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         }
 
         $path = $lead.preg_replace('#('.$separator.')'.$separator.'+#', '$1', $rest);
-        $driveRoot = $windows ? '(?<!^[A-Za-z]:)' : '';
+        $trimmed = rtrim($path, $windows ? '/\\' : '/');
 
-        // \z, not $: '$' also matches before a final "\n", a filename byte on
-        // POSIX, so "app/\n" was trimmed to "app\n".
-        return (string) preg_replace('#(?<='.$other.')'.$driveRoot.$separator.'+\z#', '', $path);
+        return $trimmed === '' || ($windows && PathHelper::isWindowsVolume($trimmed)) ? $path : $trimmed;
     }
 
     /**
@@ -4077,10 +4078,12 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * Whether the excludes would drop a PHP file of any name inside $path.
      * The probe is named with a NUL byte, which no real filename or literal
      * pattern holds, so only a wildcard ('vendor/*', '*.php') can match it.
+     * A Windows root ends in a separator of its own ('C:\', #247), which the
+     * probe's '/' replaces, so 'C:/*' still covers it.
      */
-    private function excludesEveryPhpFileIn(string $path): bool
+    private function excludesEveryPhpFileIn(string $path, bool $windows = DIRECTORY_SEPARATOR === '\\'): bool
     {
-        return $this->isExcludedPath($path.'/'."\0.php");
+        return $this->isExcludedPath(($windows ? rtrim($path, '/\\') : $path).'/'."\0.php");
     }
 
     /**
@@ -5206,9 +5209,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * reported paths, '.' collapsing (#84) and exclude matching come out
      * byte-identical to the relative spelling.
      */
-    private static function scanRoot(string $basePath, string $path): string
+    private static function scanRoot(string $basePath, string $path, bool $windows = DIRECTORY_SEPARATOR === '\\'): string
     {
-        $fullPath = PathHelper::join($basePath, $path);
+        $fullPath = PathHelper::join($basePath, $path, $windows);
 
         // Under open_basedir this warns for any path outside the allowed list
         // - an entry such as '../shared', or every entry under a base outside
@@ -5221,9 +5224,9 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             return $fullPath;
         }
 
-        $remainder = self::remainderUnderBase($path, $basePath);
+        $remainder = self::remainderUnderBase($path, $basePath, windows: $windows);
 
-        return $remainder === null ? $fullPath : PathHelper::join($basePath, $remainder);
+        return $remainder === null ? $fullPath : PathHelper::join($basePath, $remainder, $windows);
     }
 
     /**
@@ -5297,7 +5300,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         }
 
         if (preg_match('#^(?:[/\\\\]|[A-Za-z]:[/\\\\])#', $basePath) === 1) {
-            $remainder = self::relativeRemainder($path, $basePath);
+            $remainder = self::relativeRemainder($path, $basePath, $windows);
 
             if ($remainder !== null) {
                 return $remainder;
@@ -5336,7 +5339,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
             $realPrefix = $offset > 0 ? @realpath(substr($path, 0, $offset)) : false;
 
             if ($realPrefix !== false && ($realPrefix === $realBase || $sameDirectory($realPrefix, $realBase))) {
-                $remainder = self::relativeRemainder($realBase.'/'.substr($path, $offset), $realBase);
+                $remainder = self::relativeRemainder($realBase.'/'.substr($path, $offset), $realBase, $windows);
 
                 if ($remainder !== null) {
                     return $remainder;
@@ -5346,7 +5349,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
 
         $realPath = @realpath($path);
 
-        return $realPath === false ? null : self::relativeRemainder($realPath, $realBase);
+        return $realPath === false ? null : self::relativeRemainder($realPath, $realBase, $windows);
     }
 
     /**
@@ -5374,15 +5377,16 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * Strip $basePath off $path on a segment boundary, comparing both with
      * forward slashes, repeated separators collapsed and '.' segments dropped.
      * The boundary is what stops base '/p' from claiming '/proj/x'. On
-     * Windows a drive letter is upper-cased, since Windows never tells 'c:'
-     * from 'C:': 'c:\proj\app' under base 'C:\proj' used to be refused, and
-     * a drive-letter entry never reaches the realpath() steps that could have
-     * matched it. Only the letter is folded: the case of the rest of a path
-     * is the filesystem's business, not this comparison's. On POSIX 'c:' and
-     * 'C:' are two ordinary directories, so nothing is folded there. The POSIX
-     * root '/' claims nothing: joining onto it already answers the path
-     * itself. A drive root ('C:\') normalises to 'C:' and does claim what
-     * lies below it, which joins back to the same path.
+     * Windows a drive letter is upper-cased, behind a '\\?\' or '\\.\' prefix
+     * too (#247), since Windows never tells 'c:' from 'C:': 'c:\proj\app'
+     * under base 'C:\proj' used to be refused, and a drive-letter entry never
+     * reaches the realpath() steps that could have matched it. Only the
+     * letter is folded: the case of the rest of a path is the filesystem's
+     * business, not this comparison's. On POSIX 'c:' and 'C:' are two
+     * ordinary directories, so nothing is folded there. The POSIX root '/'
+     * claims nothing: joining onto it already answers the path itself. A
+     * drive root ('C:\') normalises to 'C:' and does claim what lies below
+     * it, which joins back to the same path.
      *
      * A remainder with a '..' segment is refused: '/p/..' and
      * '/p/app/../../outside' start with '/p' but resolve outside it, where the
@@ -5395,16 +5399,20 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         $normalise = static function (string $value) use ($windows): string {
             $value = str_replace('\\', '/', $value);
 
-            if ($windows && preg_match('#^[a-z]:#', $value) === 1) {
-                $value = strtoupper($value[0]).substr($value, 1);
-            }
-
             $segments = array_filter(
                 explode('/', $value),
                 static fn (string $segment): bool => $segment !== '' && $segment !== '.'
             );
 
-            return (str_starts_with($value, '/') ? '/' : '').implode('/', $segments);
+            $value = (str_starts_with($value, '/') ? '/' : '').implode('/', $segments);
+
+            // Folded last, so '//?/c:' reads alike however its separators
+            // were repeated: here '\\?\' is '/?/', and '\\.\' just '/'.
+            if ($windows && preg_match('#^(?:/(?:\?/)?)?[a-z]:#', $value, $drive) === 1) {
+                $value = strtoupper($drive[0]).substr($value, strlen($drive[0]));
+            }
+
+            return $value;
         };
 
         $path = $normalise($path);
