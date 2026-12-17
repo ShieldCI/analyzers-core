@@ -319,18 +319,19 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * answer is always that base's. Its other readings need its literal
      * prefix to spell the whole base, so one stopping above the base, or
      * with a wildcard before or among the base's segments, excluded
-     * nothing under a relative base. Nothing of the pattern is resolved:
-     * a '..' in it, or a link inside the base ('<base>/up/*' through 'up'
-     * to the base's parent), meets no real path, as it meets none of that
-     * base's pathnames; a pattern spelled through a link to an ancestor of
-     * the base (a symlinked working directory) is not read either. A
-     * pattern with no literal segment ('/*', '/*' + '/app/*') is left out,
-     * as under the base '.' '/*' covers nothing; so is every relative
-     * pattern, which never met the working directory's segments under a
-     * relative base and still does not. Computed with
-     * $resolvedExcludePatterns, so it follows the working directory, and
-     * empty under an absolute base, whose pathnames the patterns as
-     * written already meet.
+     * nothing under a relative base. Beside it, one whose literal prefix
+     * leads through a link to a directory above the base (a symlinked
+     * working directory) is also kept with that prefix resolved
+     * (patternThroughLinkAboveBase(), #303). Nothing else of a pattern is
+     * resolved: a '..' in it, or a link in the base or in the working
+     * directory ('<base>/up/*' through 'up' to the base's parent), meets no
+     * real path, as it meets none of that base's pathnames. A pattern with
+     * no literal segment ('/*', '/*' + '/app/*') is left out, as under the
+     * base '.' '/*' covers nothing; so is every relative pattern, which
+     * never met the working directory's segments under a relative base and
+     * still does not. Computed with $resolvedExcludePatterns, so it follows
+     * the working directory, and empty under an absolute base, whose
+     * pathnames the patterns as written already meet.
      *
      * @var list<string>
      */
@@ -1296,7 +1297,7 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
      * made absolute ($absoluteBase), which baseRelativePath() places paths
      * by; and the absolute patterns matched against a path spelled under
      * the base resolved ($absoluteSpellingExcludePatterns, $realBase,
-     * #245). Each depends on what the base names, which for a relative
+     * #245, #303). Each depends on what the base names, which for a relative
      * base, or the working directory a base never set falls back to, changes
      * with the working directory: ensureExcludeReadings() calls this again
      * when it does ($resolvedBase), replacing these readings and nothing
@@ -1331,6 +1332,11 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
         foreach ($this->compiledExcludeSources as $i => $pattern) {
             if ($this->realBase !== null && str_starts_with($pattern, '/') && self::literalPrefix($pattern) !== '') {
                 $this->absoluteSpellingExcludePatterns[] = $this->compiledExcludePatterns[$i];
+                $linked = self::patternThroughLinkAboveBase($this->realBase, $pattern);
+
+                if ($linked !== null) {
+                    $this->absoluteSpellingExcludePatterns[] = self::compileExcludePattern($linked);
+                }
             }
 
             foreach (self::resolvedPatternReadings($basePath, $pattern) as $resolved) {
@@ -1343,6 +1349,86 @@ abstract class AbstractFileAnalyzer extends AbstractAnalyzer implements RecordsP
                 }
             }
         }
+    }
+
+    /**
+     * An exclude pattern with a leading '/' whose literal prefix
+     * (literalPrefix()) leads through a link to a directory above
+     * $realBase (already resolved), with that prefix resolved and the rest
+     * as written: '<T>/link/w/*' as '<T>/real/w/*' where '<T>/link' links
+     * to '<T>/real' (#303). Null for any other: one with no link in its
+     * prefix is matched as written, and one that reaches the base is read
+     * under it (resolvedPatternReadings()).
+     *
+     * The prefix is resolved a segment at a time. A link in the working
+     * directory or below it gives null: a workspace links its packages so
+     * ('<cwd>/vendor/x' to '<cwd>/packages'), and '<cwd>/vendor/x/*' would
+     * otherwise cover a whole project in 'packages'. So does a prefix that
+     * comes back to a directory a link was followed from, or above one:
+     * through 'up' to the parent, or 'side' to a directory linking back,
+     * '<T>/up/*' would otherwise cover every file. That is asked of each
+     * segment after a link, not of links alone, since macOS shows
+     * '/private' at '/System/Volumes/Data/private' too. Both are about the
+     * links the pattern names: realpath() follows a link to its end, so one
+     * outside the working directory whose target goes through a link inside
+     * it ('<T>/chain' to '<cwd>/vendor/x') is followed.
+     *
+     * A prefix or a working directory that cannot be resolved, whether
+     * missing or refused by open_basedir, gives null, as do a '..' segment,
+     * a NUL byte, for which realpath() throws (#105), and a directory
+     * holding '*' or '?', which would match as a wildcard. Only under
+     * fenced(), once per absolute pattern per configuration or walk.
+     */
+    private static function patternThroughLinkAboveBase(string $realBase, string $pattern): ?string
+    {
+        $literal = self::literalPrefix($pattern);
+        $segments = array_diff(explode('/', $literal), ['', '.']);
+        $cwd = @realpath('.');
+
+        if ($cwd === false || $literal === $pattern || in_array('..', $segments, true) || str_contains($pattern, "\0")) {
+            return null;
+        }
+
+        $prefix = '';
+        $real = '/';
+        // The directories a link was followed from.
+        $left = [];
+
+        foreach ($segments as $segment) {
+            $from = $real;
+            $prefix .= '/'.$segment;
+            $real = @realpath($prefix);
+
+            if ($real === false) {
+                return null;
+            }
+
+            if ($real !== rtrim($from, '/').'/'.$segment) {
+                if (self::reachesTheBaseOrAbove($cwd, $from)) {
+                    return null;
+                }
+
+                $left[] = $from;
+            }
+
+            foreach ($left as $directory) {
+                if (self::reachesTheBaseOrAbove($real, $directory)) {
+                    return null;
+                }
+            }
+        }
+
+        if ($left === []) {
+            return null;
+        }
+
+        for ($above = dirname($realBase); $above !== $real && ! self::sameDirectory($real, $above); $above = dirname($above)) {
+            if ($above === dirname($above)) {
+                return null;
+            }
+        }
+
+        return strpbrk($above, '*?') === false ? $above.substr($pattern, strlen($literal)) : null;
     }
 
     /**
