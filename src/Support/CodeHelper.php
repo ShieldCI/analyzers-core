@@ -139,6 +139,17 @@ class CodeHelper
     ];
 
     /**
+     * What follows the label of a heredoc and seldom a constant that starts a line: a `;` or
+     * `)`, or nothing on its line and then a `,`, `)`, `]` or `;`. See heredocPrefix().
+     */
+    private const HEREDOC_END = ';|[ \t]*+(?:\)|\R\s*+[,)\];])';
+
+    /**
+     * What follows the label of a heredoc in a list or an expression, and as often a constant.
+     */
+    private const HEREDOC_END_IN_LIST = '[ \t]*+[,\].]';
+
+    /**
      * Calculate cyclomatic complexity of code: 1, plus one per decision point.
      *
      * Counts on the code's PHP tokens, so a comment, a string or inline HTML adds nothing.
@@ -154,7 +165,8 @@ class CodeHelper
      * named argument `for:`) is not a decision point.
      *
      * Accepts a fragment without an opening tag, text before a template's first tag, and a
-     * fragment that starts inside a string or comment; see fragmentPrefix(). A leading UTF-8 byte
+     * fragment that starts inside a string, heredoc, backtick command, comment or HTML
+     * attribute; see fragmentPrefix(). A leading UTF-8 byte
      * order mark is dropped first, and so is a `#!` line followed by an open tag or markup (as
      * isFileOrTemplate() reads a start), as in an executable script; a `#!` line before code
      * without a tag stays a comment. Reads the
@@ -1453,8 +1465,9 @@ class CodeHelper
      * Comments are removed by the tokenizer (FileParser::stripAllComments()), so `//` or `/*`
      * inside a string literal, as in `"http://a.b"`, is kept along with the code after it.
      * Accepts a fragment without an opening tag, text before a template's first tag, and a
-     * fragment that starts inside a string or comment (whose head is then stripped as part of
-     * that comment); see stripAsPhp() and fragmentPrefix().
+     * fragment that starts inside a string, heredoc, backtick command or HTML attribute (whose
+     * text is kept) or inside a comment (whose text is stripped with the comment); see
+     * stripAsPhp() and fragmentPrefix().
      */
     public static function normalizeCode(string $code): string
     {
@@ -1509,8 +1522,9 @@ class CodeHelper
      * input with no `/**` followed by whitespace not at all: the
      * lexer starts a doc comment only there (`"/**"{WHITESPACE}`, WHITESPACE being
      * `[ \n\r\t]+`), so such input has none however it is read. No prefix fragmentPrefix()
-     * puts in front can complete one either: each ends in a space, `>` or a quote, and the
-     * `/*` of `<?php /* ` is followed by its space. Input is PHP code unless it is a file or
+     * puts in front can complete one either: each ends in a space, `>`, a quote, a backtick or
+     * a line feed, or opens a `//` comment, and the `/*` of `<?php /* ` is followed by its
+     * space. Input is PHP code unless it is a file or
      * template (see isFileOrTemplate()) or has text before its first tag; see fragmentPrefix().
      */
     public static function hasPhpDoc(string $code, string $elementType = 'method'): bool
@@ -1589,15 +1603,19 @@ class CodeHelper
     /**
      * What goes in front of a tagless input (one isFileOrTemplate() does not take for a file or
      * template) so that it lexes as what it most likely is. The tail of a docblock at the start
-     * is cut off $code (see below). Lexes the input at most four times, and passes over a reading
-     * that cannot win without lexing it (see cannotWin()).
+     * is cut off $code (see below). Lexes the input at most eight times: once as a fragment, once
+     * for each of the three starts in 3 and once for each of the four in 4, where every reading
+     * but the first stops at the first thing wrong with it. Passes over a reading that cannot win
+     * without lexing it (see cannotWin() and textPrefixes()).
      *
      * The input is first read as a PHP fragment, after `<?php `. That reading is broken when it
      * lexes as code something no PHP has (see readFragment()): a `<?` (`<`, `?` side by side),
-     * a `*` + `/` whose `/` does not start a comment, or a quote opening a string straight
-     * after an operand, whitespace and comments aside: a name, number, variable, string or
-     * `]` (not `)`: `if ($a) 'x';` is PHP). That last one is the apostrophe of prose (`Don't`,
-     * `It's`) or the closing quote of a string the fragment starts inside (`bar',`).
+     * a `*` + `/` whose `/` does not start a comment, a `</` in input that may start inside a
+     * quoted HTML attribute (`1"> … </head>`, see startsInAttribute()), or a quote or backtick opening a string or
+     * command straight after an operand, whitespace and comments aside: a name, number,
+     * variable, string or `]` (not `)`: `if ($a) 'x';` is PHP). That last one is the
+     * apostrophe of prose (`Don't`, `It's`) or the closing quote of a string the fragment
+     * starts inside (`bar',`).
      *
      *  1. A template, `<?php ?>`, so that the leading text is inline HTML as it is in input that
      *     opens with markup, when the fragment reading lexes a `<?` as code (`Terms and
@@ -1609,8 +1627,15 @@ class CodeHelper
      *     calculateComplexity()). An open tag inside a string or comment that runs to the end
      *     is text, as in a stub cut off there. Either sign met only after the reading has
      *     already broken may come from a shifted quote instead, and waits for 3.
-     *  2. A PHP fragment, `<?php `, when that reading is not broken: it is master's reading, a
-     *     string or comment cut off at the end included.
+     *  2. A PHP fragment, `<?php `, when that reading is not broken, a string or comment cut off
+     *     at the end included. Except when it has words side by side (see 'words' in
+     *     readFragment()) and also leaves something open at the end. Either has other causes,
+     *     but a string of plain words the fragment starts inside (`ile was not found.', 404);`)
+     *     has both, so `<?php '` or `<?php "` is picked when it reads clean (see
+     *     firstCleanPrefix()) and its string closes on the first line. On a later line, the
+     *     words may be those of a comment. And except when a `</` is lexed as code: the fragment
+     *     may start inside a heredoc of markup, whose prefix is picked when it reads clean and
+     *     the label has HEREDOC_END after it.
      *  3. Otherwise the fragment may start inside a string or comment: `<?php '`, `<?php "`
      *     and `<?php /* ` are tried, each only when the input holds the `'`, `"` or `*` + `/`
      *     that closes it, there with something other than whitespace before a closing quote (a
@@ -1624,8 +1649,15 @@ class CodeHelper
      *     left, a string opened after an operand that holds an open tag (`Don't panic <?php`,
      *     `It's <?php … ?> That's all`), or a sign from 1 that came after the break, makes a
      *     template, unless the one thing wrong is a keyword cut at the start (`turn '<?php …
-     *     ?>';`, see readFragment()); otherwise the fragment reading stands. The `/*` has a
-     *     space after it, so that a head starting with `*` is not made into a doc comment.
+     *     ?>';`, see readFragment()). The `/*` has a space after it, so that a head starting
+     *     with `*` is not made into a doc comment.
+     *  4. Otherwise the fragment may start inside other text: a heredoc, a `//` comment or a
+     *     backtick command. The first of textPrefixes() to read clean is picked. When none does,
+     *     the input is a template if such a `</` was lexed as code. None of these starts is
+     *     tried, and the input is no template by this rule, when the one thing wrong is a keyword
+     *     cut at the start (`turn 'x';`), or when the input opens with a quote, whatever
+     *     backslashes are before it, which opens a string rather than closes one.
+     *  5. Otherwise the fragment reading stands.
      *
      * Before 2 and 3, the input may start inside a docblock: its lines up to a `*` + `/` on a
      * line of its own start with `*` (see docblockTailLength()) and a sign that they are no PHP
@@ -1658,8 +1690,32 @@ class CodeHelper
             return '<?php ?>';
         }
 
+        $firstLineEnd = strcspn($code, "\r\n");
         $tail = $fragment['signAt'] === PHP_INT_MAX ? 0 : self::docblockTailLength($code);
         $tail = $fragment['signAt'] < $tail ? $tail : 0;
+
+        if (! $fragment['broken'] && $fragment['words'] && $fragment['unclosed'] && $tail === 0) {
+            $fragment['tokens'] = null; // only one token list alive at a time
+            $firstLine = substr($code, 0, $firstLineEnd);
+            $closers = array_filter(
+                ["<?php '" => "'", '<?php "' => '"'],
+                static fn (string $closer): bool => ! self::cannotWin($firstLine, $closer, PHP_INT_MAX, PHP_INT_MAX)
+            );
+            $prefix = self::firstCleanPrefix($code, array_keys($closers), $firstLineEnd, $tokens);
+
+            if ($prefix !== null) {
+                return $prefix;
+            }
+        }
+
+        if (! $fragment['broken'] && $fragment['closingTag'] && $tail === 0) {
+            $fragment['tokens'] = null;
+            $prefix = self::firstCleanPrefix($code, self::heredocPrefix($code, $firstLineEnd, self::HEREDOC_END), PHP_INT_MAX, $tokens);
+
+            if ($prefix !== null) {
+                return $prefix;
+            }
+        }
 
         if (! $fragment['broken']) {
             $code = substr($code, $tail);
@@ -1669,6 +1725,8 @@ class CodeHelper
         }
 
         $lateTemplate = $fragment['lateTemplate'];
+        $attribute = $fragment['attribute'];
+        $cutKeyword = $fragment['cutKeyword'];
         // The tokens of the last reading lexed, kept in case it is the one picked, and dropped
         // before another reading is lexed: only one token list alive at a time.
         $heldPrefix = '<?php ';
@@ -1693,7 +1751,7 @@ class CodeHelper
                 || $reading['newlines'] > $bestNewlines || ($reading['newlines'] === $bestNewlines && $head >= $bestHead)
                 || ($closer === '*/'
                     ? str_contains(substr($code, 0, $head), '/*')
-                    : ! $reading['statement'] || trim(substr($code, 0, $head - 1)) === '')) {
+                    : ! $reading['statement'])) {
                 continue;
             }
 
@@ -1710,10 +1768,123 @@ class CodeHelper
             return '<?php ';
         }
 
+        if ($best === null && ! $lateTemplate && ! $cutKeyword && preg_match('/\A\s*+\\\\*+[\'"`]/', $code) !== 1) {
+            $heldPrefix = $held = null;
+            unset($reading);
+            $prefix = self::firstCleanPrefix($code, self::textPrefixes($code, $firstLineEnd), PHP_INT_MAX, $tokens);
+
+            if ($prefix !== null) {
+                return $prefix;
+            }
+
+            $lateTemplate = $attribute;
+        }
+
         $picked = $best ?? ($lateTemplate ? '<?php ?>' : '<?php ');
         $tokens = $picked === $heldPrefix ? $held : null;
 
         return $picked;
+    }
+
+    /**
+     * The first of $prefixes after which code reads clean, or null when it does after none: the
+     * string, comment, heredoc or command the prefix opens closes, within the first $maxHead
+     * bytes of code, and what follows is PHP with a statement in it, nothing side by side, no
+     * other sign of text and nothing left open at the end (see readFragment()). After a `//`
+     * comment there is no markup lexed as code either: the first line is then a template's text.
+     *
+     * @param  iterable<string>  $prefixes
+     * @param  list<\PhpToken>|null  $tokens  Set to the tokens of that prefix and code when they
+     *                                       are one piece
+     */
+    private static function firstCleanPrefix(string $code, iterable $prefixes, int $maxHead, ?array &$tokens): ?string
+    {
+        foreach ($prefixes as $prefix) {
+            $reading = self::readFragment($prefix, $code, true);
+
+            // Two operands side by side set 'signAt'.
+            if (! ($prefix === '<?php //' && $reading['markup']) && $reading['head'] !== null && $reading['head'] <= $maxHead && ! $reading['broken']
+                && $reading['statement'] && ! $reading['unclosed'] && $reading['signAt'] === PHP_INT_MAX) {
+                $tokens = $reading['tokens'];
+
+                return $prefix;
+            }
+
+            unset($reading); // only one token list alive at a time
+        }
+
+        return null;
+    }
+
+    /**
+     * The prefixes that start code inside text other than a quoted string or block comment, the
+     * likeliest first, each only when code may hold what closes that text:
+     *  - a heredoc whose label has HEREDOC_END after it;
+     *  - a `//` comment (a `#` one reads the same), when there is a line after the first and no
+     *    close tag on the first, which would end the comment;
+     *  - a heredoc whose label has HEREDOC_END_IN_LIST after it;
+     *  - a backtick command.
+     *
+     * @param  int  $firstLineEnd  The offset of the first line end in code, or its length
+     * @return \Generator<int, string>
+     */
+    private static function textPrefixes(string $code, int $firstLineEnd): \Generator
+    {
+        yield from self::heredocPrefix($code, $firstLineEnd, self::HEREDOC_END);
+
+        if ($firstLineEnd < strlen($code) && ! str_contains(substr($code, 0, $firstLineEnd), '?>')) {
+            yield '<?php //';
+        }
+
+        yield from self::heredocPrefix($code, $firstLineEnd, self::HEREDOC_END_IN_LIST);
+
+        if (str_contains($code, '`')) {
+            yield '<?php `';
+        }
+    }
+
+    /**
+     * The prefix that starts code inside the heredoc closed by the first line that starts with a
+     * label and then what the pattern $after matches, if any. It opens a nowdoc, as the text may
+     * hold anything. A label is in capitals here, as `return;` or `null,` on a line of its own is
+     * code. It is none, but a constant, when the code before it goes on: after a `,`, `(`, `[`,
+     * `|`, `&`, `=`, `=>` or `??`, unless that is on the first line, which may be text. Nor is it
+     * one when a heredoc with that label opens earlier in code.
+     *
+     * @param  int  $firstLineEnd  The offset of the first line end in code, or its length
+     * @return list<string>
+     */
+    private static function heredocPrefix(string $code, int $firstLineEnd, string $after): array
+    {
+        // (*ANYCRLF) lets `^` match after a lone "\r" too, which ends a line for PHP.
+        if (preg_match('/(*ANYCRLF)^[ \t]*+([A-Z_][A-Z0-9_]*+)(?='.$after.')/m', $code, $match, PREG_OFFSET_CAPTURE) !== 1) {
+            return [];
+        }
+
+        $label = $match[1][0];
+        $before = rtrim(substr($code, 0, $match[0][1]));
+        $goesOn = strlen($before) > $firstLineEnd && preg_match('/[,(\[|&=]\z|=>\z|\?\?\z/', substr($before, -2)) === 1;
+
+        return $goesOn || preg_match('/<<<[ \t]*+[\'"]?'.$label.'\b/', $before) === 1 ? [] : ["<?php <<<'{$label}'\n"];
+    }
+
+    /**
+     * Whether code may start inside a quoted HTML attribute (`1">`): its first line holds a `"`
+     * and then a `>` that ends a tag, with no `<` or other `>` before it. The `>` of `->` and
+     * `=>` ends none, nor does one that compares: after a `]`, `)` or whitespace, as in
+     * `$u["n"] > 1`, or before a `=`. Not when a line closes a heredoc either (see
+     * heredocPrefix()): the attribute is then in the heredoc's text, and PHP follows it.
+     */
+    private static function startsInAttribute(string $code): bool
+    {
+        if (preg_match('/\A[^<>"\r\n]*+"[^<>\r\n]*+(?<![-=\])\s])>(?!=)/', $code) !== 1) {
+            return false;
+        }
+
+        $firstLineEnd = strcspn($code, "\r\n");
+
+        return self::heredocPrefix($code, $firstLineEnd, self::HEREDOC_END) === []
+            && self::heredocPrefix($code, $firstLineEnd, self::HEREDOC_END_IN_LIST) === [];
     }
 
     /**
@@ -1742,6 +1913,8 @@ class CodeHelper
      *  - `'`: the string `<?php '` opens closes at the first `'` that no `\` escapes, or never,
      *    as a single-quoted string reads nothing else; it is out when it never closes or holds
      *    only whitespace;
+     *  - `"`: with only whitespace before the first `"` in the input, the string closes there
+     *    and is out for the same reason;
      *  - a comment: the one `<?php /* ` opens closes at the first `*` + `/` (the prefix's `/*`
      *    is followed by a space), and is out when a `/*` comes before that closer's end;
      *  - with a reading already chosen that has no line break in its strings ($bestNewlines
@@ -1766,7 +1939,7 @@ class CodeHelper
 
         $head = $at + strlen($closer);
 
-        if ($closer === '*/' && str_contains(substr($code, 0, $head), '/*')) {
+        if ($closer === '*/' ? str_contains(substr($code, 0, $head), '/*') : trim(substr($code, 0, $at)) === '') {
             return true;
         }
 
@@ -1792,25 +1965,36 @@ class CodeHelper
 
     /**
      * How code reads after $prefix, from one pass over its tokens:
-     *  - 'head': the offset in code just past the string or comment the prefix opens, or null
-     *    when there is none or it never closes;
+     *  - 'head': the offset in code just past the string, comment, heredoc or backtick command
+     *    the prefix opens, or null when there is none or it never closes (a `//` comment ends
+     *    with its line);
      *  - 'broken': whether something no PHP has is lexed as code: a `<?` (a `<` or `<<` right
      *    before a token starting with `?`), a `*` + `/` (a `*` or `**` right before a `/` or
-     *    `/=`; a `/` that starts a comment is fine), or a quote opening a string after an
-     *    operand (a name, number, variable, string or `]`, with only whitespace and comments
-     *    between);
+     *    `/=`; a `/` that starts a comment is fine), a `</` (likewise) when code may start
+     *    inside a quoted HTML attribute (see startsInAttribute()), or a quote or backtick opening a string or
+     *    command after an operand (a name, number, variable, string or `]`, with only
+     *    whitespace and comments between). Any other `</` may be HTML further on;
+     *  - 'closingTag': whether a `</` is lexed as code, a break or not;
+     *  - 'attribute': whether one is, and is a break;
+     *  - 'markup': whether one is, or a `{{` or `{!!`, which opens an echo in Blade;
      *  - 'template': whether the reading is a template's (see fragmentPrefix()), before it has
      *    broken: a `<?` lexed as code, or a `//` or `#` comment holding an open tag and ended
      *    by a `?>` after two operands side by side. An open tag is `<?php` (any case) before
      *    whitespace or the end, `<?=`, or any `<?` when short_open_tag is on;
      *  - 'lateTemplate': whether a string opened after an operand holds an open tag, or either
      *    sign above (the comment one after a break of any kind) came after the reading broke.
-     *    Not when a keyword cut at the start accounts for it (`turn '<?php … ?>';`): the string
-     *    follows the first word, nothing else is broken or side by side, every string closes
-     *    and there is a statement, where prose goes on as prose (`It's <?php … ?> That's all`);
+     *    Not when a keyword cut at the start accounts for it;
+     *  - 'cutKeyword': whether the one thing wrong is a keyword cut at the start (`turn 'x';`):
+     *    a string or backtick command follows the first word, nothing else is broken or side by
+     *    side, every string closes and there is a statement, where prose goes on as prose (`It's <?php … ?> That's
+     *    all`);
      *  - 'statement': whether a `;`, `{` or `}` is lexed as code, outside any string, after
      *    the head (anywhere in the fragment reading, which has none);
      *  - 'adjacent': whether two operands stand side by side in code (see $adjacent);
+     *  - 'words': whether they do other than as the first two tokens, where a keyword cut at
+     *    the start leaves a word beside the next one (`eturn foo(`);
+     *  - 'unclosed': whether a string, heredoc or backtick command, or a brace in one, is left
+     *    open at the end;
      *  - 'signAt': the offset in code of the first sign that the text there is no PHP, or
      *    PHP_INT_MAX when there is none: the token before a break (a `<?` aside), before the
      *    second of two operands side by side, before a `!` or one of FRAGMENT_KEYWORDS right
@@ -1826,7 +2010,7 @@ class CodeHelper
      * or has two operands side by side: fragmentPrefix() rules it out then whatever the rest
      * holds, so the other entries are left as far as they got.
      *
-     * @return array{head: ?int, broken: bool, template: bool, lateTemplate: bool, statement: bool, adjacent: bool, signAt: int, newlines: int, tokens: list<\PhpToken>|null}
+     * @return array{head: ?int, broken: bool, closingTag: bool, attribute: bool, markup: bool, template: bool, lateTemplate: bool, cutKeyword: bool, statement: bool, adjacent: bool, words: bool, unclosed: bool, signAt: int, newlines: int, tokens: list<\PhpToken>|null}
      */
     private static function readFragment(string $prefix, string $code, bool $outOnce = false): array
     {
@@ -1843,6 +2027,9 @@ class CodeHelper
         $names = [T_STRING => true, T_NAME_QUALIFIED => true, T_NAME_FULLY_QUALIFIED => true, T_NAME_RELATIVE => true];
         $head = null;
         $breaks = 0; // how many times something no PHP has was lexed as code
+        $inAttribute = self::startsInAttribute($code);
+        $closingTag = false;
+        $echo = false; // whether a Blade echo opens in code
         $template = false;
         $lateTemplate = false;
         $statement = false; // whether a `;`, `{` or `}` is lexed as code, after the head if there is one
@@ -1853,6 +2040,7 @@ class CodeHelper
         // attribute (`#[A] int $a`), and a name may follow a name in a typed constant
         // (`const int A`), up to its `=` or `;`. Only in code: `"$a$b"` is PHP.
         $adjacent = false;
+        $sideBySide = false; // whether two do other than as the first two tokens
         // Whether they do, or an operand stands before a `!` or a keyword that starts something
         // (`Done!`, `the class`), or a name between a `*` and a variable (`* see $x`).
         $prose = false;
@@ -1860,8 +2048,8 @@ class CodeHelper
         $last = 0; // what the last token other than whitespace or a comment was: 1 a name, 2 another operand, 3 `]`, 4 a keyword no string follows, 0 anything else
         $factor = false; // whether it came after a `*`
         $words = -1; // how many tokens other than whitespace and comments came before this one, the open tag aside
-        $cut = false; // whether a string follows the first word, as after a keyword cut at the start
-        $unclosed = false; // whether a `'` string never closes
+        $cut = false; // whether a string or backtick command follows the first word, as after a keyword cut at the start
+        $unclosed = false; // whether a `'` string never closes; at the end, whether anything does not
         $lastAt = $base; // where the last token other than whitespace or a comment starts
         $signAt = PHP_INT_MAX; // where the first sign that the text is no PHP starts
         $newlines = 0;
@@ -1895,15 +2083,18 @@ class CodeHelper
                             $lateTemplate = $lateTemplate || $breaks > 0;
                             $template = $template || $breaks === 0;
                         }
-                    } elseif ($prevId === 60 || $prevId === T_SL) { // `<`
-                        if (str_starts_with($token->text, '?')) {
-                            $lateTemplate = $lateTemplate || $breaks > 0;
-                            $template = $template || $breaks === 0;
-                            $breaks++; // a template, or not the first break, so no $signAt
+                    } elseif (($prevId === 60 || $prevId === T_SL) && str_starts_with($token->text, '?')) { // `<`
+                        $lateTemplate = $lateTemplate || $breaks > 0;
+                        $template = $template || $breaks === 0;
+                        $breaks++; // a template, or not the first break, so no $signAt
+                    } elseif ($id === 47 || $id === T_DIV_EQUAL) { // a `/` after `*`, `**`, `<` or `<<`
+                        $html = $prevId === 60 || $prevId === T_SL;
+                        $closingTag = $closingTag || $html;
+
+                        if (! $html || $inAttribute) {
+                            $breaks++;
+                            $signAt = min($signAt, $lastAt - $base);
                         }
-                    } elseif ($id === 47 || $id === T_DIV_EQUAL) { // a `/` after `*` or `**`
-                        $breaks++;
-                        $signAt = min($signAt, $lastAt - $base);
                     }
                 }
 
@@ -1920,6 +2111,7 @@ class CodeHelper
                         $prevId = T_COMMENT;
                         $prevText = $text;
                         $prevEnd = $pos + strlen($text);
+                        $head = $pos < $base ? $prevEnd - $base : $head;
                     } elseif ($pos < $base && $id === T_COMMENT && self::isClosedComment($text) && $pos + strlen($text) > $base) {
                         $head = $pos + strlen($text) - $base;
                     }
@@ -1961,11 +2153,17 @@ class CodeHelper
                     }
                 }
 
+                if ($id === 96 && $kind !== 1 && $last !== 0 && $last !== 4) { // a backtick after an operand
+                    $breaks++;
+                    $signAt = min($signAt, $lastAt - $base);
+                    $cut = $cut || ($words === 1 && $last === 1);
+                }
+
                 if ($closesQuote || ($id === 96 && $kind === 1)
                     || ($id === T_END_HEREDOC && $kind === 2) || ($id === 125 && $kind === 3)) { // `"`, backtick, `}`
                     $start = array_pop($open) >> 2;
                     $depth--;
-                    $head = $start < $base && $id !== 125 ? $pos + 1 - $base : $head;
+                    $head = $start < $base && $id !== 125 ? $pos + strlen($token->text) - $base : $head;
                     $glued = $glued > $depth ? -1 : $glued;
                     $kind = $open === [] ? -1 : $open[count($open) - 1] & 3;
                 } elseif ($id === 34 || $id === 96 || $id === T_START_HEREDOC
@@ -1980,12 +2178,14 @@ class CodeHelper
                     $statement = true;
                 }
 
+                $echo = $echo || ($id === 123 && preg_match('/\G\{(?:\{|!!)/', $source, $match, 0, $pos) === 1);
                 $mayPrecedeString = self::FRAGMENT_KEYWORDS[$id] ?? null;
 
                 if (($last === 1 || $last === 2) && ($kind === -1 || $kind === 3)) {
                     $beside = (isset($names[$id]) || $id === T_LNUMBER || $id === T_DNUMBER || $id === T_VARIABLE)
                         && ! ($last === 1 && ($id === T_VARIABLE || ($inConst && isset($names[$id]))));
                     $adjacent = $adjacent || $beside;
+                    $sideBySide = $sideBySide || ($beside && $words > 1);
 
                     if ($beside || $id === 33 || ($factor && $id === T_VARIABLE) || ($mayPrecedeString !== null && ! $inConst)) { // `!`
                         $prose = true;
@@ -2023,11 +2223,13 @@ class CodeHelper
 
         $unclosed = $unclosed || $open !== [];
         $signAt = min($signAt, $open === [] ? PHP_INT_MAX : ($open[0] >> 2) - $base);
+        $cutKeyword = $cut && $breaks === 1 && ! $prose && ! $unclosed && $statement;
 
         return [
-            'head' => $head, 'broken' => $breaks > 0, 'template' => $template,
-            'lateTemplate' => $lateTemplate && ! ($cut && $breaks === 1 && ! $prose && ! $unclosed && $statement),
-            'statement' => $statement, 'adjacent' => $adjacent,
+            'head' => $head, 'broken' => $breaks > 0, 'closingTag' => $closingTag, 'attribute' => $closingTag && $inAttribute,
+            'markup' => $closingTag || $echo,
+            'template' => $template, 'lateTemplate' => $lateTemplate && ! $cutKeyword, 'cutKeyword' => $cutKeyword,
+            'statement' => $statement, 'adjacent' => $adjacent, 'words' => $sideBySide, 'unclosed' => $unclosed,
             'signAt' => $signAt, 'newlines' => $newlines, 'tokens' => $onePiece ? $tokens : null,
         ];
     }
@@ -2282,7 +2484,8 @@ class CodeHelper
      * in a fragment it is usually inside a string or a heredoc, such as a stub's `<?php` line.
      * fragmentPrefix() decides how other input reads, and takes it for a template only when a
      * tag in it would be lexed as code, or swallowed by prose: a string opened by an apostrophe
-     * or a `//` or `#` comment that the tag's `?>` ends.
+     * or a `//` or `#` comment that the tag's `?>` ends; or when it starts inside a quoted HTML
+     * attribute and has a `</` further on (see startsInAttribute()).
      */
     private static function isFileOrTemplate(string $code): bool
     {
@@ -2300,11 +2503,11 @@ class CodeHelper
      *    HTML even with no tag of its own (`<style>#main {}</style>` has no comment in it), and
      *    those characters are taken off the result again;
      *  - anything else gets the prefix fragmentPrefix() picks, taken off again: `<?php ` for
-     *    PHP code, `<?php ?>` for a template with leading text, or `<?php ` and a quote for a
-     *    fragment that starts inside a string. FileParser's rule would read
-     *    `if ($a) { $t = '<?php'; }` as inline HTML up to that string. For a fragment that
-     *    starts inside a comment, the prefix's `/*` is stripped with the rest of the comment,
-     *    so only its `<?php ` is taken off.
+     *    PHP code, `<?php ?>` for a template with leading text, or `<?php ` and a quote, a
+     *    backtick or a heredoc's first line for a fragment that starts inside one. FileParser's
+     *    rule would read `if ($a) { $t = '<?php'; }` as inline HTML up to that string. For a
+     *    fragment that starts inside a comment, the prefix's `/*` or `//` is stripped with the
+     *    rest of the comment, so only its `<?php ` is taken off.
      *
      * @param  callable(string): string  $strip
      */
@@ -2316,9 +2519,9 @@ class CodeHelper
 
         $prefix = self::isFileOrTemplate($code) ? '<?php ?>' : self::fragmentPrefix($code);
         $result = $strip($prefix.$code);
-        $kept = $prefix === '<?php /* ' ? '<?php ' : $prefix;
+        $kept = $prefix === '<?php /* ' || $prefix === '<?php //' ? '<?php ' : $prefix;
 
-        // The stripper keeps an opening and closing tag and a string as they are, so what is
+        // The stripper keeps an opening and closing tag and any string as they are, so what is
         // left of the prefix comes back intact; should it ever not, the result is returned
         // whole rather than cut short.
         return str_starts_with($result, $kept) ? substr($result, strlen($kept)) : $result;
