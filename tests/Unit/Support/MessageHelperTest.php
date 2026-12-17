@@ -3846,6 +3846,162 @@ class MessageHelperTest extends TestCase
         $this->assertSame('Bearer ***', MessageHelper::sanitizeErrorMessage('Bearer x'.str_repeat(chr(92).'"', 150000), 60));
     }
 
+    // ---------------------------------------------------------------------
+    // #307–#309: an outcome phrase after an unquoted key and ':', a key inside a
+    // call's string argument, and a Bearer token in a single-quoted string
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function phraseCallAndBearerRows(): array
+    {
+        $bs = chr(92);
+
+        return [
+            '#307 wrong' => ['password: "Wrong password"', 'password: "Wrong password"'],
+            '#307 invalid' => ['password: "Invalid password"', 'password: "Invalid password"'],
+            '#307 single quotes' => ["password: 'Wrong password'", "password: 'Wrong password'"],
+            '#307 four words' => ['token: "Invalid or expired token."', 'token: "Invalid or expired token."'],
+            '#307 not found' => ['token: "Token not found"', 'token: "Token not found"'],
+            '#307 json-escaped' => [
+                '{"msg":"password: '.$bs.'"Wrong password'.$bs.'""}',
+                '{"msg":"password: '.$bs.'"Wrong password'.$bs.'""}',
+            ],
+            '#307 floor api_key' => ['api_key: "Invalid API key"', 'api_key: "Invalid API key"'],
+            '#307 floor auth_token' => ["auth_token: 'Token expired', x", "auth_token: 'Token expired', x"],
+            '#307 phrase then a colon' => ['password: "Wrong password": login failed', 'password: "Wrong password": login failed'],
+            '#307 phrase then an arrow' => ['password: "Wrong password" => 422', 'password: "Wrong password" => 422'],
+            '#307 token phrase then a colon' => ['token: "Invalid token": user 5 not found', 'token: "Invalid token": user 5 not found'],
+            '#307 json-escaped phrase then a colon' => [
+                'password: '.$bs.'"Wrong password'.$bs.'": login failed',
+                'password: '.$bs.'"Wrong password'.$bs.'": login failed',
+            ],
+            '#307 phrase under a quoted key then a colon' => ['"password":"Wrong password": login failed', '"password":"Wrong password": login failed'],
+            '#307 phrase under a quoted key then an arrow' => ["'password' => 'Wrong password' => 422", "'password' => 'Wrong password' => 422"],
+            '#307 sentence under a quoted key then a colon' => [
+                '"password":"Your password has expired": login failed',
+                '"password":"Your password has expired": login failed',
+            ],
+            '#307 phrase then another key' => ['password: "Wrong password", token: hunter2xyz', 'password: "Wrong password", token: ***'],
+            '#308 key in a string argument' => ["'token' => foo('token: x', \$y) more", "'token' => foo('***', \$y) more"],
+            '#308 double quotes' => ["'token' => foo(\"token: x\", \$y) more", "'token' => foo(\"***\", \$y) more"],
+            '#308 every literal' => ["'token' => foo('token: hunter2', 'abc')", "'token' => foo('***', '***')"],
+            '#308 hash call' => ["'token' => hash('sha256', 'token: x', \$y)", "'token' => hash('sha256', '***', \$y)"],
+            '#308 literals and a property read' => [
+                "'token' => foo('token: x', null, 123, [\$this->id, \$a?->b]) more",
+                "'token' => foo('***', null, 123, [\$this->id, \$a?->b]) more",
+            ],
+            '#309 single quotes' => ["{'msg':'Bearer abc123def456'}", "{'msg':'Bearer ***'}"],
+            '#309 spaced' => ["{'a': 1, 'msg': 'Bearer abc123def456', 'b': 2}", "{'a': 1, 'msg': 'Bearer ***', 'b': 2}"],
+        ];
+    }
+
+    #[DataProvider('phraseCallAndBearerRows')]
+    public function testKeepsColonPhrasesCallArgumentsAndSingleQuotes(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Secrets in the positions the #307–#309 guards read: the output is the same as before them.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function phraseCallAndBearerControls(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // #307
+            'colon secret of two words' => ['password: "hunter2 rocks"', 'password: "***"'],
+            'colon phrase then a word' => ['password: "Wrong password hunter"', 'password: "***"'],
+            'colon phrase with a word inside' => ['password: "Wrong hunter password"', 'password: "***"'],
+            'colon phrase then a concatenated literal' => ['password: "Wrong password" . "abc123"', 'password: "***" . "***"'],
+            'colon single status word' => ['token: "Expired"', 'token: "***"'],
+            'colon single status word under password' => ['password: "Forbidden"', 'password: "***"'],
+            'colon sentence' => ['password: "The password has expired."', 'password: "***"'],
+            'colon sentence without a full stop' => ['password: "The password is wrong"', 'password: "***"'],
+            'equals phrase' => ['password="Wrong password"', 'password="***"'],
+            'floor secret' => ['api_key: "hunter2 rocks"', 'api_key: "***"'],
+            'floor phrase with a word inside' => ['api_key: "Invalid hunter key"', 'api_key: "***"'],
+            'floor sentence' => ['api_key: "The key has expired"', 'api_key: "***"'],
+            'floor equals phrase' => ['api_key="Invalid API key"', 'api_key="***"'],
+            'colour before an api_key phrase' => ["api_key: \e[31m\"Invalid API key\"\e[0m", 'api_key: "***"'],
+            'colour inside an api_key phrase' => ["api_key: \"Invalid \e[31mAPI\e[0m key\"", 'api_key: "***"'],
+            'colour before a password phrase' => ["password: \e[31m\"Wrong password\"\e[0m", 'password: "***"'],
+            'colour inside a password phrase' => ["password: \"Wrong \e[31mpassword\e[0m\"", 'password: "***"'],
+            'string sequence with a key in a phrase under a quoted key' => ["\"password\":\"Wrong\e]8;;token: hunter2xyz/\x07 password\"", '"password":"***"'],
+            // #308
+            'quoted key in an array argument' => ["'token' => foo('a', ['password' => hunter2], \$y)", "'token' => foo(***)"],
+            'quoted key with a colon' => ["'token' => foo('a', {\"password\": hunter2}, \$y)", "'token' => foo(***)"],
+            'bracketed key' => ["'token' => foo('a', \$a['password'] = hunter2)", "'token' => foo(***)"],
+            'bracketed key as the first argument' => ["'token' => foo('password'] = hunter2, \$y)", "'token' => foo(***)"],
+            'quoted key as the first argument' => ["'token' => foo('password' => hunter2, \$y)", "'token' => foo(***)"],
+            'named argument' => ["'token' => foo('a', secret: hunter2)", "'token' => foo(***)"],
+            'named argument after a key in a string' => ["'token' => foo('token: x', secret: hunter2)", "'token' => foo(***)"],
+            'key in an unterminated string' => ["'token' => foo('a', 'token: hunter2", "'token' => foo(***"],
+            'key in a string in an unterminated one' => ["'token' => foo('a', \"it 'token: x', hunter2", "'token' => foo(***"],
+            'apostrophe before a key' => ["'token' => foo('a', it's token: x, 'hunter2')", "'token' => foo(***)"],
+            'escaped quotes around a key' => [
+                "'token' => foo('a', ".$bs.'"a'.$bs.'", secret: x, "hunter2")',
+                "'token' => foo(***)",
+            ],
+            'key in a concatenated string' => ["'token' => foo('token: ' . hunter2)", "'token' => foo(***)"],
+            'four-digit number after a key in a string' => ["'token' => verify('token: ', 4821)", "'token' => verify(***)"],
+            'numbers without a comma' => ["'token' => foo('token: x' 123 678)", "'token' => foo(***)"],
+            'strings without a comma' => ["'token' => foo('token: x' 'b')", "'token' => foo(***)"],
+            'bare argument after a key in a string' => ["'token' => foo('token: x', hunter2)", "'token' => foo(***)"],
+            'long number after a key in a string' => ["'token' => foo('token: x', 123456)", "'token' => foo(***)"],
+            'misplaced quotes around a key' => ["'token' => foo('a', it 's token: x, ', hunter2')", "'token' => foo(***)"],
+            'named argument in a hash call' => ["'token' => hash('sha256', secret: hunter2)", "'token' => hash('sha256', ***)"],
+            // #309
+            'single-quoted bearer under a secret key' => ["{'password':'Bearer ab'cd'}", "{'password':'***"],
+            'single-quoted bearer nested under a secret key' => ["{'password':{'v':'Bearer ab']cd'}}", "{'password':{'v':'***'}}"],
+            'single-quoted bearer with a quote inside' => ["{'msg':'Bearer ab'cdefgh'}", "{'msg':'Bearer ***"],
+            'mixed quotes around a bearer' => ["{\"msg\":'Bearer abc123def456'}", "{\"msg\":'Bearer ***"],
+            'single-quoted bearer without a key' => ["'Bearer abc123def456', 'x'", "'Bearer ***, 'x'"],
+        ];
+    }
+
+    #[DataProvider('phraseCallAndBearerControls')]
+    public function testStillRedactsPhraseCallAndBearerControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * A quote inside an escape sequence of a Bearer token does not close the string
+     * around it, so what follows it in the sequence is not shown.
+     */
+    public function testQuoteInAnEscapeSequenceOfABearerTokenDoesNotCloseTheString(): void
+    {
+        $st = "\e".chr(92);
+
+        $this->assertSame("{'msg':'Bearer ***", MessageHelper::sanitizeErrorMessage("{'msg':'Bearer abc\e]8;;https://x/';hunter2xyz/{$st}def'}"));
+        $this->assertSame("{'msg':'Bearer ***", MessageHelper::sanitizeErrorMessage("{'msg':'Bearer abc\e[1',mhunter2xyz'}"));
+    }
+
+    /** A colour code cut off before the closing quote runs on into the next key, which still counts as one. */
+    public function testACutOffColourCodeAfterABearerTokenDoesNotHideTheNextKey(): void
+    {
+        foreach (["\e[", "\e[1", "\e[31"] as $cut) {
+            $this->assertSame('{"msg":"Bearer ***", "password": "***"}', MessageHelper::sanitizeErrorMessage("{\"msg\":\"Bearer abc123def456{$cut}\", \"password\": \"hunter2xyz\"}"));
+            $this->assertSame('{"msg":"Bearer ***","password":"***"}', MessageHelper::sanitizeErrorMessage("{\"msg\":\"Bearer abc123def456{$cut}\",\"password\":\"correct horse battery\"}"));
+        }
+    }
+
+    public function testAnEscapeBeforeAKeptMessagesClosingQuoteDoesNotHideALaterKey(): void
+    {
+        // Without the stray ST the quote closes the message; with it, backslash + quote reads as an escaped one.
+        foreach (['"password":"Wrong password', 'password: "These credentials do not match our records.'] as $start) {
+            $this->assertStringNotContainsString(
+                'hunter2xyz',
+                MessageHelper::sanitizeErrorMessage($start."\e".chr(92)."\", \e[1;token: hunter2xyz, \"a\"", 1000)
+            );
+        }
+    }
+
     private static function previousReleasePattern(int $index): string
     {
         $patterns = (new \ReflectionClassConstant(MessageHelper::class, 'PREVIOUS_RELEASE_PATTERNS'))->getValue();
