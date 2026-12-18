@@ -1938,4 +1938,124 @@ PHP;
 
         $this->assertSame(5, ConfigFileHelper::findNestedKeyLine($configFile, 'stores', 'driver', 'redis'));
     }
+
+    // =========================================================================
+    // The shallowest copy of a key answers (#317)
+    // =========================================================================
+
+    /**
+     * Without a parent, the top-level key answers, not a same-named key nested in an item
+     * written above it, as Laravel's cache.php has 'prefix' under a store and at the top.
+     */
+    public function test_a_top_level_key_beats_a_nested_copy_written_above_it(): void
+    {
+        $configFile = $this->tempDir.'/config/cache.php';
+        file_put_contents($configFile, "<?php\nreturn [\n    'default' => 'redis',\n    'stores' => [\n        'redis' => [\n            'driver' => 'redis',\n            'prefix' => 'r',\n        ],\n    ],\n    'prefix' => '',\n];\n");
+
+        $this->assertSame(10, ConfigFileHelper::findKeyLine($configFile, 'prefix'));
+        $this->assertSame(10, ConfigFileHelper::locateConfigKey($this->tempDir, 'cache', 'prefix')?->line);
+    }
+
+    /**
+     * A key written only nested still answers, at its shallowest copy.
+     */
+    public function test_a_key_written_only_nested_answers_its_shallowest_copy(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'default' => 'redis',\n    'stores' => [\n        'redis' => [\n            'driver' => 'redis',\n            'prefix' => 'r',\n            'options' => ['nested' => ['prefix' => 'deep']],\n        ],\n    ],\n];\n");
+
+        $this->assertSame(7, ConfigFileHelper::findKeyLine($configFile, 'prefix'));
+    }
+
+    /**
+     * A key written only at the top answers its own line.
+     */
+    public function test_a_key_written_only_at_the_top_answers_its_line(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'stores' => [\n        'redis' => [\n            'driver' => 'redis',\n        ],\n    ],\n    'prefix' => '',\n];\n");
+
+        $this->assertSame(8, ConfigFileHelper::findKeyLine($configFile, 'prefix'));
+    }
+
+    /**
+     * With a parent, a direct key of the parent answers, not a same-named key deeper inside
+     * an earlier sibling.
+     */
+    public function test_a_direct_key_of_the_parent_beats_a_deeper_copy_in_an_earlier_sibling(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'connections' => [\n        'failover' => [\n            'map' => [\n                'redis' => 1,\n            ],\n        ],\n        'redis' => [\n            'host' => 'x',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(9, ConfigFileHelper::findKeyLine($configFile, 'redis', 'connections'));
+        $this->assertSame(9, ConfigFileHelper::locateConfigKey($this->tempDir, 'fixture', 'redis', 'connections')?->line);
+    }
+
+    /**
+     * The same with the deeper copy one level down, in the sibling's own array.
+     */
+    public function test_a_direct_key_of_the_parent_beats_a_key_of_an_earlier_sibling(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'connections' => [\n        'mysql' => [\n            'driver' => 'mysql',\n        ],\n        'driver' => 'x',\n    ],\n];\n");
+
+        $this->assertSame(7, ConfigFileHelper::findKeyLine($configFile, 'driver', 'connections'));
+    }
+
+    /**
+     * With a parent, only its shallowest copies count, so a copy of it nested in another
+     * item above the real one does not answer.
+     */
+    public function test_a_deeper_copy_of_the_parent_does_not_answer_for_its_key(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'legacy' => [\n        'connections' => [\n            'redis' => 1,\n        ],\n    ],\n    'connections' => [\n        'redis' => [\n            'host' => 'x',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(9, ConfigFileHelper::findKeyLine($configFile, 'redis', 'connections'));
+    }
+
+    /**
+     * A plain parent with no decoys answers its direct key.
+     */
+    public function test_a_direct_key_of_a_plain_parent_answers(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'default' => 'mysql',\n    'connections' => [\n        'mysql' => [\n            'host' => 'm',\n        ],\n        'redis' => [\n            'host' => 'r',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(8, ConfigFileHelper::findKeyLine($configFile, 'redis', 'connections'));
+    }
+
+    /**
+     * A key written on the parent's own line is one of its keys.
+     */
+    public function test_a_key_on_the_parent_line_is_found(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'connections' => ['redis' => 1],\n];\n");
+
+        $this->assertSame(3, ConfigFileHelper::findKeyLine($configFile, 'redis', 'connections'));
+    }
+
+    /**
+     * A key that is no direct key of the parent is still found deeper inside it, the
+     * shallowest copy first, even when a deeper one comes first.
+     */
+    public function test_a_key_deeper_inside_the_parent_answers_its_shallowest_copy(): void
+    {
+        $configFile = $this->writeConfig("<?php\nreturn [\n    'connections' => [\n        'a' => [\n            'b' => ['host' => 'deep'],\n        ],\n        'c' => [\n            'host' => 'x',\n        ],\n    ],\n];\n");
+
+        $this->assertSame(8, ConfigFileHelper::findKeyLine($configFile, 'host', 'connections'));
+    }
+
+    /**
+     * A shallower copy of the parent whose value is no array does not hide a deeper copy
+     * that holds the key, as Laravel's database.php has 'default' at the top and under redis.
+     */
+    public function test_a_shallower_scalar_copy_of_the_parent_does_not_hide_the_real_one(): void
+    {
+        $f = $this->writeConfig("<?php\nreturn [\n    'default' => env('DB_CONNECTION', 'sqlite'),\n    'redis' => [\n        'default' => [\n            'host' => '127.0.0.1',\n        ],\n    ],\n];\n");
+        $this->assertSame(6, ConfigFileHelper::findKeyLine($f, 'host', 'default'));
+    }
+
+    /**
+     * Nor does a shallower array copy of the parent that lacks the key.
+     */
+    public function test_a_shallower_array_copy_of_the_parent_without_the_key_does_not_hide_the_real_one(): void
+    {
+        $f = $this->writeConfig("<?php\nreturn [\n    'connections' => [\n        'redis' => [\n            'queue' => 'default',\n        ],\n    ],\n    'redis' => ['client' => 'x'],\n];\n");
+        $this->assertSame(5, ConfigFileHelper::findKeyLine($f, 'queue', 'redis'));
+    }
 }
