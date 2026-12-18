@@ -3959,8 +3959,9 @@ class MessageHelperTest extends TestCase
             'single-quoted bearer under a secret key' => ["{'password':'Bearer ab'cd'}", "{'password':'***"],
             'single-quoted bearer nested under a secret key' => ["{'password':{'v':'Bearer ab']cd'}}", "{'password':{'v':'***'}}"],
             'single-quoted bearer with a quote inside' => ["{'msg':'Bearer ab'cdefgh'}", "{'msg':'Bearer ***"],
-            'mixed quotes around a bearer' => ["{\"msg\":'Bearer abc123def456'}", "{\"msg\":'Bearer ***"],
-            'single-quoted bearer without a key' => ["'Bearer abc123def456', 'x'", "'Bearer ***, 'x'"],
+            // #334: the closing quote stays, also with mixed quotes and with no key
+            'mixed quotes around a bearer' => ["{\"msg\":'Bearer abc123def456'}", "{\"msg\":'Bearer ***'}"],
+            'single-quoted bearer without a key' => ["'Bearer abc123def456', 'x'", "'Bearer ***', 'x'"],
         ];
     }
 
@@ -4120,8 +4121,9 @@ class MessageHelperTest extends TestCase
             'quote inside a bearer under an unquoted key' => ['{msg:"Bearer ab"cdefgh"}', '{msg:"Bearer ***'],
             'bearer under a key after a slash' => ["x/msg:'Bearer abc123'", "x/msg:'Bearer ***"],
             'bearer under a key longer than the window' => ['x/'.str_repeat('m', 200).":'Bearer abc123'", 'x/'.str_repeat('m', 200).":'Bearer ***"],
-            'bearer after an equals sign' => ["msg='Bearer abc123'", "msg='Bearer ***"],
-            'bearer in a double-quoted string under a quoted key' => ["{'msg':\"Bearer abc123\"}", "{'msg':\"Bearer ***"],
+            // #334: the closing quote stays after '=' and with mixed quotes
+            'bearer after an equals sign' => ["msg='Bearer abc123'", "msg='Bearer ***'"],
+            'bearer in a double-quoted string under a quoted key' => ["{'msg':\"Bearer abc123\"}", "{'msg':\"Bearer ***\"}"],
         ];
     }
 
@@ -4422,6 +4424,177 @@ class MessageHelperTest extends TestCase
             $this->assertStringNotContainsString('hunter2zz', $largeResult);
         }
 
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
+    // ---------------------------------------------------------------------
+    // #333, #334, #346: where a value ends: a full stop after a kept message, the
+    // closing quote after a Bearer token, and after a key inside a quoted string
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function valueEndRows(): array
+    {
+        $bs = chr(92);
+        $esc = chr(27);
+        $kept = [
+            '#333 inside a plain quoted string' => "['msg' => 'password: \"Wrong password\".']",
+            '#333 inside a double-quoted string' => "[\"msg\" => \"password: 'Wrong password'.\"]",
+            '#333 inside a string at the end' => "'password: \"Wrong password\".'",
+            '#333 inside a string, then a word and no other quote' => "'password: \"Wrong password\".' sent",
+            '#333 then a bracket' => 'password: "Wrong password". (HTTP 401)',
+            '#333 then a bracket with a word' => 'password: "Wrong password". (see the log)',
+            '#333 then a bracket glued' => 'password: "Wrong password".(HTTP 401)',
+            '#333 then an ellipsis' => 'password: "Wrong password"...',
+            '#333 then an ellipsis and a word' => 'password: "Wrong password"... Try again',
+            '#333 then a closing tag' => 'password: "Wrong password".</error>',
+            '#333 then a tag' => 'password: "Wrong password".<br>',
+            '#333 quoted key, then a closing tag' => '{"password":"Wrong password".</error>',
+            '#333 stock message then a bracket' => 'password: "These credentials do not match our records.". (HTTP 401)',
+            '#333 floor phrase then an ellipsis' => 'api_key: "Invalid API key"...',
+        ];
+
+        // #334: only the token is replaced, its string's closing quote stays.
+        $bearer = [
+            '#334 call argument' => "log('Bearer abc123')",
+            '#334 call argument, double quotes' => 'log("Bearer abc123")',
+            '#334 second call argument' => "log(1, 'Bearer abc123')",
+            '#334 list item' => "['Bearer abc123']",
+            '#334 second list item' => "['a', 'Bearer abc123']",
+            '#334 list item, json-escaped' => '['.$bs.'"Bearer abc123'.$bs.'"]',
+            '#334 after =' => "msg='Bearer abc123'",
+            '#334 after =, double quotes' => 'msg="Bearer abc123" sent',
+            '#334 quoted key, other quote' => "{'msg': \"Bearer abc123\"}",
+            '#334 double-quoted key, single-quoted value' => "{\"msg\": 'Bearer abc123'}",
+            '#334 after a key such as primary_key' => "['primary_key' => 'id', 'msg' => 'Bearer abc123']",
+            '#334 after an unquoted key such as primary_key' => "primary_key=id log('Bearer abc123')",
+        ];
+
+        return array_map(static fn (string $message): array => [$message, $message], $kept)
+            + array_map(static fn (string $message): array => [$message, str_replace('Bearer abc123', 'Bearer ***', $message)], $bearer) + [
+            '#346 after a colour code' => ["'password' {$esc}[0m=> 'a|token:b', x", "'password' => '***', x"],
+            '#346 after a colour code, before an entry' => ["'password' {$esc}[0m=> 'a|token:b', 'user' => 'bob'", "'password' => '***', 'user' => 'bob'"],
+            '#346 double quotes' => ["\"password\" {$esc}[0m=> \"a|token:b\", x", '"password" => "***", x'],
+            '#346 api_key and =' => ["'password' {$esc}[0m=> 'a|api_key=b', x", "'password' => '***', x"],
+            '#346 colour after the key' => ["'password'{$esc}[0m => 'a|token:b', x", "'password' => '***', x"],
+            '#346 key after a pipe in a string' => ["['msg' => 'a|token:b', 'x' => 1]", "['msg' => 'a|token:***', 'x' => 1]"],
+            '#346 key after a pipe in a call' => ["log('a|token:b', 1)", "log('a|token:***', 1)"],
+            '#346 key after a pipe in json' => ['{"msg":"a|token:b","x":1}', '{"msg":"a|token:***","x":1}'],
+            '#346 key after a pipe in escaped json' => [
+                '{'.$bs.'"msg'.$bs.'":'.$bs.'"a|token:b'.$bs.'",'.$bs.'"x'.$bs.'":1}',
+                '{'.$bs.'"msg'.$bs.'":'.$bs.'"a|token:***'.$bs.'",'.$bs.'"x'.$bs.'":1}',
+            ],
+            '#346 key after a pipe at the end of a string' => ["msg='x|token:b'", "msg='x|token:***'"],
+        ];
+    }
+
+    #[DataProvider('valueEndRows')]
+    public function testEndsAValueWhereItsStringOrMessageEnds(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Secrets in the positions the #333, #334 and #346 guards read: redacted as before them.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function valueEndControls(): array
+    {
+        $esc = chr(27);
+
+        return [
+            // #333: another literal, a cast, a call or a word joined by the full stop
+            'literal after the closing quote of a string' => ["['msg' => 'password: \"Wrong password\".'hunter2xyz']", "['msg' => 'password: \"***\".'***']"],
+            // Review round 1: a closing quote of the string's own kind that may open a
+            // second literal, with a word in it, closed later on the line
+            'spaced literal of the string\'s kind' => ["'password: \"Wrong password\".' hunter2xyz'", "'password: \"***\".'***'"],
+            'spaced literal of the string\'s kind under a key' => ["['msg' => 'password: \"Wrong password\".' hunter2xyz']", "['msg' => 'password: \"***\".'***']"],
+            'spaced literal of the string\'s kind, then an entry' => ["'password: \"Wrong password\".' hunter2xyz', 'b'", "'password: \"***\".'***', 'b'"],
+            'double-quoted literal of the string\'s kind' => ["\"password: 'Wrong password'.\" hunter2xyz\"", "\"password: '***'.\"***\""],
+            'double-quoted literal of the string\'s kind in json' => ["{\"msg\": \"password: 'Wrong password'.\" hunter2xyz\"}", "{\"msg\": \"password: '***'.\"***\"}"],
+            'literal after a semicolon' => ["'password: \"Wrong password\".'; hunter2xyz'", "'password: \"***\".'***'"],
+            'literal of the string\'s kind, colour before the key' => ["'{$esc}[31mpassword: \"Wrong password\".' hunter2xyz'", "'password: \"***\".'***'"],
+            'literal of the string\'s kind, colour after the key' => ["'password{$esc}[0m: \"Wrong password\".' hunter2xyz'", "'password: \"***\".'***'"],
+            'literal of the string\'s kind, colour before the full stop' => ["'password: \"Wrong password\"{$esc}[0m.' hunter2xyz'", "'password: \"***\".'***'"],
+            // Review round 2: a literal joined after the next quote of the closer's kind
+            'empty literal, then a joined one' => ["'password: \"Wrong password\".'' . 'hunter2xyz'", "'password: \"***\".'***' . '***'"],
+            'bracket literal, then a joined one' => ["'password: \"Wrong password\".')' . 'hunter2xyz'", "'password: \"***\".'***' . '***'"],
+            'empty literal, then a joined one under a key' => ["['msg' => 'password: \"Wrong password\".'' . 'a hunter2xyz']", "['msg' => 'password: \"***\".'***' . '***']"],
+            'empty double-quoted literal, then a joined one in json' => ["{\"msg\":\"password: 'Wrong password'.\"\" . \"hunter2xyz\"}", "{\"msg\":\"password: '***'.\"***\" . \"***\"}"],
+            'spaced literal, no string around' => ["password: \"Wrong password\".' hunter2xyz'", "password: \"***\".'***'"],
+            'spaced literal of the other kind' => ["\"password: 'Wrong password'.' hunter2xyz'\"", "\"password: '***'.'***'\""],
+            'spaced literal of the other kind under a key' => ["['msg' => \"password: 'Wrong password'.' hunter2xyz'\"]", "['msg' => \"password: '***'.'***'\"]"],
+            'cast and a variable' => ['password: "Wrong password". (int) $x', 'password: "***". (int) $x'],
+            'cast and a literal' => ["password: \"Wrong password\". (string) 'hunter2xyz'", "password: \"***\". (string) 'hunter2xyz'"],
+            'bracketed call' => ['password: "Wrong password". (foo($x))', 'password: "***". (foo($x))'],
+            'bracket and a literal' => ["password: \"Wrong password\". (X) 'hunter2xyz'", "password: \"***\". (X) 'hunter2xyz'"],
+            'two full stops' => ['password: "Wrong password"..hunter2xyz', 'password: "***"..hunter2xyz'],
+            'ellipsis and a variable' => ['password: "Wrong password"...$x', 'password: "***"...$x'],
+            'ellipsis and a word' => ['password: "Wrong password"...hunter2xyz', 'password: "***"...hunter2xyz'],
+            'heredoc' => ['password: "Wrong password".<<<EOT', 'password: "***".<<<EOT'],
+            'less-than and a word' => ['password: "Wrong password".<hunter2xyz', 'password: "***".<hunter2xyz'],
+            'secret then an ellipsis' => ['password: "hunter2 rocks"...', 'password: "***"...'],
+            'secret then a bracket' => ['password: "hunter2 rocks". (HTTP 401)', 'password: "***". (HTTP 401)'],
+            'secret then a closing tag' => ['password: "hunter2 rocks".</error>', 'password: "***".</error>'],
+            // #334: a token in a secret's value, or with a quote in it
+            'quote inside a token after =' => ["msg='Bearer abc'def'", "msg='Bearer ***"],
+            'quote inside a call argument' => ["log('Bearer ab'cd')", "log('Bearer ***)"],
+            'quote inside a list item' => ["['Bearer ab'cd']", "['Bearer ***]"],
+            'secret key after primary_key' => ["['primary_key' => 'id', 'password' => 'Bearer ab'cd']", "['primary_key' => 'id', 'password' => '***"],
+            'api_key' => ["['api_key' => 'Bearer ab'cd']", "['api_key' => '***"],
+            'token after =' => ["token='Bearer abc123'", "token='***"],
+            'call under a secret key' => ["password: log('Bearer abc123')", "password: log('***"],
+            'other quote under a secret key' => ["{'password': \"Bearer ab\"cd\"}", "{'password': \"***"],
+            'list under a coloured secret key' => ["{$esc}[1mpassword{$esc}[0m: ['Bearer ab'cd']", "password: ['***"],
+            // #346: a quote inside the value, or one that opened no string around the key
+            'quote inside the value' => ["['msg' => 'a|token:ab'cd', 'x' => 1]", "['msg' => 'a|token:***', 'x' => 1]"],
+            'quote inside the value in json' => ['{"msg":"a|token:ab"cd","x":1}', '{"msg":"a|token:***","x":1}'],
+            'string ending in a bracket' => ["('(', b|token: hunter'2xyz)", "('(', b|token: ***)"],
+            'empty string before' => ["x = '', a|token: hunter'2xyz", "x = '', a|token: ***"],
+            'no colour code' => ["'password' => 'a|token:b', x", "'password' => '***', x"],
+            'colour code, quote inside the value' => ["'password' {$esc}[0m=> 'a|token:ab'cd', x", "'password' => '***', x"],
+            'colour code, secret and a later key' => ["'password' {$esc}[0m=> 'a|token:hunter2xyz', 'b' => hunter3xyz", "'password' => '***', 'b' => hunter3xyz"],
+        ];
+    }
+
+    #[DataProvider('valueEndControls')]
+    public function testStillRedactsValueEndControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Runs that the #333, #334 and #346 guards read at each step: a key after a quote,
+     * keys that name no secret before a Bearer token, and kept messages with a note.
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function valueEndRuns(): array
+    {
+        return [
+            'keys after a quote' => ['', "'x', a|token:b ", ''],
+            'keys naming no secret before a bearer' => ['', 'primary_key=1 ', "log('Bearer abc123')"],
+            'bearers in calls' => ['', "log('Bearer abc123') ", ''],
+            'messages with a note' => ['', 'password: "Wrong password". (HTTP 401) ', ''],
+            'messages with an ellipsis' => ['', 'password: "Wrong password"... ', ''],
+            'messages before a closing quote' => ['', "'password: \"Wrong password\".' ", ''],
+            'messages before a closing quote and a word' => ['', "'password: \"Wrong password\".' x", ''],
+        ];
+    }
+
+    #[DataProvider('valueEndRuns')]
+    public function testValueEndRunsScaleLinearly(string $before, string $unit, string $after): void
+    {
+        $build = static fn (int $bytes): string => $before.str_repeat($unit, intdiv($bytes, strlen($unit))).$after;
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
         $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
     }
 

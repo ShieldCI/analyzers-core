@@ -116,11 +116,16 @@ class MessageHelper
     private const NON_SECRET_STRING_START = '/(?:\A|[{,\[\s])(?<q>\\\\?+["\'])(?<key>[\w.-]++)\k<q>[ \t]*+:[ \t]*+(?<quote>\k<q>)\z/';
 
     /**
-     * The same start in a pair that is not JSON: a quoted key and '=>' (['msg'=>'), or an
-     * unquoted key and ':' or '=>' ({msg:', msg => "). The value's quote may be of either
-     * kind, whatever the key's.
+     * The same start in a pair that is not JSON: a quoted key and '=>' or ':' (['msg'=>',
+     * {'msg': "), or an unquoted key and ':', '=>' or '=' ({msg:', msg => ", msg='); or a
+     * string with no key, a call argument or a list item (log(', [', , '). The value's
+     * quote may be of either kind, whatever the key's.
      */
-    private const NON_SECRET_PAIR_START = '/(?:\A|[{,\[(\s])(?<q>\\\\?+["\'])?+(?<key>[\w.-]++)(?(<q>)\k<q>[ \t]*+=>|[ \t]*+(?:=>|:))[ \t]*+(?<quote>\\\\?+["\'])\z/';
+    private const NON_SECRET_PAIR_START = '/(?:(?:\A|[{,\[(\s])(?<q>\\\\?+["\'])?+(?<key>[\w.-]++)(?(<q>)\k<q>[ \t]*+(?:=>|:)|[ \t]*+(?:=>|==?+|:))|\A|[(\[,])'
+        .'[ \t]*+(?<quote>\\\\?+["\'])\z/';
+
+    /** How far before an unquoted key quoteBefore() looks for the quote of a string around it. */
+    private const QUOTE_BEFORE_REACH = 128;
 
     /** Literal values the floor does not scrub (compared case-insensitively). */
     private const FLOOR_KEEP_WORDS = ['null', 'true', 'false', 'none', 'undefined'];
@@ -553,8 +558,35 @@ class MessageHelper
      * not end a plain value, so text right after one may be part of the secret: it may be
      * the last closer only at the end of the message. After a JSON-escaped double quote the
      * full stop may also end the string around the key ({"msg":"password: \"Wrong password\"."}).
+     * A '(' may come next when it opens a note (BRACKETED_NOTE: "Wrong password". (HTTP 401)),
+     * and an ellipsis ("Wrong password"... Try again) or a whole tag ("Wrong password".</error>)
+     * joins nothing. A quote right after the full stop (or ellipsis) may close the string
+     * around the key (['msg' => 'password: "Wrong password".']): it is captured as
+     * "closer", and the caller keeps the message only when that is the quote that opened
+     * that string (closesAround()), since any other may open a second literal
+     * ("Wrong password".' abc123'); and even then only when no other quote of its kind
+     * follows on the line (NOTHING_JOINED).
      */
-    private const NOT_CONCATENATED = '(?:(?![ \t]*+\.)|(?=\.(?:(?=[\s)\]},;]|\z)[\s)\]},;]*+(?:(?<!\})|\z)(?!["\'`$(\\\\\x1B])|(?<=\\\\"\.)"'.self::AFTER_CLOSING_QUOTE.')))';
+    private const NOT_CONCATENATED = '(?:(?![ \t]*+\.)|(?=\.(?:\.\.++)?+(?:(?=[\s)\]},;]|\z)[\s)\]},;]*+(?:(?<!\})|\z)(?!["\'`$\\\\\x1B]|\((?!'.self::BRACKETED_NOTE.'))'
+        .'|(?<=\\\\"\.)"'.self::AFTER_CLOSING_QUOTE.'|<(?=\/?+[A-Za-z][\w-]*+[^<>\r\n]{0,64}+>)|\((?='.self::BRACKETED_NOTE.')|(?<closer>\\\\?+(?<closerQuote>["\']))'.self::AFTER_CLOSING_QUOTE.self::NOTHING_JOINED.')))';
+
+    /**
+     * After a "closer" quote (NOT_CONCATENATED): no other quote of its kind on the rest of
+     * the line, within 256 bytes. Any such quote may close a second literal the closer
+     * opened ("Wrong password".' abc123'), or, when the closer did close the string, open
+     * one that a '.' joins ("Wrong password".'' . 'abc123'), so the message reads as
+     * joined. A longer line reads as joined too (fails closed).
+     */
+    private const NOTHING_JOINED = '(?=(?:(?!\k<closerQuote>)[^\r\n]){0,256}+(?:[\r\n]|\z))';
+
+    /**
+     * What a '(' after a kept message's full stop may open: a short note ("(HTTP 401)",
+     * "(see the log)"), with no quote, backtick, '$', bracket, backslash or ESC in it, that
+     * is not a cast ("(int) $x") and that no such character follows, so it is no expression
+     * that joins another value to the message ("($x)", "(foo($x))", "(X) 'abc123'").
+     */
+    private const BRACKETED_NOTE = '(?![ \t]*+(?i:int|integer|float|double|real|bool|boolean|string|binary|array|object|unset)[ \t]*+\))'
+        .'[^()"\'`$\\\\\x1B\r\n]{1,64}+\)(?![ \t]*+["\'`$(\\\\\x1B])';
 
     /** The words of a message value; see QUOTED_SENTENCE. */
     private const SENTENCE = '(?:[A-Z][a-z]*+|[A-Z]{2,5}+)(?:[ \t]++(?:[a-z][a-z-]*+(?:\'[a-z]++)?|\d{1,3}+),?){2,}+\.?';
@@ -567,7 +599,7 @@ class MessageHelper
      * (ENCLOSING_END). isStatusPhrase() decides whether its words make it an outcome
      * message.
      */
-    private const QUOTED_PHRASE = '/\G(?:(\\\\?["\'])('.self::PHRASE_WORDS.')[.!]?\1'.self::NOT_CONCATENATED.'|('.self::PHRASE_WORDS.')[.!]?(?=[ \t]*+(?:[\r\n]|\z)|'.self::ENCLOSING_END.'))/A';
+    private const QUOTED_PHRASE = '/\G(?:(\\\\?["\'])('.self::PHRASE_WORDS.')[.!]?\1'.self::NOT_CONCATENATED.'|(?<bare>'.self::PHRASE_WORDS.')[.!]?(?=[ \t]*+(?:[\r\n]|\z)|'.self::ENCLOSING_END.'))/A';
 
     private const PHRASE_WORDS = '(?:[A-Z]?[a-z]++|[A-Z]{2,5}+)(?:[ \t]++(?:[A-Z]?[a-z]++|[A-Z]{2,5}+)){0,3}+';
 
@@ -1022,12 +1054,15 @@ class MessageHelper
             return null;
         }
 
+        if ($matches === []) {
+            return $message;
+        }
+
         $output = '';
         $cursor = 0;
         // Where the first key of a secret could start: a Bearer token after it may sit in
         // that key's value, however far from it, so its closing quote is not trusted.
-        $found = preg_match(self::KEY_CANDIDATE, $message, $key, PREG_OFFSET_CAPTURE);
-        $firstKey = $found === 0 ? PHP_INT_MAX : ($found === 1 ? $key[0][1] : 0);
+        $firstKey = self::firstSecretKey($message);
         // An escape sequence may part such a key from its separator, which hides it here.
         $firstEscape = strpos($message, "\x1B");
         $firstEscape = $firstEscape === false ? PHP_INT_MAX : $firstEscape;
@@ -1038,6 +1073,32 @@ class MessageHelper
         }
 
         return $output.substr($message, $cursor);
+    }
+
+    /**
+     * The offset of the first key candidate (KEY_CANDIDATE) whose key may name a secret in
+     * either form (ASSIGNMENT_KEY or COLON_KEY), PHP_INT_MAX when there is none, or 0 when
+     * a pattern fails to run (fails closed: no closing quote is then trusted). A candidate
+     * that names none (primary_key =>) is passed over. Each search resumes after the
+     * previous candidate, so a run of many stays linear.
+     */
+    private static function firstSecretKey(string $message): int
+    {
+        $offset = 0;
+
+        while (($found = preg_match(self::KEY_CANDIDATE, $message, $key, PREG_OFFSET_CAPTURE, $offset)) === 1) {
+            $tail = self::keyTail($key['key'][0]);
+            $assignment = preg_match(self::ASSIGNMENT_KEY, $tail);
+            $colon = preg_match(self::COLON_KEY, $tail);
+
+            if ($assignment !== 0 || $colon !== 0) {
+                return $assignment === false || $colon === false ? 0 : $key[0][1];
+            }
+
+            $offset = $key[0][1] + strlen($key[0][0]);
+        }
+
+        return $found === 0 ? PHP_INT_MAX : 0;
     }
 
     /**
@@ -1699,7 +1760,8 @@ class MessageHelper
             $quoteStart = $start - strlen($close);
             $quoteMissed = $open === '' && $close !== '' && $run !== null && $run[1] === $quoteStart && substr($message, $quoteStart, strlen($close)) === $close;
             $open = $quoteMissed ? $close : $open;
-            $enclosing = $close === '' ? '' : self::enclosingQuote($message, $quoteMissed ? $quoteStart : $start);
+            $enclosing = $close !== '' ? self::enclosingQuote($message, $quoteMissed ? $quoteStart : $start)
+                : ($open === '' ? self::quoteBefore($message, $start) : '');
             $redaction = $names === true ? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart, $sequences, $enclosing) : null;
             $failed = $names === null || $redaction === false;
 
@@ -1731,6 +1793,34 @@ class MessageHelper
         $at = $start - strlen($quote);
 
         return $at === 0 || self::isEscapeRunEdge($message[$at - 1]) || str_contains(':=>,[{(', $message[$at - 1]) ? $quote : '';
+    }
+
+    /**
+     * The quote, or JSON-escaped quote, that opens a string an unquoted key at $start sits
+     * in after other text (['msg' => 'a|token:b'], {"msg":"a|token:b"}), or '' when there
+     * is none: the nearest quote within QUOTE_BEFORE_REACH bytes before the key, with no
+     * line break between, after an opener (as enclosingQuote() reads one, blanks allowed in
+     * between). The quote of a string that closed before the key has text in front of it,
+     * not an opener ('v', token: x); one that is not closing is read as before, since
+     * enclosedLength() takes a quote only when AFTER_CLOSING_QUOTE follows it. Bounded,
+     * so a run of many keys stays linear.
+     */
+    private static function quoteBefore(string $message, int $start): string
+    {
+        $from = max(0, $start - self::QUOTE_BEFORE_REACH);
+        $gap = strcspn(strrev(substr($message, $from, $start - $from)), "\"'\\\r\n");
+        $at = $start - $gap - 1;
+
+        if ($gap === $start - $from || ($message[$at] !== '"' && $message[$at] !== "'")) {
+            return '';
+        }
+
+        $quote = $at > 0 && $message[$at - 1] === '\\' ? '\\'.$message[$at] : $message[$at];
+        $before = $at - strlen($quote) + 1;
+        $blanks = strspn(strrev(substr($message, max(0, $before - 16), min(16, $before))), " \t");
+        $before -= $blanks;
+
+        return $before === 0 || self::isEscapeRunEdge($message[$before - 1]) || str_contains(':=>,[{(', $message[$before - 1]) ? $quote : '';
     }
 
     /**
@@ -1883,8 +1973,12 @@ class MessageHelper
         // (password: "Wrong password") are one: a sentence there may state the secret
         // (password: "The password is sunshine."). The phrase is read in the message, as the
         // floor reads it (isKeptFloorValue()), so one with an escape sequence is redacted.
+        // A full stop and then a quote may end the string the key sits in, whose quote opens
+        // the key (['msg' => 'password: "Wrong password".']) or comes before it (enclosingQuote()).
+        $around = $close === '' && in_array($open, ['"', "'", '\\"', "\\'"], true) ? $open : $enclosing;
+
         if ($close === '' && ! str_contains($sep, '=')
-            && (self::isStockMessage($view, $viewOffset, $key, '') || self::isPhraseValue($message, $offset, $key, '', true))) {
+            && (self::isStockMessage($view, $viewOffset, $key, '', $around) || self::isPhraseValue($message, $offset, $key, '', true, $around))) {
             return self::keptMessage($message, $offset);
         }
 
@@ -2280,7 +2374,8 @@ class MessageHelper
      */
     private static function isMessageValue(string $view, int $offset, string $key, string $enclosing): bool
     {
-        if (preg_match(self::QUOTED_SENTENCE, $view, $sentence, 0, $offset) === 1 && self::isMessageSentence(rtrim($sentence[0], '"\'\\'), $key)) {
+        if (preg_match(self::QUOTED_SENTENCE, $view, $sentence, 0, $offset) === 1 && self::closesAround($sentence, $enclosing)
+            && self::isMessageSentence(rtrim($sentence[0], '"\'\\'), $key)) {
             return true;
         }
 
@@ -2300,22 +2395,38 @@ class MessageHelper
      * isStatusPhrase()). After an unquoted key and ':' ($colonForm) only a quoted one of two
      * words or more without a PHRASE_VERB: a single word (token: "Expired") and a phrase
      * with is, has or been (password: "The password has expired.") are redacted there.
+     * $around is the quote of the string the key sits in, when that is not $enclosing
+     * (the colon form: ['msg' => 'password: "Wrong password".']); see closesAround().
      */
-    private static function isPhraseValue(string $text, int $offset, string $key, string $enclosing, bool $colonForm = false): bool
+    private static function isPhraseValue(string $text, int $offset, string $key, string $enclosing, bool $colonForm = false, ?string $around = null): bool
     {
-        if (preg_match(self::QUOTED_PHRASE, $text, $phrase, 0, $offset) !== 1 || ! self::endsWith($phrase, $enclosing)
+        if (preg_match(self::QUOTED_PHRASE, $text, $phrase, 0, $offset) !== 1 || ! self::endsWith($phrase, $enclosing) || ! self::closesAround($phrase, $around ?? $enclosing)
             || ($colonForm && (($phrase[1] ?? '') === '' || preg_match(self::PHRASE_VERB, $phrase[0]) !== 0))) {
             return false;
         }
 
-        return self::isStatusPhrase(($phrase[2] ?? '') !== '' ? $phrase[2] : $phrase[3] ?? '', $key, ! $colonForm && ($phrase['enclosing'] ?? '') === '');
+        return self::isStatusPhrase(($phrase[2] ?? '') !== '' ? $phrase[2] : $phrase['bare'] ?? '', $key, ! $colonForm && ($phrase['enclosing'] ?? '') === '');
     }
 
     /** Whether the value at $offset of $view is one of Laravel's stock password messages (LARAVEL_AUTH_MESSAGE) under a password key. */
-    private static function isStockMessage(string $view, int $offset, string $key, string $enclosing): bool
+    private static function isStockMessage(string $view, int $offset, string $key, string $enclosing, ?string $around = null): bool
     {
         return preg_match(self::PASSWORD_KEY_WORD, self::keyWord($key)) === 1
-            && preg_match(self::LARAVEL_AUTH_MESSAGE, $view, $stock, 0, $offset) === 1 && self::endsWith($stock, $enclosing);
+            && preg_match(self::LARAVEL_AUTH_MESSAGE, $view, $stock, 0, $offset) === 1 && self::endsWith($stock, $enclosing)
+            && self::closesAround($stock, $around ?? $enclosing);
+    }
+
+    /**
+     * Whether a quote that NOT_CONCATENATED read right after a message's full stop (its
+     * "closer") is $around, the quote that opened the string the key sits in: inside that
+     * string the same quote can only close it. Any other quote may open a second literal
+     * ("Wrong password".' abc123'). True when no such quote was read.
+     *
+     * @param array<array-key, string> $match
+     */
+    private static function closesAround(array $match, string $around): bool
+    {
+        return in_array($match['closer'] ?? '', ['', $around], true);
     }
 
     /**
