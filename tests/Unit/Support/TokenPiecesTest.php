@@ -366,6 +366,288 @@ class TokenPiecesTest extends TestCase
         }
     }
 
+    #[DataProvider('readersOfUseStatements')]
+    public function testUseStatementsAroundAMultiMegabyteClassmapAreReadWithinA128MegabyteLimit(string $method): void
+    {
+        // Made here, as a child that runs out of memory would leave it behind.
+        $file = (string) tempnam(sys_get_temp_dir(), 'shieldci');
+
+        try {
+            $this->assertSame('as expected', $this->runInASubprocess('128M', 'readUseStatements', "{$method} {$file}"));
+        } finally {
+            unlink($file);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function readersOfUseStatements(): array
+    {
+        return [
+            'extractImports' => ['extractImports'],
+            'extractUseStatements' => ['extractUseStatements'],
+            'extractImportsFromSource' => ['extractImportsFromSource'],
+            'extractUseStatementsFromSource' => ['extractUseStatementsFromSource'],
+        ];
+    }
+
+    /**
+     * 5 MB of one array between `use` statements, as a file, or as source and as a fragment
+     * without an open tag (#323).
+     *
+     * @param  string  $methodAndFile  The extractor and a file to write to, with a space between
+     */
+    public static function readUseStatements(string $methodAndFile): string
+    {
+        [$method, $file] = explode(' ', $methodAndFile, 2);
+        $bs = chr(92);
+        $code = "namespace App;\nuse Foo{$bs}Bar;\n\$map = array(\n".self::classmapEntries().");\nuse Baz{$bs}{Qux, Quux as Q};\nclass A { use T; }";
+        $expected = str_starts_with($method, 'extractImports')
+            ? ['Bar' => "Foo{$bs}Bar", 'Qux' => "Baz{$bs}Qux", 'Q' => "Baz{$bs}Quux"]
+            : ["Foo{$bs}Bar", "Baz{$bs}{Qux, Quux as Q}", 'T'];
+        $extract = [FileParser::class, $method];
+        \assert(is_callable($extract));
+
+        if (str_ends_with($method, 'FromSource')) {
+            $asExpected = $extract("<?php\n{$code}") === $expected && $extract($code) === $expected;
+        } else {
+            file_put_contents($file, "<?php\n{$code}");
+            $asExpected = $extract($file) === $expected;
+        }
+
+        return $asExpected ? 'as expected' : 'something else';
+    }
+
+    #[DataProvider('readersOfUseStatements')]
+    public function testEmptyTraitConflictBlockBeforeAMultiMegabyteArrayFitsIn128M(string $method): void
+    {
+        // Made here, as a child that runs out of memory would leave it behind.
+        $file = (string) tempnam(sys_get_temp_dir(), 'shieldci');
+
+        try {
+            $this->assertSame('as expected', $this->runInASubprocess('128M', 'readEmptyTraitConflictBlock', "{$method} {$file}"));
+        } finally {
+            unlink($file);
+        }
+    }
+
+    /**
+     * A trait `use` whose statement ends at an empty conflict block, then 5 MB of one array
+     * without a `;` or close tag: the walk must not wait for one to read the `use`.
+     *
+     * @param  string  $methodAndFile  The extractor and a file to write to, with a space between
+     */
+    public static function readEmptyTraitConflictBlock(string $methodAndFile): string
+    {
+        [$method, $file] = explode(' ', $methodAndFile, 2);
+        $bs = chr(92);
+        $entries = '';
+        for ($i = 0; strlen($entries) < 5_000_000; $i++) {
+            $entries .= "'Vendor{$bs}{$bs}Class{$i}' => __DIR__ . '/../vendor/pkg/src/Class{$i}.php',\n";
+        }
+        $code = "<?php\nnamespace App;\nuse Foo{$bs}Bar;\nclass C\n{\n    use T {}\n    public static \$classMap = array(\n{$entries});\n}\n";
+        $expected = str_starts_with($method, 'extractImports') ? ['Bar' => "Foo{$bs}Bar"] : ["Foo{$bs}Bar", 'T'];
+        $extract = [FileParser::class, $method];
+        \assert(is_callable($extract));
+
+        if (str_ends_with($method, 'FromSource')) {
+            return $extract($code) === $expected ? 'as expected' : 'something else';
+        }
+
+        file_put_contents($file, $code);
+
+        return $extract($file) === $expected ? 'as expected' : 'something else';
+    }
+
+    /**
+     * Reading a fragment without an open tag lexes it again behind one, and the first lexing's
+     * pieces, a copy of the whole input among them, must not be held meanwhile. Measured in
+     * subprocesses, as memory_reset_peak_usage() needs PHP 8.2.
+     */
+    public function testTaglessFragmentCostsNoMoreThanTheSameSourceWithItsTag(): void
+    {
+        $withTag = (int) $this->runInASubprocess('128M', 'measureClassLikesOfGeneratedSource', 'tagged');
+        $tagless = (int) $this->runInASubprocess('128M', 'measureClassLikesOfGeneratedSource', 'tagless');
+
+        $this->assertLessThan($withTag + 9_000_000, $tagless, sprintf('tagged %.1f MB, tagless %.1f MB', $withTag / 1048576, $tagless / 1048576));
+    }
+
+    /**
+     * The peak memory extractClassLikesFromSource() takes beyond its input: 8 MB of digits.
+     */
+    public static function measureClassLikesOfGeneratedSource(string $form): string
+    {
+        $code = "// @generated - do not edit; use the source class in namespace App instead\nreturn [";
+        for ($i = 0; strlen($code) < 8_000_000; $i++) {
+            $code .= ($i % 10).',';
+        }
+        $code = ($form === 'tagged' ? "<?php\n" : '').$code.'0];';
+        FileParser::extractClassLikesFromSource('<?php class Warm {}');
+        gc_collect_cycles();
+        $base = memory_get_usage();
+
+        return FileParser::extractClassLikesFromSource($code) === [] ? (string) (memory_get_peak_usage() - $base) : 'something else';
+    }
+
+    #[DataProvider('denseGeneratedSources')]
+    public function testDenseGeneratedSourceIsReadWithinA128MegabyteLimit(string $shape): void
+    {
+        $this->assertSame('as expected', $this->runInASubprocess('128M', 'readDenseGeneratedSource', $shape));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function denseGeneratedSources(): array
+    {
+        return ['a minified class' => ['minified'], 'rows of integers' => ['integers']];
+    }
+
+    /**
+     * Generated code of short tokens, about one for every two bytes: 1 MB of a minified class
+     * and 8 MB of a table of integers, with the words the extractors look for in a comment. Read
+     * in windows of TokenPieces' size, as the extractors of declarations always were.
+     */
+    public static function readDenseGeneratedSource(string $shape): string
+    {
+        $bs = chr(92);
+
+        if ($shape === 'minified') {
+            $code = "<?php namespace A;use B{$bs}C;class D{function f(\$a,\$b){".str_repeat('$a=$b?1:2;$c=[$a,$b,0];', 43479).'}}';
+            $asExpected = FileParser::extractClassLikesFromSource($code) === [['name' => "A{$bs}D", 'kind' => 'class']]
+                && FileParser::extractFullyQualifiedClassNameFromSource($code) === "A{$bs}D"
+                && FileParser::extractImportsFromSource($code) === ['C' => "B{$bs}C"]
+                && FileParser::extractUseStatementsFromSource($code) === ["B{$bs}C"];
+        } else {
+            $code = "<?php\n// @generated - do not edit; use the source class in namespace App instead\nreturn [\n";
+            for ($i = 0; strlen($code) < 8_000_000; $i++) {
+                $code .= '    '.implode(', ', range($i % 256, $i % 256 + 15)).",\n";
+            }
+            $code .= "0];\n";
+            $asExpected = FileParser::extractNamespaceFromSource($code) === null
+                && FileParser::extractClassLikesFromSource($code) === []
+                && FileParser::extractImportsFromSource($code) === []
+                && FileParser::extractUseStatementsFromSource($code) === [];
+        }
+
+        return $asExpected ? 'as expected' : 'something else';
+    }
+
+    /**
+     * @param  array<string, string>  $imports
+     * @param  list<string>  $statements
+     */
+    #[DataProvider('snippetsWithUseStatements')]
+    public function testTheUseExtractorsReadStatementsAcrossACutAsAWhole(string $snippet, array $imports, array $statements): void
+    {
+        foreach (['<?php ', ''] as $openTag) {
+            foreach ($this->straddling($openTag, $snippet, self::streamedUseLead()) as $at => [, $code]) {
+                $this->assertSame($imports, FileParser::extractImportsFromSource($code), "window ending at byte {$at}");
+                $this->assertSame($statements, FileParser::extractUseStatementsFromSource($code), "window ending at byte {$at}");
+            }
+        }
+    }
+
+    /**
+     * @return array<string, array{string, array<string, string>, list<string>}>
+     */
+    public static function snippetsWithUseStatements(): array
+    {
+        return [
+            'comma lists, a group and a trait conflict block' => [
+                'namespace App; use Foo\Bar, Baz; use Qux\{Quux as Q, R,}; use function f, g; class A { use T, U { T::x insteadof U; use as protected y; } }',
+                ['Bar' => 'Foo\Bar', 'Baz' => 'Baz', 'Q' => 'Qux\Quux', 'R' => 'Qux\R'],
+                ['Foo\Bar, Baz', 'Qux\{Quux as Q, R,}', 'function f, g', 'T, U'],
+            ],
+            'braced namespaces and labels' => [
+                'namespace A { a: b: use B\C, D; f(1, 2); } namespace { use E, F\{G}; function h() { use X; } } namespace I; use J;',
+                ['C' => 'B\C', 'D' => 'D', 'J' => 'J'],
+                ['B\C, D', 'E, F\{G}', 'X', 'J'],
+            ],
+            'an import run into a namespace' => [
+                'use A, B namespace C; use D, E; use F\{G, H} namespace { use I; }',
+                ['D' => 'D', 'E' => 'E', 'I' => 'I'],
+                ['A, B namespace C', 'D, E', 'F\{G, H} namespace', 'I'],
+            ],
+            'comments inside the statements' => [
+                "use A\\{/* b, c; */ B, C /* , */}; use D /* ; */ as E, F; use G, // h;\n H;",
+                ['B' => 'A\B', 'C' => 'A\C', 'E' => 'D', 'F' => 'F', 'G' => 'G', 'H' => 'H'],
+                ['A\{  B, C  }', 'D   as E, F', "G,  \n H"],
+            ],
+            'closures, strings and stray braces' => [
+                '$f = function () use ($a, $b) { return [1, 2]; }; use K\{L, M}; $s = "x, {$y[1]}, z"; } use N, O; f(use: 1, 2); f(namespace: 3, 4);',
+                ['L' => 'K\L', 'M' => 'K\M', 'N' => 'N', 'O' => 'O'],
+                ['K\{L, M}', 'N, O'],
+            ],
+            'statements PHP rejects' => [
+                'use A as Self, B; use namespace\C, D; use \E\{F, G}; use H \ I, J; use K; use L as M, N as m;',
+                ['F' => 'E\F', 'G' => 'E\G', 'K' => 'K', 'M' => 'L'],
+                ['A as Self, B', 'namespace\C, D', '\E\{F, G}', 'H \ I, J', 'K', 'L as M, N as m'],
+            ],
+            'namespaces that declare nothing' => [
+                'use A; namespace; use B, C; namespace, D; use E; namespace F { use G; }',
+                ['A' => 'A', 'B' => 'B', 'C' => 'C', 'E' => 'E', 'G' => 'G'],
+                ['A', 'B, C', 'E', 'G'],
+            ],
+            'an unterminated statement at the end' => ['use A; use B, C', ['A' => 'A'], ['A']],
+        ];
+    }
+
+    /**
+     * A statement or block that runs on over several pieces is read as one.
+     *
+     * @param  array<string, string>  $imports
+     * @param  list<string>  $statements
+     */
+    #[DataProvider('useStatementsLongerThanAPiece')]
+    public function testTheUseExtractorsReadAStatementLongerThanAPieceAsAWhole(string $code, array $imports, array $statements): void
+    {
+        $code = self::streamedUseLead().$code;
+
+        foreach (['<?php ', ''] as $openTag) {
+            $this->assertSame($imports, FileParser::extractImportsFromSource($openTag.$code));
+            $this->assertSame($statements, FileParser::extractUseStatementsFromSource($openTag.$code));
+        }
+    }
+
+    /**
+     * @return array<string, array{string, array<string, string>, list<string>}>
+     */
+    public static function useStatementsLongerThanAPiece(): array
+    {
+        $names = array_map(static fn (int $n): string => "A{$n}", range(0, 11999));
+        $list = implode(', ', $names); // over 90 KB, more than a window
+        $imports = array_combine($names, $names);
+        $grouped = array_combine($names, array_map(static fn (string $name): string => "P\\{$name}", $names));
+
+        return [
+            'a comma list' => ["namespace N; use {$list}; class X { use T; }", $imports, [$list, 'T']],
+            'a group' => ["use P\\{{$list}};", $grouped, ["P\\{{$list}}"]],
+            'a list run into a namespace' => ["use {$list} namespace M; use B;", ['B' => 'B'], ["{$list} namespace M", 'B']],
+            'a list left unterminated' => ["use B; use {$list}", ['B' => 'B'], ['B']],
+            'a trait use list' => ["class X { use {$list} { A0::f insteadof A1; } }", [], [$list]],
+            'a braced namespace around an array' => ["namespace M { \$map = [{$list}]; use B; } use C;", ['B' => 'B', 'C' => 'C'], ['B', 'C']],
+        ];
+    }
+
+    /**
+     * Whether source is a fragment is decided by any open tag in it, however far in.
+     */
+    public function testTheUseExtractorsTellATemplateFromAFragmentWhateverItsLength(): void
+    {
+        foreach ([1, intdiv(self::useLexedWholeUpTo(), 9) + 1] as $times) {
+            $html = str_repeat("use H; <b>text, text;</b>\n", $times);
+            $this->assertSame(['B' => 'A\B'], FileParser::extractImportsFromSource("{$html}<?php use A\\B;"));
+            $this->assertSame(['A\B'], FileParser::extractUseStatementsFromSource("{$html}<?php use A\\B;"));
+
+            $statements = str_repeat("f(1, 2);\n", $times);
+            $this->assertSame(['B' => 'A\B'], FileParser::extractImportsFromSource("{$statements}use A\\B;"));
+            // An open tag in a string makes it a template, read from that tag on.
+            $this->assertSame(['C'], FileParser::extractUseStatementsFromSource("use A; {$statements}\$a = '<?php use C;'; use B;"));
+        }
+    }
+
     public function testExtractMethodParametersReadsASignatureAcrossACutAsAWhole(): void
     {
         $snippet = '#[A(1, [2])] function f(int $a = [1, 2][0], #[B(3, 4)] $b = "x, {$c[1]}, y", /* $d, */ ...$e) { g($h, 1); }';
@@ -570,21 +852,46 @@ class TokenPiecesTest extends TestCase
 
     /**
      * $snippet after a statement with one long string, as long as it takes for the first window
-     * to end at each byte of the snippet, and once so short that there is one window only (-1).
+     * after $lead to end at each byte of the snippet, and once so short that there is one window
+     * only (-1). $lead ends where a window does, see streamedUseLead().
      *
      * @return \Generator<int, array{string, string}>  What is in front of the snippet, and the source
      */
-    private function straddling(string $openTag, string $snippet): \Generator
+    private function straddling(string $openTag, string $snippet, string $lead = ''): \Generator
     {
-        // A tagless input is lexed with the open tag its callers put in front of it.
-        $around = strlen("<?php \$p = '';");
+        // A tagless input is lexed with the open tag its callers put in front of it, in the
+        // first window: one after $lead starts at the long string.
+        $around = strlen(($lead === '' ? '<?php ' : '')."\$p = '';");
 
         for ($at = -1; $at <= strlen($snippet); $at++) {
             $length = $at === -1 ? 1 : TokenPieces::WINDOW - $around - $at;
-            $pad = "{$openTag}\$p = '".str_repeat('x', $length)."';";
+            $pad = "{$openTag}{$lead}\$p = '".str_repeat('x', $length)."';";
 
             yield $at => [$pad, $pad.$snippet];
         }
+    }
+
+    /**
+     * Bytes of source the `use` extractors lex whole rather than a piece at a time.
+     */
+    private static function useLexedWholeUpTo(): int
+    {
+        $bytes = (new \ReflectionClassConstant(FileParser::class, 'USE_LEXED_WHOLE_UP_TO'))->getValue();
+        \assert(is_int($bytes));
+
+        return $bytes;
+    }
+
+    /**
+     * Statements of one long string each, more than the `use` extractors lex whole, so that
+     * what follows is lexed a piece at a time. Each is over half a window long, and a window
+     * from its start ends in the next: every piece is one statement.
+     */
+    private static function streamedUseLead(): string
+    {
+        $statement = "\$t = '".str_repeat('z', 60000)."';";
+
+        return str_repeat($statement, intdiv(self::useLexedWholeUpTo(), strlen($statement)) + 1);
     }
 
     private function runInASubprocess(string $memoryLimit, string $function, string $argument): string
