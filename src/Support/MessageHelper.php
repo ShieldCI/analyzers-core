@@ -228,6 +228,42 @@ class MessageHelper
     private const BARE_KEY_WORDS = ['password', 'passwd', 'passphrase', 'pwd', 'secret', 'token', 'credential'];
 
     /**
+     * A key=value pair as a blank-separated word, anchored where the word starts: user=bob,
+     * --user=bob, (user=bob, $user=bob, user[name]=bob, or a pair within the word after a
+     * query character or a quote ({"message":"user=bob, 'user=bob, `user=bob, <user=bob,
+     * /login?user=bob, &a=b); see followsKeyedValue(). It starts prose, as it would alone,
+     * when its key carries a message (error=invalid, error_msg=bad: MESSAGE_KEY,
+     * MESSAGE_KEY_PART) or its value opens a quote (msg="Invalid) or is one capitalised
+     * word (msg=Unexpected).
+     */
+    private const KEYED_PAIR_START = '/\G(?:[(\[{$]?+|\S*?[?&"\'`<])-*+(?!'.self::MESSAGE_KEY.'(?:\[[\w.-]*+\])*+=|[\w.-]*?'.self::MESSAGE_KEY_PART.')'
+        .'[\w.-]++(?:\[[\w.-]*+\])*+=(?![\\\\"\'`]|[A-Z][a-z]*+(?!\S))/A';
+
+    /**
+     * Keys whose value is a message (logfmt's msg=, error=, reason=), whole and in any case.
+     */
+    private const MESSAGE_KEY = '(?i:msg|errmsg|message|error|err|reason|details?+|description|desc|cause|status|text|title|summary|hint)';
+
+    /**
+     * A message word as one part of a key, split at _ . - or a camel-case boundary
+     * (error_msg, errorMessage, error.message, errors, exception, failure_reason, event).
+     */
+    private const MESSAGE_KEY_PART = '(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))(?i:msg|message|error|err|exception|failure|reason|event|detail)(?i:s)?+(?![a-z0-9])';
+
+    /**
+     * What may follow the closing quote of a value that ends a sentence ("x".), as
+     * isBoundedValue() reads it: an ellipsis, a full stop, '!', '?', ';', or ':' before a
+     * blank or the end.
+     */
+    private const SENTENCE_AFTER_QUOTE = '/\G(?:\.{1,3}+|[!?;]|\xE2\x80\xA6|:(?=[ \t]|\z))?+'.self::AFTER_CLOSING_QUOTE.'/';
+
+    /**
+     * A key and an assignment separator that end a value (password: "x token=), whose
+     * own value could start on the next line; see isBoundedValue().
+     */
+    private const ASSIGNMENT_AT_END = '/(?<![\w.\\\\-])(?<open>(?<!\x1B)\[["\']?|\\\\?["\']|`)?(?<key>[\w.-]++)(?<close>["\']?\]|\\\\?["\']|`)?[ \t]*+(?:=>|==?+)[ \t]*+\z/';
+
+    /**
      * A key and its separator. The key may sit in quotes (also JSON-escaped ones),
      * backticks or brackets (SQL, print_r, var_dump); it is a possessive run, so a
      * long word is scanned once, and it must end the way a key word ends, so most
@@ -1739,6 +1775,7 @@ class MessageHelper
         [$view, $runs] = $guarded ?? ['', []];
         $failed = $guarded === null;
         $found = 0;
+        $afterValue = false;
         $sequences = self::stringSequences($message);
 
         // One candidate at a time: the search resumes after the separator, or after a
@@ -1747,7 +1784,7 @@ class MessageHelper
             $start = $candidate[0][1];
             $valueStart = $start + strlen($candidate[0][0]);
             [$open, $key, $close, $sep] = [$candidate['open'][0], $candidate['key'][0], $candidate['close'][0], $candidate['sep'][0]];
-            $names = self::namesSecret($message, $start, $open, $key, $close, $sep);
+            $names = self::namesSecret($message, $start, $open, $key, $close, $sep, $cursor, $afterValue);
             $viewStart = self::viewOffset($runs, $nextRun, $valueStart);
             // A key that an escape run parts from the quote opening its string
             // ({"message":"\e[1mtoken=x"}, where the key starts in the run's "1m") is
@@ -1763,7 +1800,15 @@ class MessageHelper
             $enclosing = $close !== '' ? self::enclosingQuote($message, $quoteMissed ? $quoteStart : $start)
                 : ($open === '' ? self::quoteBefore($message, $start) : '');
             $redaction = $names === true ? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart, $sequences, $enclosing) : null;
-            $failed = $names === null || $redaction === false;
+            // A key read as one only after a keyed value (user=bob password: x) was prose
+            // before, so its value is taken only when it hides something and, unless it is
+            // bounded (isBoundedValue()), holds no other key, which then stays that key's to
+            // judge, as before.
+            $inner = $afterValue && is_array($redaction) && ! self::isBoundedValue($message, $valueStart, $redaction[0])
+                ? preg_match(self::KEY_CANDIDATE, $message, $next, PREG_OFFSET_CAPTURE, $valueStart) : 0;
+            $redaction = is_array($redaction) && $afterValue && ($redaction[1] === substr($message, $valueStart, $redaction[0])
+                || ($inner === 1 && $next[0][1] < $valueStart + $redaction[0])) ? null : $redaction;
+            $failed = $names === null || $redaction === false || $inner === false;
 
             if (is_array($redaction)) {
                 $output .= substr($message, $cursor, $valueStart - $cursor).$redaction[1];
@@ -1831,10 +1876,15 @@ class MessageHelper
      * "client secret:"; a compound key (api_key, DB_PASSWORD) is always a key. A
      * "_confirmation" suffix is ignored. A quoted Composer package name before a
      * Composer value ("vendor/jwt-auth": "^2.0", isPackageEntry()) is no secret key.
+     * The word in front is no prose when it ends a key=value pair or the value last
+     * redacted, which ends at $redactedEnd (user=bob password: x, followsKeyedValue());
+     * $afterValue then tells the caller so (see redactKeyedSecrets()).
      * Returns null when the pattern fails to run.
      */
-    private static function namesSecret(string $message, int $start, string $open, string $key, string $close, string $sep): ?bool
+    private static function namesSecret(string $message, int $start, string $open, string $key, string $close, string $sep, int $redactedEnd, bool &$afterValue): ?bool
     {
+        $afterValue = false;
+
         if (self::isPackageEntry($message, $start, $key, $close, $sep)) {
             return false;
         }
@@ -1850,8 +1900,61 @@ class MessageHelper
         $afterWord = strlen($before) >= 2 && strpbrk(substr($before, -1), " \t") !== false
             && strspn($before[strlen($before) - 2], self::WORD_CHARACTERS) === 1; // ASCII only, whatever the locale
 
-        return substr($before, -1) !== '/'
-            && ! ($afterWord && self::isBareKeyWord($key) && strcasecmp(substr($before, -7, 6), 'client') !== 0);
+        $prose = $afterWord && self::isBareKeyWord($key) && strcasecmp(substr($before, -7, 6), 'client') !== 0;
+        $afterValue = $prose && self::followsKeyedValue($message, $start - 1, $redactedEnd);
+
+        return substr($before, -1) !== '/' && (! $prose || $afterValue);
+    }
+
+    /**
+     * Whether the $length bytes at $offset hold all that a key inside them could redact:
+     * one quoted string whose closing quote ends it, also before sentence punctuation
+     * (password: 'p@ss word: x', password: "my key: x".; SENTENCE_AFTER_QUOTE), or a value
+     * that runs to the end of its line, unless it ends in a secret key's assignment, whose
+     * value could start on the next line (password: "x token=). A pattern that fails to
+     * run reads as "not bounded" (the caller's own check then runs).
+     */
+    private static function isBoundedValue(string $message, int $offset, int $length): bool
+    {
+        $quote = $message[$offset] ?? '';
+        $end = $offset + $length;
+
+        if ($length >= 2 && ($quote === '"' || $quote === "'") && $message[$end - 1] === $quote
+            && preg_match(self::SENTENCE_AFTER_QUOTE, $message, $unused, 0, $end) === 1) {
+            return true;
+        }
+
+        if ($end !== strlen($message) && $message[$end] !== "\r" && $message[$end] !== "\n") {
+            return false;
+        }
+
+        // Key words are short (keyTail()), so the last bytes decide.
+        $found = preg_match(self::ASSIGNMENT_AT_END, substr($message, max($offset, $end - 128), min($length, 128)), $assignment);
+
+        return $found === 0 || ($found === 1 && preg_match(self::ASSIGNMENT_KEY, self::keyTail($assignment['key'])) === 0);
+    }
+
+    /**
+     * Whether the word that ends right before the blank at $blank is a value rather than
+     * prose: the end of the value last redacted ($redactedEnd), or of a key=value pair
+     * whose value does not start prose (KEYED_PAIR_START).
+     * Only a single-word key after a word gets here, and the word lies between that key
+     * and the one before it, so each byte is read back at most once and a long run stays
+     * linear. A pattern that fails to run reads as a value (fails closed).
+     */
+    private static function followsKeyedValue(string $message, int $blank, int $redactedEnd): bool
+    {
+        if ($blank === $redactedEnd) {
+            return true;
+        }
+
+        $word = $blank;
+
+        while ($word > 0 && strpbrk($message[$word - 1], " \t\r\n\v\f") === false) {
+            $word--;
+        }
+
+        return preg_match(self::KEYED_PAIR_START, $message, $unused, 0, $word) !== 0;
     }
 
     /**
