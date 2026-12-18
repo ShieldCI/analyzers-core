@@ -9,6 +9,7 @@ use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Enums\ParseFailureCause;
 use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\Support\FilamentPanelDetector;
+use ShieldCI\AnalyzersCore\Support\FileParser;
 use ShieldCI\AnalyzersCore\Support\PackageDetector;
 use ShieldCI\AnalyzersCore\Tests\Support\CreatesTestApplication;
 use ShieldCI\AnalyzersCore\Tests\Support\EvaluatesUnderOpenBasedir;
@@ -1152,6 +1153,366 @@ PHP);
 
         $this->assertTrue((new FilamentPanelDetector($parser))->isConfigured($this->testDir));
         $this->assertSame([$providerFile], $parser->recoveries());
+    }
+
+    /**
+     * Filament's base class is Filament\PanelProvider, and a provider may reach it through an
+     * alias or spell it fully qualified. Each is the name PHP resolves, not the name as written,
+     * so a provider that does either is still a panel provider -- in a file that parses and in
+     * one the regex has to read.
+     */
+    #[DataProvider('panelProviderBases')]
+    public function test_recognises_the_panel_provider_base_by_the_name_it_resolves_to(string $imports, string $extends, bool $isPanelProvider): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $providerFile = $filamentDir.'/AdminPanelProvider.php';
+        file_put_contents($providerFile, "<?php\n\nnamespace App\\Providers\\Filament;\n\n{$imports}\n\nclass AdminPanelProvider extends {$extends}\n{\n}\n");
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $parser = new AstParser();
+
+        $this->assertSame($isPanelProvider, (new FilamentPanelDetector($parser))->isConfigured($this->testDir));
+        $this->assertFalse($parser->hasFailure($providerFile));
+    }
+
+    /**
+     * The same names read by the regex fallback, off a file that does not parse. The import is
+     * read by the lexer, which needs no parse either, and a commented-out import is no import.
+     */
+    #[DataProvider('panelProviderBases')]
+    #[DataProvider('panelProviderBasesOnlyTheFallbackCanMisread')]
+    public function test_the_fallback_recognises_the_panel_provider_base_by_the_name_it_resolves_to(string $imports, string $extends, bool $isPanelProvider): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $providerFile = $filamentDir.'/AdminPanelProvider.php';
+        file_put_contents($providerFile, "<?php\n\nnamespace App\\Providers\\Filament;\n\n{$imports}\n\nclass AdminPanelProvider extends {$extends}\n{\n    public function panel(\n}\n");
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $parser = new AstParser();
+
+        $this->assertSame($isPanelProvider, (new FilamentPanelDetector($parser))->isConfigured($this->testDir));
+        $this->assertTrue($parser->hasFailure($providerFile));
+        $this->assertSame($isPanelProvider ? [$providerFile] : [], $parser->recoveries());
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function panelProviderBases(): array
+    {
+        return [
+            'Filament\PanelProvider under an alias' => ['use Filament\PanelProvider as BasePanel;', 'BasePanel', true],
+            'Filament\Panel\PanelProvider under an alias' => ['use Filament\Panel\PanelProvider as BasePanel;', 'BasePanel', true],
+            'Filament\PanelProvider fully qualified' => ['', '\Filament\PanelProvider', true],
+            'Filament\Panel\PanelProvider fully qualified' => ['', '\Filament\Panel\PanelProvider', true],
+            'an alias in another case' => ['use filament\panelprovider as BasePanel;', 'basepanel', true],
+            'a fully qualified name in another case' => ['', '\FILAMENT\PANELPROVIDER', true],
+            'Filament\PanelProvider qualified through an imported namespace' => ['use Filament as F;', 'F\PanelProvider', true],
+            'Filament\PanelProvider imported under its own name' => ['use Filament\PanelProvider;', 'PanelProvider', true],
+            'PanelProvider with no import at all' => ['', 'PanelProvider', true],
+            'an alias for another class' => ['use Illuminate\Support\ServiceProvider as BasePanel;', 'BasePanel', false],
+            'another class called PanelProvider, fully qualified' => ['', '\Other\PanelProvider', false],
+            'a qualified name through an alias for another namespace' => ['use Acme\Panels as Filament;', 'Filament\PanelProvider', false],
+            'Filament\Panel\PanelProvider written relative, as this always read it' => ['', 'Filament\Panel\PanelProvider', true],
+            'Filament\PanelProvider written relative to the namespace' => ['', 'Filament\PanelProvider', false],
+            'Filament\PanelProvider written relative through namespace\\' => ['', 'namespace\Filament\PanelProvider', false],
+        ];
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function panelProviderBasesOnlyTheFallbackCanMisread(): array
+    {
+        return [
+            'a commented-out alias' => ['// use Filament\PanelProvider as BasePanel;', 'BasePanel', false],
+            'an alias imported inside a string' => ["\$stub = 'use Filament\\PanelProvider as BasePanel;';", 'BasePanel', false],
+        ];
+    }
+
+    /**
+     * PHP class names ignore case, and so does the cheap string gate in front of the parse: a
+     * provider whose own name does not repeat the word, and whose base is spelled in another
+     * case, is still a panel provider -- parsed or recovered.
+     */
+    #[DataProvider('panelProviderBasesInAnotherCase')]
+    public function test_a_provider_whose_only_mention_of_the_base_is_in_another_case_is_found(string $imports, string $extends, bool $broken): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $body = $broken ? "{\n    public function panel(\n}\n" : "{\n}\n";
+        file_put_contents($filamentDir.'/Admin.php', "<?php\n\nnamespace App\\Providers\\Filament;\n\n{$imports}\n\nclass Admin extends {$extends}\n{$body}");
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\Admin');
+
+        $this->assertTrue((new FilamentPanelDetector(new AstParser()))->isConfigured($this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function panelProviderBasesInAnotherCase(): array
+    {
+        return [
+            'an alias, parsed' => ['use filament\panelprovider as Base;', 'Base', false],
+            'a fully qualified name, parsed' => ['', '\FILAMENT\PANELPROVIDER', false],
+            'an alias, recovered' => ['use filament\panelprovider as Base;', 'Base', true],
+            'a fully qualified name, recovered' => ['', '\FILAMENT\PANELPROVIDER', true],
+        ];
+    }
+
+    /**
+     * In a file of several namespaces, the recovery reads a class's base against the namespace
+     * and the imports that enclose that class, as PHP does -- not against the file's first
+     * namespace, nor against every namespace's imports merged.
+     */
+    #[DataProvider('panelProvidersAmongSeveralNamespaces')]
+    public function test_the_fallback_resolves_the_base_in_the_namespace_that_declares_the_class(string $source, string $registered, bool $isPanelProvider): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $providerFile = $filamentDir.'/AdminPanelProvider.php';
+        file_put_contents($providerFile, $source."\n{\n    public function panel(\n}\n");
+
+        $this->registerProviderInBootstrap($registered);
+
+        $parser = new AstParser();
+
+        $this->assertSame($isPanelProvider, (new FilamentPanelDetector($parser))->isConfigured($this->testDir));
+        $this->assertTrue($parser->hasFailure($providerFile));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function panelProvidersAmongSeveralNamespaces(): array
+    {
+        return [
+            'an alias an earlier namespace imports' => [
+                "<?php\nnamespace Legacy;\nuse Filament\PanelProvider as Base;\nnamespace App\Providers\Filament;\nuse Illuminate\Support\ServiceProvider as Base;\nclass AdminPanelProvider extends Base",
+                'App\Providers\Filament\AdminPanelProvider',
+                false,
+            ],
+            'an alias the enclosing namespace imports after another one' => [
+                "<?php\nnamespace Legacy;\nuse Illuminate\Support\ServiceProvider as Base;\nnamespace App\Providers\Filament;\nuse Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base",
+                'App\Providers\Filament\AdminPanelProvider',
+                true,
+            ],
+            'a relative name read against an earlier namespace' => [
+                "<?php\nnamespace Filament;\nclass Dummy {}\nnamespace App\Providers\Filament;\nclass AdminPanelProvider extends Panel\PanelProvider",
+                'App\Providers\Filament\AdminPanelProvider',
+                false,
+            ],
+            'a relative name read against its own namespace' => [
+                "<?php\nnamespace App\Providers\Filament;\nclass Dummy {}\nnamespace Filament;\nclass AdminPanelProvider extends Panel\PanelProvider",
+                'Filament\AdminPanelProvider',
+                true,
+            ],
+            'a namespace named by a reserved word' => [
+                "<?php\nnamespace Legacy;\nuse Filament\PanelProvider as Base;\nnamespace Match;\nuse Illuminate\Support\ServiceProvider as Base;\nclass AdminPanelProvider extends Base",
+                'Match\AdminPanelProvider',
+                false,
+            ],
+            'the namespace keyword used as a constant name' => [
+                "<?php\nnamespace App\Providers\Filament;\nuse Filament\PanelProvider as Base;\n\$x = Foo::NAMESPACE and 1;\nclass AdminPanelProvider extends Base",
+                'App\Providers\Filament\AdminPanelProvider',
+                true,
+            ],
+            'Filament\PanelProvider written in the global namespace' => [
+                "<?php\nclass AdminPanelProvider extends Filament\PanelProvider",
+                'AdminPanelProvider',
+                true,
+            ],
+            'a namespace declaration left without its semicolon' => [
+                "<?php\nnamespace App\Providers\Filament\nclass AdminPanelProvider extends PanelProvider",
+                // A declaration the lexer cannot read whole names no namespace, as it never has
+                'AdminPanelProvider',
+                true,
+            ],
+            'a namespace declaration ended by a close tag before HTML' => [
+                "<?php\nnamespace App\Providers\Filament ?>\n<p>x</p>\n<?php\nclass AdminPanelProvider extends PanelProvider",
+                'App\Providers\Filament\AdminPanelProvider',
+                true,
+            ],
+            'a namespace declaration ended by a close tag before another open tag' => [
+                "<?php namespace App\Providers\Filament ?><?php class AdminPanelProvider extends PanelProvider",
+                'App\Providers\Filament\AdminPanelProvider',
+                true,
+            ],
+            'a namespace declaration ended by a close tag before HTML with a quote' => [
+                "<?php\nnamespace App\Providers\Filament ?>\n<p>Don't panic</p>\n<?php use Filament\PanelProvider as Z; class AdminPanelProvider extends Z",
+                'App\Providers\Filament\AdminPanelProvider',
+                true,
+            ],
+            'braced namespaces' => [
+                "<?php\nnamespace Legacy {\nuse Filament\PanelProvider as Base;\n}\nnamespace App\Providers\Filament {\nuse Illuminate\Support\ServiceProvider as Base;\nclass AdminPanelProvider extends Base",
+                'App\Providers\Filament\AdminPanelProvider',
+                false,
+            ],
+        ];
+    }
+
+    /**
+     * An import applies to the code after it, not to a class declared before it, and a trait's
+     * `use` inside a class body is no import at all. The recovery reads a class's base against
+     * the imports above it alone.
+     */
+    #[DataProvider('importsAroundTheProvider')]
+    public function test_the_fallback_reads_a_base_against_the_imports_before_its_class(string $source, bool $isPanelProvider): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $providerFile = $filamentDir.'/AdminPanelProvider.php';
+        file_put_contents($providerFile, "<?php\nnamespace App\\Providers\\Filament;\n".$source);
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $parser = new AstParser();
+
+        $this->assertSame($isPanelProvider, (new FilamentPanelDetector($parser))->isConfigured($this->testDir));
+        $this->assertTrue($parser->hasFailure($providerFile));
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function importsAroundTheProvider(): array
+    {
+        $broken = "\n{\n    public function panel(\n}\n";
+
+        return [
+            'an alias imported after the class' => ["class AdminPanelProvider extends Base{$broken}use Filament\PanelProvider as Base;\n", false],
+            'an alias imported after the class behind a label' => ["class AdminPanelProvider extends Base{$broken}foo: use Filament\PanelProvider as Base;\n", false],
+            'an alias imported before the class behind a label' => ["foo: use Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}", true],
+            'an import left without its semicolon' => ["use Filament\PanelProvider\nclass AdminPanelProvider extends PanelProvider{$broken}", true],
+            'an import ended by a close tag before HTML with a quote' => ["use Filament\PanelProvider ?>\n<p>Don't panic</p>\n<?php\nclass AdminPanelProvider extends PanelProvider{$broken}", true],
+            'an import ended by a close tag before HTML opening a comment' => ["use Foo\Bar ?>\n<p>/* x</p>\n<?php\nclass AdminPanelProvider extends PanelProvider{$broken}", true],
+            'a declaration in HTML after an import ended by a close tag' => ["use Foo\Bar ?>\n<p>class AdminPanelProvider extends PanelProvider</p>\n<?php function x( }\n", false],
+            'an alias imported by a statement ended by a close tag' => ["use Filament\PanelProvider as B ?>\n<p>x</p>\n<?php\nclass AdminPanelProvider extends B{$broken}", true],
+            'an alias imported before the class' => ["use Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}", true],
+            'an alias imported between two classes' => ["class Helper extends Base {}\nuse Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}", true],
+            "a trait's use in an earlier class" => ["class Helper { use Filament\Panel; }\nclass AdminPanelProvider extends Panel\PanelProvider{$broken}", false],
+            "a closure's use before the import" => ["\$f = function () use (\$x) {};\nuse Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}", true],
+        ];
+    }
+
+    /**
+     * The recovery holds no more of a broken file's tokens at once than the lexing it streams
+     * through TokenPieces (#292): a provider followed by some 600 KB of code, with the word
+     * `use` in a comment so an import reader cannot skip it unread, is recovered under a
+     * memory_limit far below what the tokens of the whole file take.
+     *
+     * In a process of its own, so the limit is real and a regression fails as a fatal error
+     * rather than passing on a generous suite limit. The command is an argument list, so no
+     * shell reads PHP_BINARY, whatever its path holds. The parser throws, as a consumer's may,
+     * so the recovery runs alone and the parse's own memory is not what is measured.
+     */
+    public function test_the_fallback_recovers_a_large_broken_provider_in_bounded_memory(): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        file_put_contents(
+            $filamentDir.'/AdminPanelProvider.php',
+            "<?php\nnamespace App\\Providers\\Filament;\n// used\nclass AdminPanelProvider extends PanelProvider { public function panel( }\n\$a = ["
+            .str_repeat("1,2,3,4,5,6,7,8,9,10,\n", 28000)."];\n"
+        );
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $process = proc_open(
+            [
+                PHP_BINARY, '-d', 'memory_limit=48M', '-d', 'xdebug.mode=off', '-d', 'display_errors=stderr',
+                '-r', 'require $argv[1]; echo "\nRESULT> ", var_export((new '.FilamentPanelDetector::class.'(new '.FakeRecordingParser::class.'(new \RuntimeException("parser exploded"))))->isConfigured($argv[2]), true), "\n";',
+                dirname(__DIR__, 3).'/vendor/autoload.php', $this->testDir,
+            ],
+            [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes
+        );
+        $this->assertIsResource($process);
+        $output = stream_get_contents($pipes[1]).stream_get_contents($pipes[2]);
+        proc_close($process);
+
+        $this->assertSame(1, preg_match('/^RESULT> (.*)$/m', $output, $match), $output);
+        $this->assertSame('true', $match[1]);
+    }
+
+    /**
+     * The recovery reads the file's namespaces and imports once, not once per class it finds:
+     * a broken file declaring a thousand classes took seconds when each was resolved by lexing
+     * the source again. CPU time rather than wall clock, so a loaded machine does not decide it,
+     * measured against stripping the same source, which the recovery does once in any case.
+     */
+    public function test_the_fallback_reads_a_file_of_many_classes_in_time_linear_in_its_size(): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $source = "<?php\n\nnamespace App\\Providers\\Filament;\n\n// PanelProvider\n";
+
+        for ($i = 0; $i < 3000; $i++) {
+            $source .= "class C{$i} extends Base{$i} { public function a() { return 1; } }\n";
+        }
+
+        $source .= "class Broken {\n    public function panel(\n}\n";
+        file_put_contents($filamentDir.'/Classes.php', $source);
+
+        $baseline = INF;
+        $elapsed = INF;
+
+        // The fastest of two runs each, so one stall does not decide it.
+        for ($run = 0; $run < 2; $run++) {
+            $start = $this->cpuSeconds();
+            FileParser::stripCommentsAndStrings($source);
+            $baseline = min($baseline, $this->cpuSeconds() - $start);
+
+            $parser = new AstParser();
+            $start = $this->cpuSeconds();
+            $configured = (new FilamentPanelDetector($parser))->isConfigured($this->testDir);
+            $elapsed = min($elapsed, $this->cpuSeconds() - $start);
+
+            $this->assertFalse($configured);
+            $this->assertTrue($parser->hasFailure($filamentDir.'/Classes.php'));
+        }
+
+        // A 1-second floor keeps timer resolution on a fast machine out of the result.
+        $this->assertLessThan(max(50 * $baseline, 1.0), $elapsed, sprintf('%.1f ms against stripping\'s %.1f ms of CPU time', $elapsed * 1e3, $baseline * 1e3));
+    }
+
+    /**
+     * CPU time used by this process. Unlike wall-clock time, other processes on a
+     * loaded machine do not inflate it.
+     */
+    private function cpuSeconds(): float
+    {
+        $usage = getrusage();
+        $this->assertIsArray($usage);
+
+        return $usage['ru_utime.tv_sec'] + $usage['ru_utime.tv_usec'] / 1e6
+            + $usage['ru_stime.tv_sec'] + $usage['ru_stime.tv_usec'] / 1e6;
     }
 
     /**
