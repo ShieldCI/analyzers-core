@@ -42,6 +42,8 @@ interface ParserInterface
     /**
      * Find method calls by name, including nullsafe `?->` calls.
      *
+     * The name is matched case-insensitively, as PHP resolves method names.
+     *
      * @param array<Node> $ast
      * @return array<Node>
      */

@@ -275,6 +275,100 @@ PHP;
         $this->assertEmpty($methods);
     }
 
+    public function testFindMethodsMatchesClassNameCaseInsensitively(): void
+    {
+        $ast = $this->parser->parseCode('<?php class foo { public function bar() {} }');
+
+        $methods = $this->parser->findMethods($ast, 'Foo');
+
+        $this->assertCount(1, $methods);
+        $this->assertSame('bar', $methods[0]->name->name);
+        $this->assertCount(1, $this->parser->findMethods($ast, 'FOO'));
+        $this->assertCount(1, $this->parser->findMethods($ast, 'foo'));
+    }
+
+    public function testFindMethodsFoldsOnlyAsciiCaseLikePhp(): void
+    {
+        $ast = $this->parser->parseCode('<?php class Café { public function bar() {} }');
+
+        $this->assertCount(1, $this->parser->findMethods($ast, 'CAFé'));
+        $this->assertSame([], $this->parser->findMethods($ast, 'CAFÉ'));
+    }
+
+    public function testFindMethodsFindsMethodsOfTraitsEnumsAndInterfaces(): void
+    {
+        $code = <<<'PHP'
+<?php
+trait T { public function fromTrait() {} }
+enum E { case X; public function fromEnum() {} }
+interface I { public function fromInterface(); }
+class C { public function fromClass() {} }
+PHP;
+        $ast = $this->parser->parseCode($code);
+
+        $name = static fn (array $methods): array => array_map(static fn (Stmt\ClassMethod $m) => $m->name->name, $methods);
+
+        $this->assertSame(['fromTrait'], $name($this->parser->findMethods($ast, 't')));
+        $this->assertSame(['fromEnum'], $name($this->parser->findMethods($ast, 'E')));
+        $this->assertSame(['fromInterface'], $name($this->parser->findMethods($ast, 'I')));
+        $this->assertSame(['fromClass'], $name($this->parser->findMethods($ast, 'C')));
+    }
+
+    public function testFindMethodsReturnsMethodsOfEveryClassWithTheName(): void
+    {
+        $code = <<<'PHP'
+<?php
+namespace A { class Foo { public function first() {} } }
+namespace B { class Other { public function other() {} } }
+namespace C { trait foo { public function second() {} } }
+PHP;
+        $ast = $this->parser->parseCode($code);
+
+        $methods = $this->parser->findMethods($ast, 'Foo');
+
+        $this->assertSame(['first', 'second'], array_map(static fn (Stmt\ClassMethod $m) => $m->name->name, $methods));
+    }
+
+    public function testFindMethodsReturnsEachMethodOnceWhenASameNamedClassIsDeclaredInside(): void
+    {
+        $code = '<?php class Foo { public function outer() { class foo { public function inner() {} } } }';
+        $ast = $this->parser->parseCode($code);
+
+        $methods = $this->parser->findMethods($ast, 'Foo');
+
+        $this->assertSame(['outer', 'inner'], array_map(static fn (Stmt\ClassMethod $m) => $m->name->name, $methods));
+    }
+
+    public function testFindMethodsLeavesOutMethodsOfAClassNestedInAMatchingOne(): void
+    {
+        $code = '<?php class Outer { function a() { return new class { function b() {} }; } function c() { class Inner { function d() {} } } }';
+        $ast = $this->parser->parseCode($code);
+
+        $names = static fn (array $methods): array => array_map(static fn (Stmt\ClassMethod $m) => $m->name->name, $methods);
+
+        $this->assertSame(['a', 'c'], $names($this->parser->findMethods($ast, 'Outer')));
+        $this->assertSame(['d'], $names($this->parser->findMethods($ast, 'Inner')));
+    }
+
+    public function testFindMethodsDoesNotMatchAnAnonymousClass(): void
+    {
+        $ast = $this->parser->parseCode('<?php $x = new class { public function bar() {} };');
+
+        $this->assertSame([], $this->parser->findMethods($ast, 'class'));
+        $this->assertSame([], $this->parser->findMethods($ast, ''));
+        $this->assertCount(1, $this->parser->findMethods($ast));
+    }
+
+    public function testFindClassesStillReturnsOnlyClasses(): void
+    {
+        $ast = $this->parser->parseCode('<?php trait T {} enum E {} interface I {} class C {}');
+
+        $classes = $this->parser->findClasses($ast);
+
+        $this->assertCount(1, $classes);
+        $this->assertInstanceOf(Stmt\Class_::class, $classes[0]);
+    }
+
     public function testHasStringConcatenationReturnsTrueWhenPresent(): void
     {
         $code = '<?php $x = "Hello " . "World";';
@@ -500,6 +594,50 @@ PHP;
 
         $this->assertCount(1, $calls);
         $this->assertInstanceOf(Expr\MethodCall::class, $calls[0]);
+    }
+
+    public function testFindMethodCallsMatchesMethodNameCaseInsensitively(): void
+    {
+        $ast = $this->parser->parseCode('<?php $a->RENDER(); $a?->RENDER(); $a->Render(); $a->render();');
+
+        $calls = $this->parser->findMethodCalls($ast, 'render');
+
+        $this->assertCount(4, $calls);
+        $this->assertInstanceOf(Expr\MethodCall::class, $calls[0]);
+        $this->assertInstanceOf(Expr\NullsafeMethodCall::class, $calls[1]);
+    }
+
+    public function testFindMethodCallsAcceptsMixedCaseSearchNames(): void
+    {
+        $ast = $this->parser->parseCode('<?php $doc->loadXml($x); $r->xml(); $u->CreateToken("t"); $u->TokenCan("a"); $r->Open("f");');
+
+        $this->assertCount(1, $this->parser->findMethodCalls($ast, 'loadXML'));
+        $this->assertCount(1, $this->parser->findMethodCalls($ast, 'XML'));
+        $this->assertCount(1, $this->parser->findMethodCalls($ast, 'createToken'));
+        $this->assertCount(1, $this->parser->findMethodCalls($ast, 'tokenCan'));
+        $this->assertCount(1, $this->parser->findMethodCalls($ast, 'open'));
+    }
+
+    public function testFindMethodCallsStillRequiresTheSameName(): void
+    {
+        $ast = $this->parser->parseCode('<?php $a->renders(); $a->RENDE(); $a?->reNder2();');
+
+        $this->assertSame([], $this->parser->findMethodCalls($ast, 'render'));
+    }
+
+    public function testFindMethodCallsDoesNotMatchDynamicNamesCaseInsensitively(): void
+    {
+        $ast = $this->parser->parseCode('<?php $m = "RENDER"; $a->$m(); $a?->$m(); $a->{"RENDER"}(); $a?->{"Render"}();');
+
+        $this->assertSame([], $this->parser->findMethodCalls($ast, 'render'));
+    }
+
+    public function testFindMethodCallsFoldsOnlyAsciiCaseLikePhp(): void
+    {
+        $ast = $this->parser->parseCode('<?php $c->créer(); $c->CRéER(); $c?->CRÉER();');
+
+        $this->assertCount(2, $this->parser->findMethodCalls($ast, 'créer'));
+        $this->assertCount(1, $this->parser->findMethodCalls($ast, 'CRÉER'));
     }
 
     public function testFindStaticCallsHandlesNonIdentifierMethodNames(): void

@@ -1028,7 +1028,11 @@ class AstParser implements RecordingParserInterface
     }
 
     /**
-     * Matches both `->` and nullsafe `?->` calls.
+     * Find method calls by name, matching both `->` and nullsafe `?->` calls.
+     *
+     * The name is matched case-insensitively, as PHP resolves method names (ASCII case
+     * folding only, like PHP's own). Calls through a dynamic name (`$a->$m()`,
+     * `$a->{'render'}()`) are not matched.
      *
      * @param array<Node> $ast
      * @return array<Node>
@@ -1044,7 +1048,7 @@ class AstParser implements RecordingParserInterface
                 return false;
             }
 
-            return $node->name->name === $methodName;
+            return strcasecmp($node->name->name, $methodName) === 0;
         });
     }
 
@@ -1183,7 +1187,14 @@ class AstParser implements RecordingParserInterface
     }
 
     /**
-     * Find method definitions in a class.
+     * Find method definitions, all of them or those declared in the named class-likes.
+     *
+     * With a name, every named class, trait, enum and interface whose name matches is searched,
+     * in source order, so two namespaces in one file that each declare `Foo` both contribute.
+     * Each contributes only the methods declared directly in it, not those of an anonymous or
+     * named class declared inside one of its method bodies. The name is matched
+     * case-insensitively, as PHP resolves class names (ASCII case folding only, like PHP's own),
+     * against the short name as declared; anonymous classes never match.
      *
      * @param array<Node> $ast
      * @return array<Stmt\ClassMethod>
@@ -1195,15 +1206,19 @@ class AstParser implements RecordingParserInterface
             return $this->nodeFinder->findInstanceOf($ast, Stmt\ClassMethod::class);
         }
 
-        $classes = $this->findClasses($ast);
-        foreach ($classes as $class) {
-            if ($class->name && $class->name->name === $className) {
-                /** @var array<Stmt\ClassMethod> */
-                return $this->nodeFinder->findInstanceOf([$class], Stmt\ClassMethod::class);
+        $methods = [];
+
+        foreach ($this->nodeFinder->findInstanceOf($ast, Stmt\ClassLike::class) as $classLike) {
+            if ($classLike->name === null || strcasecmp($classLike->name->name, $className) !== 0) {
+                continue;
             }
+
+            // Only the methods declared directly in this class-like: those of a class nested in
+            // one of its method bodies belong to that class.
+            array_push($methods, ...$classLike->getMethods());
         }
 
-        return [];
+        return $methods;
     }
 
     /**
