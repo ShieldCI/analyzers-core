@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\AnalyzersCore\Support;
 
+use PhpParser\Node\Name;
 use PhpParser\Node\Stmt\Class_;
 use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
 
@@ -31,11 +32,12 @@ use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
  * worth reporting on its own, and not something the verdict alone can say.
  *
  * That visibility is partial by design and the limits are worth stating plainly. A file is only
- * parsed once it contains both 'extends' and 'PanelProvider', so a provider broken badly enough
- * to lose either string is rejected before the parser ever sees it and leaves no record. And a
- * consumer parser that throws rather than records leaves none either: nothing is on its failure
- * log, recordRecovery() is defined as a no-op without one, and the verdict that comes back from
- * the regex is indistinguishable from one an AST produced. Closing that second gap means a
+ * parsed once it contains both 'extends' and 'PanelProvider' (the second in any case, as PHP
+ * reads class names), so a provider broken badly enough to lose either string is rejected
+ * before the parser ever sees it and leaves no record. And a consumer parser that throws rather
+ * than records leaves none either: nothing is on its failure log, recordRecovery() is defined
+ * as a no-op without one, and the verdict that comes back from the regex is indistinguishable
+ * from one an AST produced. Closing that second gap means a
  * recordFailure() on RecordingParserInterface, which is a wider change than this class.
  *
  * Lives beside PackageDetector rather than inside it because it is the only question there that
@@ -46,6 +48,41 @@ use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
  */
 final class FilamentPanelDetector
 {
+    /**
+     * The classes a panel provider extends, as PHP resolves them, lower-cased for PHP's
+     * case-insensitive class names. Filament\PanelProvider is the one Filament ships;
+     * Filament\Panel\PanelProvider has always been accepted here, and a provider found today
+     * must not stop being found.
+     */
+    private const PANEL_PROVIDER_BASES = ['filament\\panelprovider', 'filament\\panel\\panelprovider'];
+
+    /**
+     * The names, as written and lower-cased, that have always made a panel provider whatever
+     * they resolve to. See isPanelProviderBase().
+     */
+    private const LEGACY_PANEL_PROVIDER_NAMES = ['panelprovider', 'filament\\panel\\panelprovider'];
+
+    /**
+     * Tokens a statement can follow, by id: `;`, `{`, `}`, `?>` and inline HTML; null for the
+     * start of the source.
+     */
+    private const STATEMENT_BOUNDARIES = [null, 59, 123, 125, T_CLOSE_TAG, T_INLINE_HTML];
+
+    /**
+     * Tokens an import statement is made of, between its `use` and its `;`: names, `function`,
+     * `const`, `as`, and the commas and braces of a list or a group.
+     */
+    private const IMPORT_TOKENS = [
+        T_USE, T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NS_SEPARATOR, T_FUNCTION, T_CONST, T_AS, ',', '{', '}',
+    ];
+
+    /** The kinds of piece declarationPieces() cuts a file into. */
+    private const NAMESPACE_PIECE = 'namespace';
+
+    private const IMPORT_PIECE = 'import';
+
+    private const CODE_PIECE = 'code';
+
     public function __construct(private readonly RecordingParserInterface $parser)
     {
     }
@@ -293,8 +330,9 @@ final class FilamentPanelDetector
         }
 
         // Cheap gate before paying for a parse. Also the reason failure reporting here is
-        // partial: a file rejected on this line is never handed to the parser.
-        if (! str_contains($content, 'extends') || ! str_contains($content, 'PanelProvider')) {
+        // partial: a file rejected on this line is never handed to the parser. The base's name
+        // is matched in any case, since PHP matches it so: `extends \FILAMENT\PANELPROVIDER`.
+        if (! str_contains($content, 'extends') || stripos($content, 'PanelProvider') === false) {
             return null;
         }
 
@@ -302,6 +340,11 @@ final class FilamentPanelDetector
 
         try {
             $ast = $this->parser->parseFile($filePath);
+
+            // Annotate rather than replace, so each `extends` keeps the name as written beside
+            // the one PHP resolves it to: an alias or a fully qualified spelling of Filament's
+            // base is only recognisable resolved, and a bare PanelProvider only as written.
+            $this->parser->resolveNames($ast, ['replaceNodes' => false]);
 
             /** @var array<Class_> $classes */
             $classes = $this->parser->findNodes($ast, Class_::class);
@@ -341,6 +384,9 @@ final class FilamentPanelDetector
     /**
      * Name of the first class in $classes that extends PanelProvider, or null for none.
      *
+     * Reads the `resolvedName` resolveNames() leaves on each `extends`; a parser that leaves
+     * none is judged on the name as written alone.
+     *
      * @param  array<Class_>  $classes
      */
     private static function panelProviderClassIn(array $classes): ?string
@@ -350,16 +396,183 @@ final class FilamentPanelDetector
                 continue;
             }
 
-            $extendsName = $class->extends->toString();
+            $resolved = $class->extends->getAttribute('resolvedName');
 
-            if ($extendsName === 'PanelProvider' ||
-                $extendsName === 'Filament\\Panel\\PanelProvider' ||
-                $extendsName === '\\Filament\\Panel\\PanelProvider') {
+            if (self::isPanelProviderBase($class->extends->toString(), $resolved instanceof Name ? $resolved->toString() : null)) {
                 return $class->name->name;
             }
         }
 
         return null;
+    }
+
+    /**
+     * Whether a class extending $written, which PHP resolves to $resolved, is a panel provider.
+     *
+     * Filament's base is recognised by the name PHP resolves it to: through an import, a
+     * leading backslash or the global namespace. The name as written counts only in the forms
+     * this has always accepted -- a bare PanelProvider whatever the file imports, and
+     * Filament\Panel\PanelProvider with or without its leading backslash -- so no provider found
+     * before is lost, and a `Filament\PanelProvider` written relative to a namespace of the
+     * application's own is not mistaken for Filament's. Case is ignored throughout, as PHP
+     * ignores it in a class name.
+     *
+     * $written is as Name::toString() spells it, which drops a `namespace\` prefix, or as the
+     * recovery reads it, with any leading backslash.
+     */
+    private static function isPanelProviderBase(string $written, ?string $resolved): bool
+    {
+        if (in_array(strtolower(ltrim($written, '\\')), self::LEGACY_PANEL_PROVIDER_NAMES, true)) {
+            return true;
+        }
+
+        return $resolved !== null && in_array(strtolower($resolved), self::PANEL_PROVIDER_BASES, true);
+    }
+
+    /**
+     * The class $written means where $namespace and $imports are in effect, resolved the way PHP
+     * would, for a file that does not parse: a leading backslash is already fully qualified, a
+     * first segment imported takes that import's place (aliases compared case-insensitively),
+     * and anything else is read against $namespace.
+     *
+     * @param  array<string, string>  $imports  Lower-cased alias => fully qualified name.
+     */
+    private static function resolveFromSource(string $written, ?string $namespace, array $imports): string
+    {
+        if (str_starts_with($written, '\\')) {
+            return ltrim($written, '\\');
+        }
+
+        $alias = explode('\\', $written, 2);
+        $import = $imports[strtolower($alias[0])] ?? null;
+
+        if ($import !== null) {
+            return $import.(isset($alias[1]) ? '\\'.$alias[1] : '');
+        }
+
+        return ltrim($namespace.'\\'.$written, '\\');
+    }
+
+    /**
+     * $content cut into its namespace declarations, its imports and the code around them, in
+     * order, each piece marked with which of the three it is. Every piece but the first gets an
+     * open tag of its own, so it lexes as the code it was -- closed again at once for one that
+     * starts in HTML, after a declaration or an import ended by `?>`, so its HTML is not read
+     * as code.
+     *
+     * Read by the lexer, which needs no parse, once for the whole file and a piece at a time
+     * (TokenPieces, #292). A declaration and an import are each cut out whole, so they are
+     * small whatever surrounds them: the caller reads them by lexing them, which it could not
+     * afford to do to the code between them. Each ends at its `;` or a `?>`, a namespace also
+     * at its brace, and either one at the first token it cannot hold, so one left unterminated
+     * in broken code does not swallow the code after it.
+     *
+     * A namespace declaration is the `namespace` keyword followed by a brace or a name, which
+     * may be a reserved word the lexer gives a token of its own (`namespace Match;`). The
+     * keyword used as a name is followed by neither, or follows `::` (`Foo::NAMESPACE and $x`),
+     * and `namespace\Foo` is a single token of its own. An import is a `use` that starts a
+     * statement outside any brace but its namespace's own: a trait's `use` sits inside its
+     * class, and a closure's follows its parameter list. A label (`foo: use A\B;`) ends a
+     * statement as `;` does.
+     *
+     * @return list<array{string, self::NAMESPACE_PIECE|self::IMPORT_PIECE|self::CODE_PIECE}>
+     */
+    private static function declarationPieces(string $content): array
+    {
+        $cuts = [[0, self::CODE_PIECE]];
+        $startsInHtml = [];
+        $state = self::CODE_PIECE;
+        $previous = [null, null];
+        $depth = 0;
+
+        foreach (TokenPieces::of($content) as $tokens) {
+            foreach ($tokens as $i => $token) {
+                if ($token->isIgnorable()) {
+                    continue;
+                }
+
+                [$beforeThat, $before] = $previous;
+                $previous = [$before, $token->id];
+                $end = $token->pos + strlen($token->text);
+
+                if ($state === self::IMPORT_PIECE) {
+                    if ($token->is([';', T_CLOSE_TAG])) {
+                        $cuts[] = [$end, $state = self::CODE_PIECE];
+                        $startsInHtml[$end] = $token->id === T_CLOSE_TAG;
+
+                        continue;
+                    }
+
+                    if ($token->is(self::IMPORT_TOKENS)) {
+                        continue;
+                    }
+
+                    $cuts[] = [$token->pos, $state = self::CODE_PIECE];
+                }
+
+                if ($state === self::NAMESPACE_PIECE) {
+                    if ($token->is([';', '{', T_CLOSE_TAG])) {
+                        // A braced namespace's own brace is the top level of its imports
+                        $cuts[] = [$end, $state = self::CODE_PIECE];
+                        $startsInHtml[$end] = $token->id === T_CLOSE_TAG;
+
+                        continue;
+                    }
+
+                    if ($before === T_NAMESPACE && preg_match('/^[a-z_\x80-\xff]/i', $token->text) === 1) {
+                        continue;
+                    }
+
+                    $cuts[] = [$token->pos, $state = self::CODE_PIECE];
+                }
+
+                if ($token->is(['{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])) {
+                    $depth++;
+
+                    continue;
+                }
+
+                if ($token->is('}')) {
+                    $depth = max(0, $depth - 1);
+
+                    continue;
+                }
+
+                if ($token->is(':') && $depth === 0 && $before === T_STRING && in_array($beforeThat, self::STATEMENT_BOUNDARIES, true)) {
+                    // A label: the statement after it starts as one after `;` does
+                    $previous = [$before, 59];
+
+                    continue;
+                }
+
+                for ($next = $i + 1; isset($tokens[$next]) && $tokens[$next]->isIgnorable(); $next++);
+
+                $next = $tokens[$next] ?? null;
+
+                if ($token->id === T_NAMESPACE && $before !== T_DOUBLE_COLON
+                    && $next !== null && ($next->is('{') || preg_match('/^[a-z_\x80-\xff]/i', $next->text) === 1)) {
+                    // A namespace is top level in any code that parses, so a brace left open
+                    // before it does not hide the imports that follow.
+                    $cuts[] = [$token->pos, $state = self::NAMESPACE_PIECE];
+                    $depth = 0;
+                } elseif ($token->id === T_USE && $depth === 0 && in_array($before, self::STATEMENT_BOUNDARIES, true)) {
+                    $cuts[] = [$token->pos, $state = self::IMPORT_PIECE];
+                }
+            }
+        }
+
+        $pieces = [];
+
+        foreach ($cuts as $at => [$start, $kind]) {
+            $length = isset($cuts[$at + 1]) ? $cuts[$at + 1][0] - $start : null;
+
+            if ($length !== 0) {
+                $openTag = $start === 0 ? '' : (($startsInHtml[$start] ?? false) ? '<?php ?>' : '<?php ');
+                $pieces[] = [$openTag.substr($content, $start, $length), $kind];
+            }
+        }
+
+        return $pieces;
     }
 
     /**
@@ -380,18 +593,53 @@ final class FilamentPanelDetector
         // exactly like a live declaration, and the verdict it produces names a class that does
         // not exist. A lexer does not need the file to parse, which is why this is reachable at
         // all: token_get_all() without TOKEN_PARSE tokenises broken source happily.
-        $source = FileParser::stripCommentsAndStrings($content);
+        //
+        // A base is read against the namespace and the imports in effect where its class is
+        // declared, as PHP reads it: the namespace that encloses it, and only the imports of
+        // that namespace that come before it. So the file is read a piece at a time, in order,
+        // and each piece is lexed a bounded number of times however many classes it declares.
+        // Namespace and imports come from the lexer too, off the original source, so an alias
+        // for Filament's base counts and one in a comment or a string does not.
+        $namespace = null;
+        $imports = [];
 
-        if (preg_match('/class\s+(\w+)\s+extends\s+(?:\\\\?Filament\\\\Panel\\\\)?PanelProvider\b/', $source, $matches) !== 1) {
-            return null;
+        foreach (self::declarationPieces($content) as [$piece, $kind]) {
+            if ($kind === self::NAMESPACE_PIECE) {
+                $namespace = FileParser::extractNamespaceFromSource($piece);
+                $imports = [];
+
+                continue;
+            }
+
+            if ($kind === self::IMPORT_PIECE) {
+                // An alias already taken keeps its first import, as PHP keeps it
+                $imports += array_change_key_case(FileParser::extractImportsFromSource($piece));
+
+                continue;
+            }
+
+            $source = FileParser::stripCommentsAndStrings($piece);
+
+            if (preg_match_all('/class\s+(\w+)\s+extends\s+(\\\\?\w+(?:\\\\\w+)*)/', $source, $matches, PREG_SET_ORDER) < 1) {
+                continue;
+            }
+
+            foreach ($matches as [, $className, $extends]) {
+                if (! self::isPanelProviderBase($extends, self::resolveFromSource($extends, $namespace, $imports))) {
+                    continue;
+                }
+
+                // The verdict is recovered, not the file: any failure record stands, and this
+                // says the class name came from a regex rather than an AST.
+                $this->recordRecovery($filePath);
+
+                // Qualified with the namespace the lexer found enclosing the declaration in the
+                // original source, which need not parse
+                return ltrim($namespace.'\\'.$className, '\\');
+            }
         }
 
-        // The verdict is recovered, not the file: any failure record stands, and this says the
-        // class name came from a regex rather than an AST.
-        $this->recordRecovery($filePath);
-
-        // The lexer reads the declaration from the original source, which need not parse
-        return self::qualify($content, $matches[1]);
+        return null;
     }
 
     /**
