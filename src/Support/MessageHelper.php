@@ -285,9 +285,102 @@ class MessageHelper
     /** A string sequence (OSC, DCS, SOS, PM, APC) up to its BEL or ST, as ESCAPE_SEQUENCE reads one. */
     private const QUOTED_STRING_SEQUENCE = '\x1B[\]PX^_][^\x00-\x1F\x7F]*+(?:\x07|\x1B\\\\)';
 
-    /** Laravel validation rules and casts. Not "password": Sail's real default DB_PASSWORD is "password". */
+    /**
+     * Laravel validation rules and casts. Not "password": Sail's real default DB_PASSWORD is "password".
+     * current_password takes a guard name; only a stock one (STOCK_GUARD), lower-case, makes it a rule.
+     */
     private const LARAVEL_RULE = '(?:required|nullable|sometimes|string|confirmed|hashed|encrypted|bail|filled|present'
-        .'|current_password|alpha_num|alpha_dash|email|(?:min|max|size|between|digits|digits_between):[\d,]++)';
+        .'|(?-i:current_password:'.self::STOCK_GUARD.')|current_password|alpha_num|alpha_dash|email|(?:min|max|size|between|digits|digits_between):[\d,]++)';
+
+    /**
+     * The guards a stock Laravel app defines (web, api) and the one Sanctum adds, as the
+     * parameter of the current_password rule (current_password:web). A custom guard
+     * (current_password:admin) is not kept: a secret may stand in its place.
+     */
+    private const STOCK_GUARD = '(?:web|api|sanctum)';
+
+    /**
+     * A stock guard right after current_password's bare ':', the rule's own shape
+     * ("required|current_password:web|string"): the guard, then only more rules
+     * (LARAVEL_RULE, each after a '|'), then what ends a rule: whitespace, ',', ')',
+     * ']', the end, or a closing quote (also a JSON-escaped one) that ends its string
+     * (AFTER_CLOSING_QUOTE), or a full stop that ends a sentence (before whitespace or
+     * the end). So current_password:webhook123, current_password:web|x,
+     * current_password:web'x and current_password:web.x are values. The guard is
+     * case-sensitive, as Laravel reads it; the rules after it are not, as in RULE_VALUE.
+     * The match is the run the scan then passes over (redactKeyedValue()), so a chain of
+     * guard rules is read once, not again from each current_password: in it.
+     */
+    private const GUARD_RULE_VALUE = '/\G'.self::STOCK_GUARD.'(?i:\|'.self::LARAVEL_RULE.')*+(?:\\\\?+["\']'.self::AFTER_CLOSING_QUOTE.'|(?=[\s,)\]]|\.(?=\s|\z)|\z))/A';
+
+    /**
+     * A Composer package name, vendor/name, in Composer's own grammar: lower-case,
+     * one slash, '_', '.' or '-' between the vendor's parts, and '_', '.', '-' or '--'
+     * between the name's. Possessive throughout, so a long name is read once.
+     */
+    private const PACKAGE_NAME = '/\G[a-z0-9](?:[_.-]?+[a-z0-9]++)*+\/[a-z0-9](?:(?:[_.]|-{1,2}+)?+[a-z0-9]++)*+/A';
+
+    /**
+     * A Composer version constraint, in the shapes composer.json and Composer's output
+     * use: groups joined by '|' or '||', each one version, or versions joined by
+     * spaces, ',' or ' - ' that each carry an operator (^ ~ >= <= > < != =) or a '.' or
+     * wildcard part (">=1.0 <2.0", "~1.2, !=1.5"): two bare numbers side by side
+     * ("481 516", "1.0 2") are not a constraint. Each group is atomic and each repeat
+     * possessive, and every item takes a digit, '*', "dev-", '@' or "self.", so a long
+     * constraint is read once.
+     */
+    private const COMPOSER_CONSTRAINT = '(?>'.self::COMPOSER_JOINED_ITEM.'(?:(?:[ \t]*+,[ \t]*+|[ \t]++-[ \t]++|[ \t]++)'.self::COMPOSER_JOINED_ITEM.')*+'
+        .'|'.self::COMPOSER_PLAIN_VERSION.')(?:[ \t]*+\|\|?+[ \t]*+(?>'.self::COMPOSER_JOINED_ITEM.'(?:(?:[ \t]*+,[ \t]*+|[ \t]++-[ \t]++|[ \t]++)'
+        .self::COMPOSER_JOINED_ITEM.')*+|'.self::COMPOSER_PLAIN_VERSION.'))*+';
+
+    /**
+     * An item of COMPOSER_CONSTRAINT that may stand next to another: a version with an
+     * operator, or one with a '.' or wildcard part (COMPOSER_DOTTED_VERSION).
+     */
+    private const COMPOSER_JOINED_ITEM = '(?>(?:\^|~|[<>]=?+|!=|=)[ \t]?+(?>'.self::COMPOSER_DOTTED_VERSION.'|'.self::COMPOSER_PLAIN_VERSION.')|'
+        .self::COMPOSER_DOTTED_VERSION.')';
+
+    /**
+     * A version with a '.' or wildcard part: a first number of up to four digits
+     * (2024.1.3), then '.' parts of up to three digits, '*' or 'x' ("1.x", "2.*", "*");
+     * or one of the common branches (dev-main, dev-master, dev-develop, dev-trunk), a
+     * stability flag alone ("@dev") or "self.version". Never an arbitrary branch, a
+     * #commit reference or an inline alias. Longer runs of digits ("4815.1623",
+     * "1.0.1234") may be a PIN.
+     */
+    private const COMPOSER_DOTTED_VERSION = '(?>v?+(?>\d{1,4}+(?!\d)(?:\.(?:\d{1,3}+(?!\d)|[*xX]))++|\*(?:\.(?:\d{1,3}+(?!\d)|[*xX]))*+)'
+        .self::COMPOSER_VERSION_TAIL.'|dev-(?:main|master|develop|trunk)|@(?i:dev|alpha|beta|rc|stable)|self\.version)';
+
+    /** A version without a '.' part: up to three digits (^2, 10), so "48151623" and "v1234" are none. */
+    private const COMPOSER_PLAIN_VERSION = '(?>v?+\d{1,3}+(?!\d)'.self::COMPOSER_VERSION_TAIL.')';
+
+    /**
+     * What may follow a version's number: a stability suffix (-dev, -beta2, -RC.1, -p1,
+     * -patch1, -a1, -b2) whose number has up to three digits, build metadata and a
+     * stability flag (@dev, @beta). Build metadata is '+' and up to 20 bytes of runs of
+     * letters and digits joined by '.' or '-', starting and ending with a letter or
+     * digit, so a sentence's full stop stays outside it ("1.0.0+123. Next"); digits
+     * alone only in runs of up to three ("+123", not "+20240101" or "+4815-1623"),
+     * otherwise a letter within its first 20 bytes ("+exp.sha.5114f85").
+     */
+    private const COMPOSER_VERSION_TAIL = '(?:-(?i:dev|alpha|beta|rc|stable|patch|pl|p|a|b)(?:\.?+\d{1,3}+(?!\d))?+)?+'
+        .'(?:\+(?![A-Za-z0-9.-]{21})(?:\d{1,3}+(?!\d)(?:[.-]++\d{1,3}+(?!\d))*+(?![A-Za-z0-9])'
+        .'|(?=[0-9.-]{0,19}+[A-Za-z])[A-Za-z0-9]++(?:[.-]++[A-Za-z0-9]++)*+))?+(?:@(?i:dev|alpha|beta|rc|stable))?+';
+
+    /**
+     * The value after a package-name key that holds no secret, anchored at the value:
+     * a version constraint (COMPOSER_CONSTRAINT), quoted with its closing quote ending
+     * the string (AFTER_CLOSING_QUOTE), also JSON-escaped and after var_dump's
+     * string(N) prefix, or bare; or the status word "abandoned", quoted or bare
+     * (Package "vendor/jwt-auth": abandoned). A bare one ends where a plain value stops
+     * (whitespace, ',', ';', ')', ']' or the end), or at a '.' or '}' right before one
+     * of those, so text glued after it ("1.0}x", "abandoned.!x") makes it a value.
+     */
+    private const COMPOSER_VALUE = '/\G(?:string\(\d++\)[ \t]*+)?+(?:(?<q>\\\\?+["\'])(?:'.self::COMPOSER_CONSTRAINT.'|(?i:abandoned))\k<q>'.self::AFTER_CLOSING_QUOTE
+        .'|(?:'.self::COMPOSER_CONSTRAINT.'|(?i:abandoned))(?=[.}]?+(?:[\s,;)\]]|\z)))/A';
+
+    /** The bytes a Composer vendor name may hold (PACKAGE_NAME). */
+    private const PACKAGE_VENDOR_BYTES = 'abcdefghijklmnopqrstuvwxyz0123456789_.-';
 
     /**
      * A quoted value that is exactly a rule or cast, or a pipe-joined list of them
@@ -1646,10 +1739,16 @@ class MessageHelper
      * In the bare form a key right after '/' is a file path (token:12), and a
      * single-word key preceded by another word is prose ("Invalid token:"), except
      * "client secret:"; a compound key (api_key, DB_PASSWORD) is always a key. A
-     * "_confirmation" suffix is ignored. Returns null when the pattern fails to run.
+     * "_confirmation" suffix is ignored. A quoted Composer package name before a
+     * Composer value ("vendor/jwt-auth": "^2.0", isPackageEntry()) is no secret key.
+     * Returns null when the pattern fails to run.
      */
     private static function namesSecret(string $message, int $start, string $open, string $key, string $close, string $sep): ?bool
     {
+        if (self::isPackageEntry($message, $start, $key, $close, $sep)) {
+            return false;
+        }
+
         $assignment = $close !== '' || str_contains($sep, '=');
         $matched = preg_match($assignment ? self::ASSIGNMENT_KEY : self::COLON_KEY, self::keyTail($key));
 
@@ -1663,6 +1762,44 @@ class MessageHelper
 
         return substr($before, -1) !== '/'
             && ! ($afterWord && self::isBareKeyWord($key) && strcasecmp(substr($before, -7, 6), 'client') !== 0);
+    }
+
+    /**
+     * Whether a key candidate is the name half of a quoted Composer package name before
+     * a Composer value ("vendor/jwt-auth": "^2.0", {"tymon/jwt-auth":"2.1.1"},
+     * print_r's [tymon/jwt-auth] => 2.1.1, var_dump's ["tymon/jwt-auth"]=> string(5)
+     * "2.1.1", `vendor/jwt-auth`: abandoned). KEY_CANDIDATE starts the key after the
+     * '/', so the vendor is read back from there over the bytes a vendor may hold
+     * (PACKAGE_VENDOR_BYTES), and must start right after the opener that matches the
+     * key's closer: the same quote (plain or JSON-escaped) or backtick, or '[' with the
+     * same quote, if any, before ']'. vendor/name must then be exactly PACKAGE_NAME, and
+     * the value after the separator a COMPOSER_VALUE. A name that is a bare key word
+     * (db/password, secret/token, BARE_KEY_WORDS) is a path, not a package. Any other value ("db/password":
+     * "hunter2xyz") goes on to be judged as any key's is. A candidate never starts before
+     * the previous one's separator, which no vendor holds, so each byte is read back at
+     * most once and a long run stays linear. A pattern that fails to run reads as "not
+     * a package" (fails closed).
+     */
+    private static function isPackageEntry(string $message, int $start, string $key, string $close, string $sep): bool
+    {
+        if (! in_array($close, ['"', "'", '\\"', '`', ']', '"]', "']"], true) || $start === 0 || $message[$start - 1] !== '/' || self::isBareKeyWord($key)) {
+            return false;
+        }
+
+        $vendor = $start - 1;
+
+        while ($vendor > 0 && strspn($message[$vendor - 1], self::PACKAGE_VENDOR_BYTES) === 1) {
+            $vendor--;
+        }
+
+        $opener = str_ends_with($close, ']') ? '['.substr($close, 0, -1) : $close;
+        $openerStart = $vendor - strlen($opener);
+        $valueStart = $start + strlen($key) + strlen($close) + strlen($sep);
+
+        return $openerStart >= 0 && substr($message, $openerStart, strlen($opener)) === $opener
+            && preg_match(self::PACKAGE_NAME, $message, $name, 0, $vendor) === 1
+            && strlen($name[0]) === $start + strlen($key) - $vendor
+            && preg_match(self::COMPOSER_VALUE, $message, $unused, 0, $valueStart) === 1;
     }
 
     /**
@@ -1710,6 +1847,14 @@ class MessageHelper
         // the next entry ("[user] => bob") or to the array's closing ")".
         if (str_contains($sep, '=>') && strpbrk($sep, "\r\n") !== false && preg_match(self::PRINT_R_NEXT_ENTRY, $view, $unused, 0, $viewOffset) === 1) {
             return null;
+        }
+
+        // Laravel's current_password rule with a stock guard ("required|current_password:web"),
+        // only in the rule's own shape: the key whole and lower-case, no quote closing it, a bare ':'
+        // and the guard whole (GUARD_RULE_VALUE). "current_password: web" is a value. The
+        // run is kept whole, so the scan does not read it again from each key inside it.
+        if ($key === 'current_password' && $sep === ':' && $close === '' && preg_match(self::GUARD_RULE_VALUE, $message, $rule, 0, $offset) === 1) {
+            return [strlen($rule[0]), $rule[0]];
         }
 
         if (str_contains($sep, ':') && ! str_contains($sep, '=')) {
@@ -1810,10 +1955,17 @@ class MessageHelper
         }
 
         // A rule, cast or translation key is a non-secret only as a quoted value in the
-        // => or quoted-key form ('hashed', {"password":"validation.required"}).
-        if ((str_contains($sep, '=>') || ($close !== '' && str_contains($sep, ':')))
-            && (preg_match(self::RULE_VALUE, $message, $unused, 0, $offset) === 1 || preg_match(self::TRANSLATION_KEY_VALUE, $message, $unused, 0, $offset) === 1)) {
-            return null;
+        // => or quoted-key form ('hashed', {"password":"validation.required"}). A rule list
+        // is kept whole, so the scan does not read a chain of guard rules in it again from
+        // each current_password: inside.
+        if (str_contains($sep, '=>') || ($close !== '' && str_contains($sep, ':'))) {
+            if (preg_match(self::RULE_VALUE, $message, $rules, 0, $offset) === 1) {
+                return [strlen($rules[0]), $rules[0]];
+            }
+
+            if (preg_match(self::TRANSLATION_KEY_VALUE, $message, $unused, 0, $offset) === 1) {
+                return null;
+            }
         }
 
         // A constant in a PHP array ('password' => PASSWORD_DEFAULT), not print_r's [password] => VALUE.

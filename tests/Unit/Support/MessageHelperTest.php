@@ -4145,6 +4145,286 @@ class MessageHelperTest extends TestCase
         }
     }
 
+    // ---------------------------------------------------------------------
+    // #338, #339: Laravel's current_password rule with a stock guard, and a
+    // quoted Composer package name as a key
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function guardRuleAndPackageNameRows(): array
+    {
+        $bs = chr(92);
+        $kept = [
+            '#338 quoted rule in prose' => "Route uses 'current_password:web' rule",
+            '#338 api guard at the end' => "validation rule 'current_password:api'",
+            '#338 rule list' => 'required|current_password:web',
+            '#338 sanctum guard before another rule' => 'required|current_password:sanctum|min:8',
+            '#338 bare rule' => 'current_password:web',
+            '#338 rule before a comma' => 'rules: current_password:web, then',
+            '#338 rule in brackets' => '[current_password:api]',
+            '#338 rule in parentheses' => '(current_password:sanctum)',
+            '#338 rule in a json-escaped string' => '{"msg":"rule '.$bs.'"current_password:web'.$bs.'" failed"}',
+            '#338 rule list under a secret key' => "'password' => 'required|current_password:web'",
+            '#338 guard rule under a secret key' => "'password' => 'current_password:api|min:8'",
+            '#338 rule list under a quoted key' => '{"password":"required|current_password:sanctum"}',
+            '#338 floor keeps a short guard elsewhere' => 'Use current_password:web on the web guard',
+            '#339 package abandoned' => 'Package "vendor/jwt-auth": abandoned',
+            '#339 token package' => 'Package "vendor/jwt-token": abandoned',
+            '#339 password package' => 'Package "vendor/oauth2-password": abandoned',
+            '#339 require map' => '"vendor/jwt-auth": "^2.0"',
+            '#339 php array' => "'vendor/jwt-auth' => '^2.0'",
+            '#339 json' => '{"tymon/jwt-auth":"2.1.1"}',
+            '#339 json-escaped' => '{'.$bs.'"tymon/jwt-auth'.$bs.'":'.$bs.'"2.1.1'.$bs.'"}',
+            '#339 double dash and dotted vendor' => '{"my.vendor/jwt--auth": "^1.0", "acme/jwt_auth": "^3.0"}',
+            '#339 abandoned before a full stop' => 'Package "vendor/jwt-auth": abandoned.',
+            '#339 constraint shapes' => '{"a/jwt-auth": ">=1.0 <2.0", "b/jwt-auth": "~1.2 || ^2.0", "c/jwt-auth": "1.x-dev", "d/jwt-auth": "dev-main",'
+                .' "e/jwt-auth": "^1.0@beta", "f/jwt-auth": "v2.1.0-RC1", "g/jwt-auth": "1.0 - 2.0", "h/jwt-auth": "*", "i/jwt-auth": ">= 1.2, != 1.5 | 2.*"}',
+            'R2 print_r' => '[tymon/jwt-auth] => 2.1.1',
+            'R2 var_dump' => '["tymon/jwt-auth"]=> string(5) "2.1.1"',
+            'R2 backticks' => '`vendor/jwt-auth`: abandoned',
+            'R2 bracketed single quotes' => "['tymon/jwt-auth'] => '^2.0'",
+            'F2 guard rule before another rule' => 'required|current_password:web|string',
+            // Review round 2, F-D
+            'F-D full stop after the guard' => 'current_password:web.',
+            'F-D full stop ending a sentence' => 'The rule is current_password:web.',
+            'F-D full stop after a rule tail' => 'Use required|current_password:api|string. Then',
+            'F-D quoted abandoned' => '"vendor/jwt-auth": "abandoned"',
+            'F-D single-quoted abandoned' => "'vendor/jwt-auth' => 'abandoned'",
+            'F-D numbered pre-release' => '{"a/jwt-auth": "1.0.0-beta.1", "b/jwt-auth": "2.0.0-RC.1"}',
+            'F-A guard rules under a secret key' => "'password' => 'current_password:web|current_password:api|required'",
+            // Review round 4: more Composer version forms
+            'R4 patch suffix p' => '"tymon/jwt-auth": "1.0.0-p1"',
+            'R4 patch suffix' => '"tymon/jwt-auth": "1.0.0-patch1"',
+            'R4 patch suffix pl' => '"tymon/jwt-auth": "1.0.0-pl2"',
+            'R4 alpha suffix a' => '"tymon/jwt-auth": "1.0.0-a1"',
+            'R4 beta suffix b' => '"tymon/jwt-auth": "1.0.0-b2"',
+            'R4 build metadata' => '"tymon/jwt-auth": "1.0.0+build"',
+            'R4 stability flag alone' => '"tymon/jwt-auth": "@dev"',
+            'R4 RC flag alone' => '"tymon/jwt-auth": "@RC"',
+            'R4 self.version' => '"tymon/jwt-auth": "self.version"',
+            'R4 four-digit first part' => '"tymon/jwt-auth": "2024.1.3"',
+            'R4 single digits joined by pipes' => '"vendor/x-auth": "1|2|3|4"',
+            // Review round 5: build metadata
+            'R5 build metadata with a digit run and letters' => '"tymon/jwt-auth": "1.0.0-beta1+exp.sha.5114f85"',
+            'R5 short numeric build metadata' => '"tymon/jwt-auth": "1.0.0+123"',
+            'R5 short numeric build metadata before a full stop' => 'Package "acme/access-token": 1.0.0+123. Next',
+            'R5 build metadata before a full stop' => 'Package "acme/access-token": 1.0.0+build. Next',
+            'R5 print_r build metadata' => '[tymon/jwt-auth] => 1.0.0+exp.sha.5114f85',
+        ];
+
+        return array_map(static fn (string $message): array => [$message, $message], $kept) + [
+            '#338 rule before a secret' => ['current_password:web token=hunter2xyz', 'current_password:web token=***'],
+            '#338 floor value of 3 bytes is not scrubbed' => ['password=web current_password:web', 'password=*** current_password:web'],
+            '#339 package before a secret' => ['"vendor/jwt-auth": "^2.0", "password": "hunter2xyz"', '"vendor/jwt-auth": "^2.0", "password": "***"'],
+            'R2 var_dump on the next line' => ["[\"tymon/jwt-auth\"]=>\n  string(5) \"2.1.1\"", '["tymon/jwt-auth"]=>   string(5) "2.1.1"'],
+        ];
+    }
+
+    #[DataProvider('guardRuleAndPackageNameRows')]
+    public function testKeepsAStockGuardRuleAndAPackageNameKey(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Secrets in the positions the #338 and #339 guards read: the output is the same as before them.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function guardRuleAndPackageNameControls(): array
+    {
+        $bs = chr(92);
+
+        return [
+            // Review round 1, F1: a package-shaped key is kept only before a Composer value
+            'F1 json path key' => ['{"db/password": "hunter2xyz"}', '{"db/password": "***"}'],
+            'F1 php array path key' => ["'db/password' => 'hunter2xyz'", "'db/password' => '***'"],
+            'F1 vault token' => ['{"secret/token":"s.Zq8Wv7Ux3kPq9Lm4"}', '{"secret/token":"***"}'],
+            'F1 aws secret' => ['"aws/secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"', '"aws/secret_access_key": "***"'],
+            'F1 client secret' => ['{"app/client_secret":"abcdef123456XYZ"}', '{"app/client_secret":"***"}'],
+            'F1 json-escaped' => ['{'.$bs.'"db/password'.$bs.'":'.$bs.'"hunter2xyz'.$bs.'"}', '{'.$bs.'"db/password'.$bs.'":'.$bs.'"***'.$bs.'"}'],
+            'F1 coloured key' => ["\e[32m\"db/password\"\e[0m: \"hunter2xyz\"", '"db/password": "***"'],
+            'F1 double equals' => ['"db/password" == hunter2xyz', '"db/password" == ***'],
+            'F1 quote of an earlier string' => ['"x"vendor/password": "hunter2xyz"', '"x"vendor/password": "***"'],
+            'F1 package-named secret' => ['"vendor/jwt-auth": "hunter2xyz"', '"vendor/jwt-auth": "***"'],
+            'F1 package-named bare secret' => ['"vendor/jwt-auth": hunter2xyz', '"vendor/jwt-auth": ***'],
+            'F1 other branch' => ['"vendor/jwt-auth": "dev-feature-x"', '"vendor/jwt-auth": "***"'],
+            'F1 commit reference' => ['"vendor/jwt-auth": "dev-main#abc123"', '"vendor/jwt-auth": "***"'],
+            'F1 version glued to a word' => ['"vendor/jwt-auth": "1.0abc"', '"vendor/jwt-auth": "***"'],
+            'F1 word after the closing quote' => ['"vendor/jwt-auth": "^2.0"hunter2xyz', '"vendor/jwt-auth": "***"hunter2xyz'],
+            'F1 bare version glued to a word' => ['"vendor/jwt-auth": 2.0hunter', '"vendor/jwt-auth": ***'],
+            'F1 abandoned glued to a word' => ['"vendor/jwt-auth": abandonedhunter', '"vendor/jwt-auth": ***'],
+            // Review round 1, F2: the rest of a guard rule must be rules
+            'F2 guard then pipe' => ['current_password:web|hunter2xyz', 'current_password:***'],
+            'F2 guard then quote' => ['current_password:web"hunter2xyz"', 'current_password:***'],
+            'F2 guard then single quote' => ["current_password:web'hunter2xyz", 'current_password:***'],
+            'F2 guard then a short word' => ["current_password:web'x", 'current_password:***'],
+            'F2 quoted guard then pipe' => ['"current_password:api|hunter2xyz"', '"current_password:***"'],
+            'F2 rule glued to a word' => ['current_password:web|stringhunter', 'current_password:***'],
+            // Review round 1, R2: print_r, var_dump and backtick keys hold the same value rule
+            'R2 print_r secret' => ['[tymon/jwt-auth] => hunter2xyz', '[tymon/jwt-auth] => ***'],
+            'R2 var_dump secret' => ['["tymon/jwt-auth"]=> string(10) "hunter2xyz"', '["tymon/jwt-auth"]=> string(10) "***"'],
+            'R2 backtick secret' => ['`vendor/jwt-auth`: hunter2xyz', '`vendor/jwt-auth`: ***'],
+            'R2 mismatched bracket quote' => ['[tymon/jwt-auth"] => 2.1.1', '[tymon/jwt-auth"] => ***'],
+            'R2 mismatched backtick' => ['"tymon/jwt-auth`: 2.1.1', '"tymon/jwt-auth`: ***'],
+            // #338
+            'secret after current_password' => ['current_password:hunter2xyz', 'current_password:***'],
+            'space after the colon' => ['current_password: hunter2xyz', 'current_password: ***'],
+            'guard after a space' => ['current_password: web', 'current_password: ***'],
+            'guard after an equals sign' => ['current_password=web', 'current_password=***'],
+            'quoted current_password key' => ["'current_password' => 'hunter2xyz'", "'current_password' => '***'"],
+            'custom guard' => ['current_password:admin', 'current_password:***'],
+            'guard glued to a secret' => ['current_password:webhunter2', 'current_password:***'],
+            'guard with a digit' => ['current_password:web2', 'current_password:***'],
+            'guard as a prefix' => ['current_password:webhook123', 'current_password:***'],
+            'guard before a dash' => ['current_password:web-x', 'current_password:***'],
+            'capitalised guard' => ['current_password:Web', 'current_password:***'],
+            'password key' => ['password:web', 'password:***'],
+            'upper-case key' => ['CURRENT_PASSWORD:web', 'CURRENT_PASSWORD:***'],
+            'prefixed key' => ['db.current_password:web', 'db.current_password:***'],
+            'custom guard in a rule list' => ["'password' => 'required|current_password:admin'", "'password' => '***'"],
+            'longer guard in a rule list' => ["'password' => 'required|current_password:webx'", "'password' => '***'"],
+            'upper-case guard rule in a rule list' => ["'password' => 'CURRENT_PASSWORD:web'", "'password' => '***'"],
+            'floor value after the guard rule' => ['current_password=sanctum; current_password:sanctum', 'current_password=***; current_password:***'],
+            // #339
+            'quoted key without a vendor' => ['"jwt-auth": hunter2xyz', '"jwt-auth": ***'],
+            'quoted auth key' => ['"auth": hunter2xyz', '"auth": ***'],
+            'quoted snake-case key' => ['"jwt_auth": hunter2xyz', '"jwt_auth": ***'],
+            'quoted basic-auth key' => ['"basic-auth": dXNlcjpwYXNz', '"basic-auth": ***'],
+            'two slashes' => ['"secret/data/token": hunter2xyz', '"secret/data/token": ***'],
+            'slash before the vendor' => ['"a/vendor/jwt-auth": hunter2xyz', '"a/vendor/jwt-auth": ***'],
+            'upper-case vendor and name' => ['"Vendor/Token": hunter2xyz', '"Vendor/Token": ***'],
+            'upper-case name' => ['"vendor/Jwt-auth": hunter2xyz', '"vendor/Jwt-auth": ***'],
+            'three dashes' => ['"vendor/jwt---auth": hunter2xyz', '"vendor/jwt---auth": ***'],
+            'vendor starting with a dash' => ['"-vendor/jwt-auth": hunter2xyz', '"-vendor/jwt-auth": ***'],
+            'mismatched quotes' => ['"vendor/jwt-auth\': hunter2xyz', '"vendor/jwt-auth\': ***'],
+            'unquoted package name' => ['vendor/jwt-auth=hunter2xyz', 'vendor/jwt-auth=***'],
+            'unquoted secret path' => ['/run/secrets/db_password=hunter2xyz', '/run/secrets/db_password=***'],
+            // Review round 2, F-B: digits alone, and a secret word as the package name
+            'F-B digits under a path key' => ['"db/password": "48151623"', '"db/password": "***"'],
+            'F-B print_r digits under a path key' => ['[db/password] => 123456', '[db/password] => ***'],
+            'F-B long bare integer' => ['"vendor/x-auth": 48151623', '"vendor/x-auth": ***'],
+            'F-B two four-digit integers' => ['"vendor/db-password": "1234 5678"', '"vendor/db-password": "***"'],
+            'F-B digit list under a path key' => ['"db/password": "1|2|3|4"', '"db/password": "***"'],
+            'F-B v and four digits' => ['"vendor/x-auth": "v1234"', '"vendor/x-auth": "***"'],
+            'F-B var_dump digits' => ['["x/token"]=> string(8) "99887766"', '["x/token"]=> string(8) "***"'],
+            'F-B secret word as the name' => ['"acme/token": "^2.0"', '"acme/token": "***"'],
+            // Review round 2, F-C: a bare value ends only where a plain value does
+            'F-C brace glued to a word' => ['"vendor/x-auth": 1234}hunter2zz', '"vendor/x-auth": ***'],
+            'F-C brace after a version' => ['"vendor/x-auth": 1.0}hunter2zz', '"vendor/x-auth": ***'],
+            'F-C two braces' => ['"vendor/jwt-auth": 1.0}}hunter2zz', '"vendor/jwt-auth": ***'],
+            'F-C full stop and dash under a path key' => ['[db/password] => 1.0.-hunter2zz', '[db/password] => ***'],
+            'F-C full stop and dash' => ['[vendor/jwt-auth] => 1.0.-hunter2zz', '[vendor/jwt-auth] => ***'],
+            // Review round 2, F-D controls
+            'F-D full stop then a letter' => ['current_password:web.x', 'current_password:***'],
+            'F-D full stop then a word' => ['current_password:web.hunter', 'current_password:***'],
+            'F-D inline alias' => ['"vendor/jwt-auth": "dev-main as 1.0"', '"vendor/jwt-auth": "***"'],
+            // Review round 4: digit-shaped values that are no Composer version
+            'R4 four digits on both sides of a dot' => ['"vendor/db-password": "4815.1623"', '"vendor/db-password": "***"'],
+            'R4 long first part' => ['{"x/api_key":"48151623.42"}', '{"x/api_key":"***"}'],
+            'R4 five-digit first part' => ['"vendor/x-auth": "12345.1"', '"vendor/x-auth": "***"'],
+            'R4 four-digit later part' => ['"vendor/x-auth": "1.0.1234"', '"vendor/x-auth": "***"'],
+            'R4 long stability number' => ['"app/api-key": "1.0-beta48151623"', '"app/api-key": "***"'],
+            'R4 long dotted stability number' => ['[x/db-password] => 1.0-dev.48151623', '[x/db-password] => ***'],
+            'R4 numbers side by side' => ['"vendor/db-password": "481 516 234 2"', '"vendor/db-password": "***"'],
+            'R4 two short numbers side by side' => ['"vendor/x-auth": "12 34"', '"vendor/x-auth": "***"'],
+            'R4 bare number after a version' => ['"vendor/x-auth": "1.0 2"', '"vendor/x-auth": "***"'],
+            'R4 hyphen range of bare numbers' => ['"vendor/x-auth": "1 - 2"', '"vendor/x-auth": "***"'],
+            'R4 build metadata alone' => ['"vendor/x-auth": "+hunter2xyz"', '"vendor/x-auth": "***"'],
+            'R4 build metadata then a slash' => ['"vendor/x-auth": "1.0.0+hunter2xyz/x"', '"vendor/x-auth": "***"'],
+            'R4 digit-only build metadata' => ['"vendor/x-auth": "1.0.0+12345"', '"vendor/x-auth": "***"'],
+            'R4 self.version glued to a word' => ['"vendor/x-auth": "self.versionx"', '"vendor/x-auth": "***"'],
+            'R4 flag that is no stability' => ['"vendor/x-auth": "@hunter"', '"vendor/x-auth": "***"'],
+        ] + self::fullStopPunctuationControls() + self::buildMetadataControls();
+    }
+
+    /**
+     * F-C: a full stop after a bare kept value, then punctuation and a secret.
+     *
+     * @return array<string, array{string, string}>
+     */
+    private static function fullStopPunctuationControls(): array
+    {
+        $rows = [];
+
+        foreach (['!', '+', '/', '@', '#', '%', "'", '"', ':', '=', '*'] as $mark) {
+            foreach (['abandoned', '1.0'] as $value) {
+                $rows["F-C {$value} then '.{$mark}'"] = ["\"vendor/jwt-auth\": {$value}.{$mark}hunter2zz", '"vendor/jwt-auth": ***'];
+            }
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Review round 5: build metadata that is digits alone (4 or more in a run), starts with
+     * a '.' or '-', or would take a sentence's full stop, in a bare, a quoted and a
+     * print_r value: hidden as before.
+     *
+     * @return array<string, array{string, string}>
+     */
+    private static function buildMetadataControls(): array
+    {
+        $rows = [];
+
+        foreach (['1+48151623.', '1+.48151623', '1+-48151623', '1.0.0+20240101.', '1+481516234242424242.', '^2.0+4815162342.', '1+4815-1623-4242', '1.0+4815.1623', '1+48151623'] as $value) {
+            $rows["R5 bare {$value}"] = ["Package \"acme/access-token\": {$value} Next", 'Package "acme/access-token": *** Next'];
+            $rows["R5 quoted {$value}"] = ["{\"tymon/jwt-auth\": \"{$value}\"}", '{"tymon/jwt-auth": "***"}'];
+            $rows["R5 print_r {$value}"] = ["[tymon/jwt-auth] => {$value}", '[tymon/jwt-auth] => ***'];
+        }
+
+        return $rows;
+    }
+
+    #[DataProvider('guardRuleAndPackageNameControls')]
+    public function testStillRedactsGuardRuleAndPackageNameControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * A chain of guard rules: each current_password: in it is a key candidate of its own.
+     *
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function guardRuleChains(): array
+    {
+        return [
+            'bare chain' => ['', 'required', true],
+            'quoted chain' => ["'", "required' rule", true],
+            'chain under a secret key' => ["'password' => '", "required'", true],
+            'chain before a secret' => ['', 'hunter2zz', false],
+            'chain before a quote and a word' => ['', "'hunter2zz", false],
+            'chain before a full stop and a word' => ['', '.hunter2zz', false],
+        ];
+    }
+
+    /**
+     * Review round 2, F-A: a long chain of guard rules is read once, not again from
+     * each current_password: in it.
+     */
+    #[DataProvider('guardRuleChains')]
+    public function testGuardRuleChainScalesLinearly(string $before, string $after, bool $kept): void
+    {
+        $build = static fn (int $bytes): string => $before.str_repeat('current_password:web|', intdiv($bytes, 21)).$after;
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+
+        if ($kept) {
+            $this->assertSame($build(524288), $largeResult);
+        } else {
+            $this->assertStringNotContainsString('hunter2zz', $largeResult);
+        }
+
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
     private static function previousReleasePattern(int $index): string
     {
         $patterns = (new \ReflectionClassConstant(MessageHelper::class, 'PREVIOUS_RELEASE_PATTERNS'))->getValue();
