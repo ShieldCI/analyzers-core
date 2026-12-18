@@ -4598,6 +4598,171 @@ class MessageHelperTest extends TestCase
         $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
     }
 
+    /**
+     * A bare "key: value" right after a space-separated key=value pair, or after a
+     * redacted value: the pair's value, or the redacted value, is not a word of prose
+     * in front of the key ("Invalid token:").
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function keyAfterKeyedValueRows(): array
+    {
+        return [
+            'password after a pair' => ['user=bob password: hunter2xyz', 'user=bob password: ***'],
+            'password after a short pair' => ['x=abc123 password: hunter2xyz', 'x=abc123 password: ***'],
+            'password after a token pair' => ['token=abc123 password: hunter2xyz', 'token=*** password: ***'],
+            'secret after a token pair' => ['token=abc123 secret: hunter2xyz', 'token=*** secret: ***'],
+            'secret after a pair' => ['user=bob secret: hunter2xyz', 'user=bob secret: ***'],
+            'token after a pair' => ['user=bob token: hunter2xyz', 'user=bob token: ***'],
+            'password after two pairs' => ['user=bob host=db password: hunter2xyz', 'user=bob host=db password: ***'],
+            'password after a path pair' => ['path=/a/b password: hunter2xyz', 'path=/a/b password: ***'],
+            'password after an option pair' => ['--user=bob password: hunter2xyz', '--user=bob password: ***'],
+            'password after a bracketed pair' => ['(user=bob password: hunter2xyz', '(user=bob password: ***'],
+            'password after a pair and a tab' => ["user=bob\tpassword: hunter2xyz", 'user=bob password: ***'],
+            'password after a pair in a sentence' => ['Login failed for user=bob password: hunter2xyz', 'Login failed for user=bob password: ***'],
+            'password before more words' => ['user=bob password: hunter2xyz connection refused', 'user=bob password: *** connection refused'],
+            'double-quoted password' => ['user=bob password: "hunter2xyz"', 'user=bob password: "***"'],
+            'single-quoted password before more words' => ["user=bob password: 'hunter2xyz' rest", "user=bob password: '***' rest"],
+            'status phrase under secret after a pair' => ['user=bob secret: "Wrong password"', 'user=bob secret: "***"'],
+            'token after a redacted value' => ['password: hunter2xyz token: abc123def', 'password: *** token: ***'],
+            'secret after a redacted pair value' => ['api_key: abc123def secret: hunter2xyz', 'api_key: *** secret: ***'],
+            'quoted password holding a word and colon' => ["user=bob password: 'p@ss word: x'", "user=bob password: '***'"],
+            'quoted password holding a key' => ['user=bob password: "hunter2xyz token: abc"', 'user=bob password: "***"'],
+            'password after a variable pair' => ['$user=bob password: hunter2xyz', '$user=bob password: ***'],
+            'password after a query pair' => ['GET /login?user=bob password: hunter2xyz', 'GET /login?user=bob password: ***'],
+            'password after a url query pair' => ['https://h/p?a=b password: hunter2xyz', 'https://h/p?a=b password: ***'],
+            'password after an ampersand pair' => ['&a=b password: hunter2xyz', '&a=b password: ***'],
+            'unclosed quoted password holding a key' => ['user=bob password: "hunter2xyz token: abc123def', 'user=bob password: "***'],
+            'unclosed quoted password holding a key before more' => ["user=bob password: \"p4ss secret: q', retry", 'user=bob password: "***'],
+            'password after a query array pair' => ['user[name]=bob password: hunter2xyz', 'user[name]=bob password: ***'],
+            'pair in a JSON string' => ['{"message":"user=bob password: hunter2xyz"}', '{"message":"user=bob password: ***"}'],
+            'pair in a double-quoted string' => ['"user=bob password: hunter2xyz"', '"user=bob password: ***"'],
+            'pair in a single-quoted array value' => ["['msg' => 'user=bob password: hunter2xyz']", "['msg' => 'user=bob password: ***']"],
+            // The plain value takes the closing ` or >, as it does alone (password: x> -> password: ***).
+            'pair in backticks' => ['`user=bob password: hunter2xyz`', '`user=bob password: ***'],
+            'pair in angle brackets' => ['<user=bob password: hunter2xyz>', '<user=bob password: ***'],
+            'pair in an escaped string' => ['\\"user=bob password: hunter2xyz\\"', '\\"user=bob password: ***\\"'],
+            'quoted password holding a key before a full stop' => ['user=bob password: "my key: abc123def".', 'user=bob password: "***".'],
+            'quoted password holding a key before an exclamation mark' => ['user=bob password: "hunter2xyz token: abc"!', 'user=bob password: "***"!'],
+            'unclosed quoted password ending in a key before a line break' => ["user=bob password: \"hunter2xyz token: \nabc123def", 'user=bob password: "*** abc123def'],
+            'unclosed quoted password ending in a key before a CRLF' => ["user=bob password: \"hunter2xyz token: \r\nabc123def", 'user=bob password: "*** abc123def'],
+            'unclosed quoted password ending in a key at the end' => ['user=bob password: "hunter2xyz token: ', 'user=bob password: "***'],
+            'unclosed quoted password ending in = after a key' => ["user=bob password: \"x secret: =\nabc", 'user=bob password: "*** abc'],
+            'unclosed quoted password ending in a non-secret assignment' => ["user=bob password: \"x key=\nabc", 'user=bob password: "*** abc'],
+        ];
+    }
+
+    #[DataProvider('keyAfterKeyedValueRows')]
+    public function testRedactsABareKeyAfterAKeyedValue(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Shapes near those rows that master already handles: a comma or '=' before the
+     * key, prose in front of it, and the keep rules that read the value (each kept the
+     * same with and without the pair in front).
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function keyAfterKeyedValueControls(): array
+    {
+        return [
+            'alone' => ['password: hunter2xyz', 'password: ***'],
+            'after a comma' => ['token=abc123, password: hunter2xyz', 'token=***, password: ***'],
+            'after a pair, with =' => ['token=abc123 password=hunter2xyz', 'token=*** password=***'],
+            'compound key after a pair' => ['user=bob api_key: hunter2xyz', 'user=bob api_key: ***'],
+            'client secret after a pair' => ['user=bob client secret: hunter2xyz', 'user=bob client secret: ***'],
+            'prose' => ['Invalid token: hunter2xyz', 'Invalid token: hunter2xyz'],
+            'prose after a pair' => ['user=bob Invalid token: hunter2xyz', 'user=bob Invalid token: hunter2xyz'],
+            'prose after a word' => ['Expected token: identifier', 'Expected token: identifier'],
+            'prose after a pair and a word' => ['user=bob Expected token: identifier', 'user=bob Expected token: identifier'],
+            'status phrase' => ['password: "Wrong password"', 'password: "Wrong password"'],
+            'status phrase after a pair' => ['user=bob password: "Wrong password"', 'user=bob password: "Wrong password"'],
+            'bare status phrase after a pair' => ['user=bob password: Wrong password', 'user=bob password: Wrong password'],
+            'status phrase with a full stop after a pair' => ['user=bob password: Wrong password.', 'user=bob password: Wrong password.'],
+            'stop word after a pair' => ['user=bob password: not set', 'user=bob password: not set'],
+            'status word after a pair' => ['user=bob token: Invalid', 'user=bob token: Invalid'],
+            'rule word after a pair' => ['user=bob password: required', 'user=bob password: required'],
+            'short number after a pair' => ['user=bob token: 3', 'user=bob token: 3'],
+            'sentence after a pair' => ['user=bob password: The password is sunshine.', 'user=bob password: The password is sunshine.'],
+            'stock text after a pair' => ['user=bob password: These credentials do not match our records.', 'user=bob password: These credentials do not match our records.'],
+            'guard rule after a pair' => ['user=bob current_password:web', 'user=bob current_password:web'],
+            'guard rule before a short number' => ['current_password:web token: 3', 'current_password:web token: 3'],
+            'kept phrase before a key' => ['password: "Wrong password" token: abc123def', 'password: "Wrong password" token: ***'],
+            // A value holding another key, or a kept message, is left to be read as before.
+            'key as the value after a pair' => ['user=bob secret: password: hunter2xyz', 'user=bob secret: password: ***'],
+            'bracketed key as the value after a pair' => ['user=bob token: [token] => "hunter2xyz"', 'user=bob token: [token] => "***"'],
+            'key after an escape as the value after a pair' => ["user=bob secret: \e[0m password=hunter2xyz", 'user=bob secret:  ***'],
+            'key after an escape as the value alone' => ["secret: \e[0m password=hunter2xyz", 'secret:  ***'],
+            'kept phrase before = after a pair' => ['user=bob password: "Wrong password" = hunter2xyz', 'user=bob password: "Wrong password" = ***'],
+            // A pair whose value starts prose: a quote, or one capitalised word.
+            'logfmt message' => ['level=error msg="Invalid token: expired"', 'level=error msg="Invalid token: expired"'],
+            'capitalised pair value' => ['error=Expected token: identifier', 'error=Expected token: identifier'],
+            'capitalised pair value before a brace' => ['msg=Unexpected token: }', 'msg=Unexpected token: }'],
+            'capitalised pair value before words' => ['reason=Invalid token: signature mismatch', 'reason=Invalid token: signature mismatch'],
+            'prose after a number pair' => ['status=500 Invalid token: expired', 'status=500 Invalid token: expired'],
+            'prose after a short pair' => ['code=1 Expected token: identifier', 'code=1 Expected token: identifier'],
+            'colon pair' => ['host: db password: hunter2xyz', 'host: db password: hunter2xyz'],
+            'prose after a label' => ['Error: Invalid token: expired', 'Error: Invalid token: expired'],
+            // A pair under a message key (error=invalid) carries prose, as it would alone.
+            'lowercase message value' => ['level=error error=invalid token: abc', 'level=error error=invalid token: abc'],
+            'lowercase message value before a brace' => ['error=unexpected token: }', 'error=unexpected token: }'],
+            'lowercase reason value' => ['reason=bad token: expired', 'reason=bad token: expired'],
+            'upper-case message value' => ['error=INVALID token: abc', 'error=INVALID token: abc'],
+            'word under a message key, as master' => ['msg=foo password: hunter2xyz', 'msg=foo password: hunter2xyz'],
+            'compound message key' => ['error_msg=invalid token: abc', 'error_msg=invalid token: abc'],
+            'glued message key' => ['errmsg=bad token: abc', 'errmsg=bad token: abc'],
+            'exception key' => ['exception=invalid token: abc', 'exception=invalid token: abc'],
+            'dotted message key' => ['error.message=invalid token: abc', 'error.message=invalid token: abc'],
+            'plural message key' => ['errors=invalid token: abc', 'errors=invalid token: abc'],
+            'failure key' => ['failure=invalid token: abc', 'failure=invalid token: abc'],
+            'option message key' => ['--error=invalid token: abc', '--error=invalid token: abc'],
+            'event key' => ['event=unexpected token: }', 'event=unexpected token: }'],
+            'camel-case message key' => ['errorMessage=invalid token: abc', 'errorMessage=invalid token: abc'],
+            'id pair' => ['user_id=7 password: hunter2xyz', 'user_id=7 password: ***'],
+            'logfmt message in a string' => ['"level=error msg=\\"Invalid token: expired\\""', '"level=error msg=\\"Invalid token: expired\\""'],
+            'secret assignment ending an unclosed quote' => ["user=bob password: \"x token=\nabc123def", "user=bob password: \"x token= ***"],
+            'quote closed and glued, as master' => ['user=bob token: "hunter2xyz token: "abc123def', 'user=bob token: "hunter2xyz token: "abc123def'],
+            'unclosed quoted password alone' => ['password: "hunter2xyz token: abc123def', 'password: "***'],
+        ];
+    }
+
+    #[DataProvider('keyAfterKeyedValueControls')]
+    public function testKeyAfterKeyedValueControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function keyAfterKeyedValueRuns(): array
+    {
+        return [
+            'keys after pairs' => ['user=bob password: hunter2xyz '],
+            'keys after redacted values' => ['password: hunter2xyz '],
+            'keys after a long word' => ['abcdefghijklmnopqrstuvwxyz0123456789 token: x '],
+            'logfmt messages' => ['level=error msg="Invalid token: expired" '],
+            'keys after query words' => ['/a?b&c&d&e&f&g&h&i&j token: x '],
+            'unclosed quoted values holding a key' => ["user=bob password: \"hunter2xyz token: abc123def\n"],
+            'pairs in JSON strings' => ['{"message":"user=bob password: hunter2xyz"} '],
+        ];
+    }
+
+    #[DataProvider('keyAfterKeyedValueRuns')]
+    public function testKeyAfterKeyedValueRunsScaleLinearly(string $unit): void
+    {
+        $build = static fn (int $bytes): string => str_repeat($unit, intdiv($bytes, strlen($unit)));
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
     private static function previousReleasePattern(int $index): string
     {
         $patterns = (new \ReflectionClassConstant(MessageHelper::class, 'PREVIOUS_RELEASE_PATTERNS'))->getValue();
