@@ -166,16 +166,28 @@ class ConfigFileHelper
      * above an always-reached one loses to it, and the line answered is that of the value
      * consumers read.
      *
-     * With a parent key, the search follows the parent's brackets: once the brackets its
-     * value opened have all closed, nothing on a later line is in it (a bracket inside a
-     * string, key or value, is not counted), so
-     * `'queue' => ['connection' => ...]` after the parent is not a match. A parent whose
-     * value opens no bracket (`'stores' => $stores,`) holds nothing and ends with the line
-     * its value is on. When one copy of the parent key ends without the key, the next copy
-     * is searched. A file that does not parse is read as plain text: string values are not
-     * blanked, and the parent scope ends just after the next top-level key's line (one at
-     * column 4 or less, other than the parent or the key itself) is searched, with no later
-     * copy looked at, as it always did.
+     * The search follows brackets, whatever the indentation (a bracket inside a string, key
+     * or value, is not counted). When the key is written more than once, the first copy
+     * inside the fewest brackets answers, so the top-level `'prefix'` beats a store's
+     * `'prefix'` written above it, and a key written only nested still answers.
+     *
+     * With a parent key, the parent's copies are searched a bracket depth at a time, those
+     * inside the fewest brackets first, and a deeper copy only when no shallower one holds
+     * the key. So `'legacy' => ['connections' => ...]` never answers for a top-level
+     * `'connections'` that holds the key, while database.php's top-level `'default' => env(...)`
+     * does not hide `redis.default.host`. Among the copies at one depth, the first direct key
+     * of one of them answers, as findNestedKeyLine() reads one (an array passed to a call,
+     * picked by a ternary or spread counts as the value's own), so a same-named key inside an
+     * earlier item of the parent does not. Failing a direct key, the first copy inside the
+     * fewest brackets anywhere in those copies' values answers. A value ends at the comma or
+     * bracket that closes it, so `'queue' => ['connection' => ...]` after the parent is not a
+     * match, and a parent whose value opens no bracket (`'stores' => $stores,`) holds nothing.
+     *
+     * A file that does not parse is read as plain text: string values are not blanked, the
+     * first line holding the key answers, and with a parent the search starts on the line
+     * after its first copy and ends just after the next top-level key's line (one at column 4
+     * or less, other than the parent or the key itself) is searched, with no later copy
+     * looked at, as it always did.
      *
      * Answers 1 both when the file cannot be read and when the key is absent.
      * Use locateConfigKey() when those two need telling apart.
@@ -207,55 +219,133 @@ class ConfigFileHelper
 
         [$lines, $range, $parsed] = $read;
 
+        if (! $parsed) {
+            return self::scanForKey($lines, $key, $parentKey);
+        }
+
         // A returned array that holds the parent answers for it, also with no match: a parent
         // of the same name above the return is not the config's.
         if ($parentKey !== null && $range !== null
             && preg_grep(self::keyPattern($parentKey), array_column(self::linesWithin($lines, $range), 1)) !== []
         ) {
-            return self::scanForKey($lines, $key, $parentKey, $range, $parsed);
+            return self::walkForKey($lines, $key, $parentKey, $range);
         }
 
-        return self::inRangeFirst($range, static fn (?array $within): ?int => self::scanForKey($lines, $key, $parentKey, $within, $parsed));
+        return self::inRangeFirst($range, static fn (?array $within): ?int => self::walkForKey($lines, $key, $parentKey, $within));
     }
 
     /**
-     * The findKeyLine() text scan over the lines from $within's first to its last, or over
-     * the whole file when $within is null.
+     * The findKeyLine() search of a file that parsed, over the lines from $within's first to
+     * its last, or over the whole file when $within is null.
      *
-     * $followBrackets says the lines are of a file that parsed, with every string blanked
-     * in their third column, so the brackets left there are code and can be counted. When
-     * one copy of the parent ends without the key, the search goes on to the next copy. A
-     * copy whose value opens no bracket holds nothing and ends with the line its value
-     * starts on. Without $followBrackets, the search ends at the first top-level key after
-     * the first copy, as it always did.
+     * Without a parent, the first copy of the key inside the fewest brackets answers. With
+     * one, the parent's copies are taken a bracket depth at a time, the shallowest first, and
+     * the first depth at which one holds the key answers (see keyInParents()).
      *
      * @param  array<int, array{string, string, string}>  $lines
      * @param  array{int, int}|null  $within
      */
-    private static function scanForKey(array $lines, string $key, ?string $parentKey, ?array $within, bool $followBrackets): ?int
+    private static function walkForKey(array $lines, string $key, ?string $parentKey, ?array $within): ?int
     {
-        $inParentArray = $parentKey === null;
-        $depth = 0;
-        $opened = false;
-        $valueSeen = false;
+        $lines = self::linesWithin($lines, $within);
+        $text = implode("\n", array_column($lines, 1));
+        $code = self::shortArrays(implode("\n", array_column($lines, 2)));
+        $keys = self::keyOffsets($text, $key);
 
-        foreach (self::linesWithin($lines, $within) as $lineNumber => [$line, $lineWithoutComments, $lineWithoutStrings]) {
-            // The parent's brackets have closed, or its value has begun on an earlier line
-            // without opening one, so it holds nothing: that copy of the parent is over
-            // before this line, which may itself start the next copy
-            if ($parentKey !== null && $inParentArray && $followBrackets && ($opened ? $depth <= 0 : $valueSeen)) {
-                $inParentArray = false;
+        if ($parentKey === null) {
+            $shallowest = self::shallowest($code, $keys);
+
+            return $shallowest === [] ? null : self::lineAt($lines, $text, reset($shallowest));
+        }
+
+        foreach (self::byDepth($code, self::keyOffsets($text, $parentKey)) as $parents) {
+            $keyOffset = self::keyInParents($code, array_keys($parents), $keys);
+
+            if ($keyOffset !== null) {
+                return self::lineAt($lines, $text, $keyOffset);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The offset of the key that answers for the parents whose values start at $parents, all
+     * inside the same number of brackets, or null when none of them holds it: the first
+     * direct key of one of them, or failing that the first of $keys inside the fewest
+     * brackets anywhere in their values.
+     *
+     * @param  list<int>  $parents
+     * @param  array<int, int>  $keys
+     */
+    private static function keyInParents(string $code, array $parents, array $keys): ?int
+    {
+        $values = [];
+
+        foreach ($parents as $parentValue) {
+            foreach (self::directKeys($code, $parentValue, $keys) as $keyOffset) {
+                return $keyOffset;
             }
 
-            // If we have a parent key, detect when we enter that array, counting the brackets
-            // its value opens after the key
-            if ($parentKey !== null && ! $inParentArray) {
-                if (preg_match(self::keyPattern($parentKey), $lineWithoutComments, $match, PREG_OFFSET_CAPTURE) === 1) {
-                    $inParentArray = true;
-                    $value = substr($lineWithoutStrings, $match[0][1] + strlen($match[0][0]));
-                    [$depth, $opened] = self::countBrackets($value, 0, false);
-                    $valueSeen = trim($value) !== '';
+            $values[$parentValue] = self::valueEnd($code, $parentValue);
+        }
+
+        $inside = self::shallowest($code, array_filter($keys, static function (int $offset) use ($values): bool {
+            foreach ($values as $from => $to) {
+                if ($offset >= $from && $offset < $to) {
+                    return true;
                 }
+            }
+
+            return false;
+        }));
+
+        return $inside === [] ? null : reset($inside);
+    }
+
+    /**
+     * The offset where the value starting at $from ends: the comma or closing bracket after
+     * it that no bracket of its own encloses. $code is as directKeys() reads it.
+     */
+    private static function valueEnd(string $code, int $from): int
+    {
+        $depth = 0;
+        $length = strlen($code);
+
+        for ($i = $from + strcspn($code, '[](){},', $from); $i < $length && ($depth > 0 || ! str_contains('])},', $code[$i])); $i += 1 + strcspn($code, '[](){},', $i + 1)) {
+            $depth += str_contains('[({', $code[$i]) ? 1 : ($code[$i] === ',' ? 0 : -1);
+        }
+
+        return $i;
+    }
+
+    /**
+     * The 1-indexed line of the offset $offset in $text, the lines of $lines joined by "\n".
+     *
+     * @param  array<int, array{string, string, string}>  $lines
+     */
+    private static function lineAt(array $lines, string $text, int $offset): int
+    {
+        return (int) array_key_first($lines) + substr_count($text, "\n", 0, $offset) + 1;
+    }
+
+    /**
+     * The findKeyLine() text scan of a file that did not parse.
+     *
+     * With a parent, the search starts after its first copy and ends at the first top-level
+     * key after it, as it always did: with brackets that cannot be counted, a later copy of
+     * the parent cannot be told from a sibling's key.
+     *
+     * @param  array<int, array{string, string, string}>  $lines
+     */
+    private static function scanForKey(array $lines, string $key, ?string $parentKey): ?int
+    {
+        $inParentArray = $parentKey === null;
+
+        foreach ($lines as $lineNumber => [$line, $lineWithoutComments]) {
+            // If we have a parent key, detect when we enter that array
+            if ($parentKey !== null && ! $inParentArray) {
+                $inParentArray = preg_match(self::keyPattern($parentKey), $lineWithoutComments) === 1;
 
                 continue;
             }
@@ -266,16 +356,8 @@ class ConfigFileHelper
                 return $lineNumber + 1;
             }
 
-            if ($parentKey === null) {
-                continue;
-            }
-
-            if ($followBrackets) {
-                [$depth, $opened] = self::countBrackets($lineWithoutStrings, $depth, $opened);
-                $valueSeen = $valueSeen || trim($lineWithoutStrings) !== '';
-            } elseif (self::isTopLevelKey($line, $lineWithoutComments, $parentKey, $key)) {
-                // Text alone: a top-level key ends the parent array, and with brackets that
-                // cannot be counted, a later copy of it cannot be told from a sibling's key
+            // Text alone: a top-level key ends the parent array
+            if ($parentKey !== null && self::isTopLevelKey($line, $lineWithoutComments, $parentKey, $key)) {
                 break;
             }
         }
@@ -284,16 +366,14 @@ class ConfigFileHelper
     }
 
     /**
-     * The bracket depth after $text, starting from $depth, and whether any bracket has opened.
-     *
-     * @return array{int, bool}
+     * The bracket depth after $text, starting from $depth.
      */
-    private static function countBrackets(string $text, int $depth, bool $opened): array
+    private static function countBrackets(string $text, int $depth): int
     {
         $opens = substr_count($text, '[') + substr_count($text, '(') + substr_count($text, '{');
         $closes = substr_count($text, ']') + substr_count($text, ')') + substr_count($text, '}');
 
-        return [$depth + $opens - $closes, $opened || $opens > 0];
+        return $depth + $opens - $closes;
     }
 
     /**
@@ -360,7 +440,7 @@ class ConfigFileHelper
 
         // Fallback: the parent key's own line.
         return self::scanForNestedKey($lines, $parentKey, $nestedKey, $nestedValue)
-            ?? self::scanForKey($lines, $parentKey, null, null, false);
+            ?? self::scanForKey($lines, $parentKey, null);
     }
 
     /**
@@ -384,20 +464,19 @@ class ConfigFileHelper
 
         $items = self::keyOffsets($text, $nestedValue);
         $keys = self::keyOffsets($text, $nestedKey);
-        $lineAt = static fn (int $offset): int => (int) array_key_first($lines) + substr_count($text, "\n", 0, $offset) + 1;
         $firstItem = null;
 
         foreach (array_keys($parents) as $parentValue) {
             foreach (self::directKeys($code, $parentValue, $items) as $itemValue => $itemOffset) {
                 foreach (self::directKeys($code, $itemValue, $keys) as $keyOffset) {
-                    return $lineAt($keyOffset);
+                    return self::lineAt($lines, $text, $keyOffset);
                 }
 
                 $firstItem ??= $itemOffset;
             }
         }
 
-        return $lineAt($firstItem ?? reset($parents));
+        return self::lineAt($lines, $text, $firstItem ?? reset($parents));
     }
 
     /**
@@ -435,17 +514,33 @@ class ConfigFileHelper
      */
     private static function shallowest(string $code, array $keys): array
     {
+        $byDepth = self::byDepth($code, $keys);
+
+        return $byDepth === [] ? [] : reset($byDepth);
+    }
+
+    /**
+     * $keys (see keyOffsets()) grouped by the number of brackets they are inside, the fewest
+     * first, each group in the order of $keys.
+     *
+     * @param  array<int, int>  $keys
+     * @return array<int, array<int, int>>
+     */
+    private static function byDepth(string $code, array $keys): array
+    {
         $byDepth = [];
         $depth = 0;
         $from = 0;
 
         foreach ($keys as $value => $offset) {
-            [$depth] = self::countBrackets(substr($code, $from, $value - $from), $depth, false);
+            $depth = self::countBrackets(substr($code, $from, $value - $from), $depth);
             $byDepth[$depth][$value] = $offset;
             $from = $value;
         }
 
-        return $byDepth === [] ? [] : $byDepth[min(array_keys($byDepth))];
+        ksort($byDepth);
+
+        return $byDepth;
     }
 
     /**
