@@ -20,19 +20,24 @@ class MessageHelper
      * The previous release's seven redaction patterns, each with the number of the
      * group that holds the text it replaced. The pattern text is the previous
      * release's VERBATIM, except that the value part of the four key patterns and of
-     * the two token patterns is wrapped in one extra capturing group, and that the AWS
-     * key and bearer patterns start with (*NO_START_OPT). That option changes no match:
-     * it only stops PCRE2 without JIT (pcre.jit=0) from rescanning to the end of the
-     * message for the pattern's required code unit from every start, which costs
-     * quadratic time on a long run of 'a' or of "bearer ". Do not loosen or "fix" these:
+     * the two token patterns is wrapped in one extra capturing group, and that the
+     * password, API key, bearer, token and AWS key patterns start with (*NO_START_OPT).
+     * That option changes no match: it only stops PCRE2 without JIT (pcre.jit=0) from
+     * searching ahead from every start, to the end of the message, either for the
+     * pattern's required code unit (a long run of 'a' or of "bearer ") or, for a caseless
+     * pattern with one fixed first letter or one required letter, for each case of that
+     * letter apart, which runs to the end whenever one case never occurs again
+     * ("token=1.0 " repeated, or "aN" for the Authorization rule's required "n"). Run
+     * once per match or start, either search costs quadratic time. The same holds for
+     * the caseless rules in redact() that start with (*NO_START_OPT). Do not loosen or "fix" these:
      * they define the compatibility floor (see previousReleaseValues()).
      */
     private const PREVIOUS_RELEASE_PATTERNS = [
         ['#(\w+://)([^/\s]+)@#i', 2],
-        ['/(password|passwd|pwd|pass)(\s*=\s*)([^\s&;,)\]]+)/i', 3],
-        ['/(api[_-]?key|auth[_-]?token)(\s*[=:]\s*)([^\s&;,)\]]+)/i', 3],
+        ['/(*NO_START_OPT)(password|passwd|pwd|pass)(\s*=\s*)([^\s&;,)\]]+)/i', 3],
+        ['/(*NO_START_OPT)(api[_-]?key|auth[_-]?token)(\s*[=:]\s*)([^\s&;,)\]]+)/i', 3],
         ['/(*NO_START_OPT)\bbearer\s+([^\s&;,)\]]+)/i', 1],
-        ['/\btoken\s*=\s*([^\s&;,)\]]+)/i', 1],
+        ['/(*NO_START_OPT)\btoken\s*=\s*([^\s&;,)\]]+)/i', 1],
         ['/(private[_-]?key|secret|client[_-]?secret)(\s*=\s*)([^\s&;,)\]]+)/i', 3],
         ['/(*NO_START_OPT)AKIA[0-9A-Z]{16}/i', 0],
     ];
@@ -943,8 +948,9 @@ class MessageHelper
             // Authorization / Proxy-Authorization headers. The value runs to its closing
             // quote, to a quote opened before the key (curl -H "Authorization: ..."), or
             // to the end of the line; redactAuthorizationValue() decides what in it is a
-            // credential.
-            '/(?<![\w.\/\\\\-])(["\']?)((?:proxy-)?authorization(["\']?)[ \t]*+(?:=>|=|:(?!:))[ \t]*+)(["\']?)([^\r\n]*+)/i'
+            // credential. (*NO_START_OPT) changes no match; without JIT it keeps a long
+            // run of "aN" linear (see PREVIOUS_RELEASE_PATTERNS).
+            '/(*NO_START_OPT)(?<![\w.\/\\\\-])(["\']?)((?:proxy-)?authorization(["\']?)[ \t]*+(?:=>|=|:(?!:))[ \t]*+)(["\']?)([^\r\n]*+)/i'
                 => static fn (array $match): string => $match[1].$match[2].$match[4]
                     .self::redactAuthorizationValue($match[5], $match[4] !== '' ? $match[4] : ($match[3] === '' ? $match[1] : '')),
 
@@ -975,7 +981,8 @@ class MessageHelper
 
             // --password=<value> / --password = <value> / --password <value>, for any command. With a space, a
             // value that starts a lowercase phrase is prose ("--password requires a value").
-            '/(?<![\w-])(--password(?:[ \t]*+=[ \t]*+|[ \t]++(?!(?-i:[a-z]++[ \t]++[a-z]))))(?!-)(?:"[^"\r\n]*+"?|\'[^\'\r\n]*+\'?|\S++)/i'
+            // (*NO_START_OPT): as for the Authorization rule, for a long run of "-D".
+            '/(*NO_START_OPT)(?<![\w-])(--password(?:[ \t]*+=[ \t]*+|[ \t]++(?!(?-i:[a-z]++[ \t]++[a-z]))))(?!-)(?:"[^"\r\n]*+"?|\'[^\'\r\n]*+\'?|\S++)/i'
                 => static fn (array $match): string => $match[1].'***',
         ], $message);
 
@@ -989,8 +996,10 @@ class MessageHelper
         $message = $message === null ? null : self::redactBearerTokens($message);
 
         // Basic credentials: "Basic <base64>", when it decodes to "user:password".
+        // (*NO_START_OPT) changes no match; without JIT it keeps a long run of "basic "
+        // with no "B" linear (see PREVIOUS_RELEASE_PATTERNS).
         $message = $message === null ? null : preg_replace_callback(
-            '~\b((?i:basic))[ \t]++([A-Za-z0-9+/]{8,}+={0,2}+)(?![\w+/=])~',
+            '~(*NO_START_OPT)\b((?i:basic))[ \t]++([A-Za-z0-9+/]{8,}+={0,2}+)(?![\w+/=])~',
             static fn (array $match): string => self::redactBasicCredentials($match[0], $match[1], $match[2]),
             $message
         );
@@ -1003,7 +1012,8 @@ class MessageHelper
             '/\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}+/' => static fn (array $match): string => $match[1].'***',
             '/\b([sr]k_(?:live|test)_|xox[abprs]-)[A-Za-z0-9-]{10,}+/' => static fn (array $match): string => $match[1].'***',
             '/(?<![\w-])(eyJ)[\w-]{10,}+\.eyJ[\w-]++\.[\w-]*+/' => static fn (array $match): string => $match[1].'***',
-            '~(https?://hooks\.slack\.com/services/)[\w/-]++~i' => static fn (array $match): string => $match[1].'***',
+            // (*NO_START_OPT): as for the AWS key below, for a run of lowercase URLs.
+            '~(*NO_START_OPT)(https?://hooks\.slack\.com/services/)[\w/-]++~i' => static fn (array $match): string => $match[1].'***',
 
             // AWS-style access keys (pattern: AKIA followed by 16 chars). (*NO_START_OPT)
             // changes no match; without JIT it keeps a long run of 'a' linear (see
