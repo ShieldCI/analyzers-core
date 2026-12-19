@@ -323,7 +323,16 @@ class MessageHelper
      * one slash, '_', '.' or '-' between the vendor's parts, and '_', '.', '-' or '--'
      * between the name's. Possessive throughout, so a long name is read once.
      */
-    private const PACKAGE_NAME = '/\G[a-z0-9](?:[_.-]?+[a-z0-9]++)*+\/[a-z0-9](?:(?:[_.]|-{1,2}+)?+[a-z0-9]++)*+/A';
+    private const PACKAGE_NAME = '/\G'.self::PACKAGE_NAME_TEXT.'/A';
+
+    /** PACKAGE_NAME's text, without its anchors. */
+    private const PACKAGE_NAME_TEXT = self::PACKAGE_VENDOR_TEXT.'\/'.self::PACKAGE_PART_TEXT;
+
+    /** The vendor half of PACKAGE_NAME_TEXT. */
+    private const PACKAGE_VENDOR_TEXT = '[a-z0-9](?:[_.-]?+[a-z0-9]++)*+';
+
+    /** The name half of PACKAGE_NAME_TEXT. */
+    private const PACKAGE_PART_TEXT = '[a-z0-9](?:(?:[_.]|-{1,2}+)?+[a-z0-9]++)*+';
 
     /**
      * A Composer version constraint, in the shapes composer.json and Composer's output
@@ -373,25 +382,166 @@ class MessageHelper
         .'|(?=[0-9.-]{0,19}+[A-Za-z])[A-Za-z0-9]++(?:[.-]++[A-Za-z0-9]++)*+))?+(?:@(?i:dev|alpha|beta|rc|stable))?+';
 
     /**
+     * A version constraint, or an inline alias of one ("dev-main as 1.0", "1.0.x-dev as
+     * 1.0.0"): a constraint (COMPOSER_CONSTRAINT), then " as " and one version that is a
+     * constraint on its own (COMPOSER_DOTTED_VERSION or COMPOSER_PLAIN_VERSION), as
+     * Composer writes it, with a lower-case "as". Possessive, so a long run is read once.
+     */
+    private const COMPOSER_ALIASED = self::COMPOSER_CONSTRAINT.'(?:[ \t]++as[ \t]++(?>'.self::COMPOSER_DOTTED_VERSION.'|'.self::COMPOSER_PLAIN_VERSION.'))?+';
+
+    /**
      * The value after a package-name key that holds no secret, anchored at the value:
-     * a version constraint (COMPOSER_CONSTRAINT), quoted with its closing quote ending
-     * the string (AFTER_CLOSING_QUOTE), also JSON-escaped and after var_dump's
+     * a version constraint or an inline alias (COMPOSER_ALIASED), quoted with its closing
+     * quote ending the string (AFTER_CLOSING_QUOTE), also JSON-escaped and after var_dump's
      * string(N) prefix, or bare; or the status word "abandoned", quoted or bare
-     * (Package "vendor/jwt-auth": abandoned). A bare one ends where a plain value stops
+     * (Package "vendor/jwt-auth": abandoned). A quoted one that another string literal
+     * is joined to ('^2.0' . 'x') is a value, as the joined string may be
+     * (NO_JOINED_LITERAL). A bare one ends where a plain value stops
      * (whitespace, ',', ';', ')', ']' or the end), or at a '.' or '}' right before one
      * of those, so text glued after it ("1.0}x", "abandoned.!x") makes it a value.
      */
-    private const COMPOSER_VALUE = '/\G(?:string\(\d++\)[ \t]*+)?+(?:(?<q>\\\\?+["\'])(?:'.self::COMPOSER_CONSTRAINT.'|(?i:abandoned))\k<q>'.self::AFTER_CLOSING_QUOTE
-        .'|(?:'.self::COMPOSER_CONSTRAINT.'|(?i:abandoned))(?=[.}]?+(?:[\s,;)\]]|\z)))/A';
+    private const COMPOSER_VALUE = '/\G(?:string\(\d++\)[ \t]*+)?+(?:(?<q>\\\\?+["\'])(?:'.self::COMPOSER_ALIASED.'|(?i:abandoned))\k<q>'.self::NO_JOINED_LITERAL.self::AFTER_CLOSING_QUOTE
+        .'|(?:'.self::COMPOSER_ALIASED.'|(?i:abandoned))(?=[.}]?+(?:[\s,;)\]]|\z)))/A';
+
+    /**
+     * After a kept quoted value: no string literal joined to it with '.' ('^2.0' . 'x',
+     * 'required' . 'x'), since the joined literal may be the secret, unless that literal
+     * is complete and a key separator (':', '=', '=>') follows it, or follows the last
+     * of a run of joined literals ("^2.0" . "password": x, 'required'. 'a' . 'password'
+     * => x): then that literal is the next key, which is read as one and judges its own
+     * value, as before. A
+     * quote after the '.' that closes the string around the value, as NOT_CONCATENATED
+     * reads a closer (AFTER_CLOSING_QUOTE, then NOTHING_JOINED: no other quote of its
+     * kind on the rest of the line), ends a sentence, not a join: ['msg' => 'Rule
+     * "password" => "required".'].
+     */
+    private const NO_JOINED_LITERAL = '(?![ \t]*+\.[ \t]*+(?!(?:'.self::DOUBLE_QUOTED.'|'.self::SINGLE_QUOTED.')'
+        .'(?:[ \t]*+\.[ \t]*+(?:'.self::DOUBLE_QUOTED.'|'.self::SINGLE_QUOTED.'))*+[ \t]*+[=:])'
+        .'(?!(?<closerQuote>["\'])'.self::AFTER_CLOSING_QUOTE.self::NOTHING_JOINED.')["\'])';
+
+    /**
+     * Where composer audit --format=json names packages as keys: the '{' that opens the
+     * value of its "abandoned" or "advisories" key (auditKeys()). Plain double quotes
+     * only, so a JSON-escaped copy inside another string is none.
+     */
+    private const AUDIT_SECTION = '/\G"(?<section>abandoned|advisories)"[ \t\r\n]*+:[ \t\r\n]*+\{/A';
+
+    /**
+     * The '{' of an outermost JSON object whose first member is an AUDIT_SECTION, as
+     * composer audit writes it: at the start of the message, or after blanks that follow
+     * prose ("Audit {"), not after anything that makes it a value (':', '=', '>', ',',
+     * '[', '{', '(' or a quote: {"password":{"advisories":...}}, password: {...}). Only
+     * the first blank of a run can start a match, so a long run is read once.
+     */
+    private const AUDIT_OBJECT = '/(?:\A[ \t\r\n]*+|(?<=[^\s:=>,\[{(\'"`\\\\])[ \t\r\n]++)\{[ \t\r\n]*+(?="(?:abandoned|advisories)")/';
+
+    /**
+     * A JSON string in composer audit's output: plain double quotes, no line break and
+     * no escape byte (an ESC in it is redacted as before, AUDIT_ENTRY).
+     */
+    private const AUDIT_STRING = '"(?:[^"\\\\\r\n\x1B]++|\\\\[^\r\n\x1B])*+"';
+
+    /**
+     * A field of one of an advisory's sources, in the shape Composer writes it: "name",
+     * up to 40 letters, digits, blanks and . _ / - ("GitHub",
+     * "FriendsOfPHP/security-advisories"), and "remoteId", up to 64 letters, digits and
+     * . _ / - ("GHSA-abcd-efgh-ijkl", "vendor/name/CVE-2024-1.yaml"), so never a '=' or ':'.
+     */
+    private const AUDIT_SOURCE_FIELD = '(?:"name"\s*+:\s*+"[A-Za-z0-9 ._\/-]{1,40}+"|"remoteId"\s*+:\s*+"[A-Za-z0-9._\/-]{1,64}+")';
+
+    /** One of an advisory's sources: a map of AUDIT_SOURCE_FIELD only. */
+    private const AUDIT_SOURCE = '\{\s*+(?&auditSourceField)(?:\s*+,\s*+(?&auditSourceField))*+\s*+\}';
+
+    /**
+     * A field of an advisory, by Composer's own schema, each in its own fixed shape, so a
+     * secret in a field reads as no advisory and the whole section is redacted as before:
+     * advisoryId (PKSA and three groups of four, as PKSA-2wrf-1xmk-1pky, PKSA and one
+     * group of up to four, as PKSA-1, or GHSA_ID), packageName
+     * (PACKAGE_NAME_TEXT), affectedVersions (COMPOSER_CONSTRAINT: ">=1.0,<1.5|>=2.0,<2.3"),
+     * cve (CVE-2024-12345, up to seven digits after the year, or null), link (AUDIT_LINK),
+     * reportedAt (an ISO 8601 date, with a time and an offset or Z), severity (low,
+     * medium, high, critical or null), sources (a list of AUDIT_SOURCE), and title, the
+     * only free text (AUDIT_STRING).
+     */
+    private const AUDIT_FIELD = '(?:"advisoryId"\s*+:\s*+"(?:PKSA(?:-[a-z0-9]{4}+){3}+|PKSA-[a-z0-9]{1,4}+|'.self::GHSA_ID.')"'
+        .'|"packageName"\s*+:\s*+"'.self::PACKAGE_NAME_TEXT.'"'
+        .'|"affectedVersions"\s*+:\s*+"'.self::COMPOSER_CONSTRAINT.'"'
+        .'|"cve"\s*+:\s*+(?:"CVE-\d{4}+-\d{4,7}+"|null)'
+        .'|"link"\s*+:\s*+"'.self::AUDIT_LINK.'"'
+        .'|"reportedAt"\s*+:\s*+"\d{4}+-\d{2}+-\d{2}+(?:[T ]\d{2}+:\d{2}+(?::\d{2}+(?:\.\d{1,6}+)?+)?+(?:Z|[+-]\d{2}+:?+\d{2}+)?+)?+"'
+        .'|"severity"\s*+:\s*+(?:"(?:low|medium|high|critical)"|null)'
+        .'|"title"\s*+:\s*+'.self::AUDIT_STRING
+        .'|"sources"\s*+:\s*+\[\s*+(?:(?&auditSource)(?:\s*+,\s*+(?&auditSource))*+)?+\s*+\])';
+
+    /**
+     * A GitHub advisory id: GHSA and three groups of four from GitHub's id alphabet
+     * (GHSA-2wrf-9xmh-3pqv), so a word such as GHSA-sk11-ve12-ab34 is none.
+     */
+    private const GHSA_ID = 'GHSA(?:-[23456789cfghjmpqrvwx]{4}+){3}+';
+
+    /**
+     * An advisory's link, only in the shapes Composer's advisory sources write, https and
+     * '/' (or JSON's '\/') only: GitHub's advisory page
+     * (github.com/advisories/GHSA_ID), a FriendsOfPHP security-advisories file
+     * (github.com/FriendsOfPHP/security-advisories/blob/master/vendor/name/CVE-2024-1234.yaml,
+     * or a date as the file name, either with an optional "-N"), or a Symfony blog post
+     * (symfony.com/blog/cve-2023-46734-words). Any other link, which may carry a token in
+     * its path, makes the advisory none.
+     */
+    private const AUDIT_LINK = '(?:https:'.self::AUDIT_SLASH.self::AUDIT_SLASH.'(?:github\.com'.self::AUDIT_SLASH
+        .'(?:advisories'.self::AUDIT_SLASH.self::GHSA_ID
+        .'|FriendsOfPHP'.self::AUDIT_SLASH.'security-advisories'.self::AUDIT_SLASH.'blob'.self::AUDIT_SLASH.'(?:master|main)'.self::AUDIT_SLASH
+        .self::PACKAGE_VENDOR_TEXT.self::AUDIT_SLASH.self::PACKAGE_PART_TEXT.self::AUDIT_SLASH
+        .'(?:CVE-\d{4}+-\d{4,7}+|\d{4}+-\d{2}+-\d{2}+)(?:-\d{1,3}+)?+\.yaml)'
+        .'|symfony\.com'.self::AUDIT_SLASH.'blog'.self::AUDIT_SLASH.'cve-\d{4}+-\d{4,7}+(?:-[a-z]++)*+))';
+
+    /** A '/' in a link, or JSON's '\/'. */
+    private const AUDIT_SLASH = '\\\\?+\/';
+
+    /** An advisory: a map of AUDIT_FIELD only. */
+    private const AUDIT_ADVISORY = '\{\s*+(?&auditField)(?:\s*+,\s*+(?&auditField))*+\s*+\}';
+
+    /**
+     * The advisory grammar as named subpatterns that AUDIT_ENTRY calls, so each piece
+     * (COMPOSER_CONSTRAINT above all) is compiled once, not once per place it is used.
+     */
+    private const AUDIT_DEFINE = '(?(DEFINE)(?<auditAdvisory>'.self::AUDIT_ADVISORY.')(?<auditField>'.self::AUDIT_FIELD.')'
+        .'(?<auditSource>'.self::AUDIT_SOURCE.')(?<auditSourceField>'.self::AUDIT_SOURCE_FIELD.'))';
+
+    /**
+     * One entry of an "abandoned" or "advisories" map, anchored after the '{' or the ','
+     * before it (auditKeys()): a package name (any JSON string) as the key and, under
+     * "abandoned", a replacement package name (PACKAGE_NAME_TEXT) or null, or, under
+     * "advisories", a list of advisories (AUDIT_ADVISORY), or the map with numbered keys
+     * that json_encode() writes for a list with gaps; then the ',' or '}' after it, or
+     * the end. Each repeat is possessive and each item starts with its own byte, so an
+     * entry is read once.
+     */
+    private const AUDIT_ENTRY = '/\G\s*+(?<key>'.self::AUDIT_STRING.')\s*+:\s*+(?:(?<abandoned>"'.self::PACKAGE_NAME_TEXT.'"|null)'
+        .'|(?<advisories>\[\s*+(?&auditAdvisory)(?:\s*+,\s*+(?&auditAdvisory))*+\s*+\]'
+        .'|\{\s*+"\d++"\s*+:\s*+(?&auditAdvisory)(?:\s*+,\s*+"\d++"\s*+:\s*+(?&auditAdvisory))*+\s*+\}))\s*+(?<end>[,}]|\z)'.self::AUDIT_DEFINE.'/A';
 
     /** The bytes a Composer vendor name may hold (PACKAGE_NAME). */
     private const PACKAGE_VENDOR_BYTES = 'abcdefghijklmnopqrstuvwxyz0123456789_.-';
 
     /**
      * A quoted value that is exactly a rule or cast, or a pipe-joined list of them
-     * ('hashed', 'required|string|min:8'). Kept only in the => and quoted-key forms.
+     * ('hashed', 'required|string|min:8'), with no literal joined to it
+     * (NO_JOINED_LITERAL). Kept only in the => and quoted-key forms.
      */
-    private const RULE_VALUE = '/\G(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\1/Ai';
+    private const RULE_VALUE = '/\G(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\1'.self::NO_JOINED_LITERAL.'/Ai';
+
+    /**
+     * A bracketed list whose every entry is a RULE_VALUE on its own (['required', 'string'],
+     * ["required","current_password:api"]), with an optional trailing ','. Each entry
+     * closes with its own opening quote, and no literal is joined after the list
+     * (NO_JOINED_LITERAL). Kept in the same forms as RULE_VALUE, except right after an
+     * unquoted key's "=>" with nothing between (password=>['required']): there the
+     * compatibility floor reads "=" as the separator and takes ">['required'" as the
+     * value, so the list is redacted as before (redactValueAt()).
+     */
+    private const RULE_LIST = '/\G\[\s*+(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\1'
+        .'(?:\s*+,\s*+(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\2)*+(?:\s*+,)?+\s*+\]'.self::NO_JOINED_LITERAL.'/Ai';
 
     /** A ${NAME} placeholder naming an environment variable (docker compose, shell). */
     private const ENV_PLACEHOLDER = '\$\{(?-i:[A-Z][A-Z0-9_]*+)\}';
@@ -1740,6 +1890,7 @@ class MessageHelper
         $failed = $guarded === null;
         $found = 0;
         $sequences = self::stringSequences($message);
+        $auditKeys = self::auditKeys($message);
 
         // One candidate at a time: the search resumes after the separator, or after a
         // redacted value, so the text inside a redacted value is never searched again.
@@ -1747,7 +1898,7 @@ class MessageHelper
             $start = $candidate[0][1];
             $valueStart = $start + strlen($candidate[0][0]);
             [$open, $key, $close, $sep] = [$candidate['open'][0], $candidate['key'][0], $candidate['close'][0], $candidate['sep'][0]];
-            $names = self::namesSecret($message, $start, $open, $key, $close, $sep);
+            $names = self::namesSecret($message, $start, $open, $key, $close, $sep, $auditKeys);
             $viewStart = self::viewOffset($runs, $nextRun, $valueStart);
             // A key that an escape run parts from the quote opening its string
             // ({"message":"\e[1mtoken=x"}, where the key starts in the run's "1m") is
@@ -1832,10 +1983,12 @@ class MessageHelper
      * "_confirmation" suffix is ignored. A quoted Composer package name before a
      * Composer value ("vendor/jwt-auth": "^2.0", isPackageEntry()) is no secret key.
      * Returns null when the pattern fails to run.
+     *
+     * @param array<int, string> $auditKeys auditKeys() of the message
      */
-    private static function namesSecret(string $message, int $start, string $open, string $key, string $close, string $sep): ?bool
+    private static function namesSecret(string $message, int $start, string $open, string $key, string $close, string $sep, array $auditKeys): ?bool
     {
-        if (self::isPackageEntry($message, $start, $key, $close, $sep)) {
+        if (self::isPackageEntry($message, $start, $key, $close, $sep, $auditKeys)) {
             return false;
         }
 
@@ -1863,14 +2016,18 @@ class MessageHelper
      * (PACKAGE_VENDOR_BYTES), and must start right after the opener that matches the
      * key's closer: the same quote (plain or JSON-escaped) or backtick, or '[' with the
      * same quote, if any, before ']'. vendor/name must then be exactly PACKAGE_NAME, and
-     * the value after the separator a COMPOSER_VALUE. A name that is a bare key word
+     * the value after the separator a COMPOSER_VALUE, or the key one of composer audit's
+     * whose whole entry auditKeys() read (a replacement package or null under
+     * "abandoned", advisories under "advisories"). A name that is a bare key word
      * (db/password, secret/token, BARE_KEY_WORDS) is a path, not a package. Any other value ("db/password":
      * "hunter2xyz") goes on to be judged as any key's is. A candidate never starts before
      * the previous one's separator, which no vendor holds, so each byte is read back at
      * most once and a long run stays linear. A pattern that fails to run reads as "not
      * a package" (fails closed).
+     *
+     * @param array<int, string> $auditKeys auditKeys() of the message
      */
-    private static function isPackageEntry(string $message, int $start, string $key, string $close, string $sep): bool
+    private static function isPackageEntry(string $message, int $start, string $key, string $close, string $sep, array $auditKeys): bool
     {
         if (! in_array($close, ['"', "'", '\\"', '`', ']', '"]', "']"], true) || $start === 0 || $message[$start - 1] !== '/' || self::isBareKeyWord($key)) {
             return false;
@@ -1889,7 +2046,70 @@ class MessageHelper
         return $openerStart >= 0 && substr($message, $openerStart, strlen($opener)) === $opener
             && preg_match(self::PACKAGE_NAME, $message, $name, 0, $vendor) === 1
             && strlen($name[0]) === $start + strlen($key) - $vendor
-            && preg_match(self::COMPOSER_VALUE, $message, $unused, 0, $valueStart) === 1;
+            && (preg_match(self::COMPOSER_VALUE, $message, $unused, 0, $valueStart) === 1 || ($close === '"' && isset($auditKeys[$openerStart])));
+    }
+
+    /**
+     * The keys of composer audit's "abandoned" and "advisories" maps whose whole entry
+     * holds no secret, by the offset of the key's opening quote, each with its section.
+     * A section counts only as a member of an outermost object (AUDIT_OBJECT): its first
+     * member, or one right after another section's closed map and a ','
+     * ({"advisories":{...},"abandoned":{...}}); a section after any other member, or
+     * inside another value, is none. Each entry of its map is read one at a time
+     * (AUDIT_ENTRY), up to its closing '}' or the end. Only a map whose every entry fits is taken: one
+     * entry that does not ({"abandoned":{"a/x-token":"hunter2xyz"}}, an advisory with a
+     * field Composer does not write, an escape byte, text glued after a value) leaves the
+     * whole map as before. The search for the next section resumes after the entries
+     * read, so each byte is read once and a long run stays linear. A pattern that fails
+     * to run ends the search (fails closed).
+     *
+     * @return array<int, string>
+     */
+    private static function auditKeys(string $message): array
+    {
+        $keys = [];
+
+        if (! str_contains($message, '"abandoned"') && ! str_contains($message, '"advisories"')) {
+            return $keys;
+        }
+
+        $offset = 0;
+
+        while (preg_match(self::AUDIT_OBJECT, $message, $object, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $at = $object[0][1] + strlen($object[0][0]);
+
+            // Each section in turn: the first member, then one after each closed map and ','.
+            while (preg_match(self::AUDIT_SECTION, $message, $section, 0, $at) === 1) {
+                $at += strlen($section[0]);
+                $name = $section['section'];
+                $found = [];
+                $closed = preg_match('/\G\s*+\}/A', $message, $empty, 0, $at) === 1;
+                $at += $closed ? strlen($empty[0]) : 0;
+
+                // One entry at a time up to the '}' that closes the map.
+                while (! $closed && preg_match(self::AUDIT_ENTRY, $message, $entry, PREG_OFFSET_CAPTURE, $at) === 1 && $entry[$name][1] >= 0) {
+                    $found[$entry['key'][1]] = $name;
+                    $at = $entry[0][1] + strlen($entry[0][0]);
+                    $closed = $entry['end'][0] !== ',';
+                }
+
+                if (! $closed) {
+                    break;
+                }
+
+                $keys += $found;
+
+                if (preg_match('/\G\s*+,\s*+/A', $message, $comma, 0, $at) !== 1) {
+                    break;
+                }
+
+                $at += strlen($comma[0]);
+            }
+
+            $offset = max($at, $object[0][1] + 1);
+        }
+
+        return $keys;
     }
 
     /**
@@ -2049,11 +2269,15 @@ class MessageHelper
         }
 
         // A rule, cast or translation key is a non-secret only as a quoted value in the
-        // => or quoted-key form ('hashed', {"password":"validation.required"}). A rule list
-        // is kept whole, so the scan does not read a chain of guard rules in it again from
-        // each current_password: inside.
+        // => or quoted-key form ('hashed', {"password":"validation.required"}), also as a
+        // list of them (['required', 'string'], RULE_LIST). A rule list is kept whole, so
+        // the scan does not read a chain of guard rules in it again from each
+        // current_password: inside.
         if (str_contains($sep, '=>') || ($close !== '' && str_contains($sep, ':'))) {
-            if (preg_match(self::RULE_VALUE, $message, $rules, 0, $offset) === 1) {
+            $floorTakesList = $close === '' && str_ends_with($sep, '=>');
+
+            if (preg_match(self::RULE_VALUE, $message, $rules, 0, $offset) === 1
+                || (! $floorTakesList && preg_match(self::RULE_LIST, $message, $rules, 0, $offset) === 1)) {
                 return [strlen($rules[0]), $rules[0]];
             }
 

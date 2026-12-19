@@ -4322,7 +4322,6 @@ class MessageHelperTest extends TestCase
             // Review round 2, F-D controls
             'F-D full stop then a letter' => ['current_password:web.x', 'current_password:***'],
             'F-D full stop then a word' => ['current_password:web.hunter', 'current_password:***'],
-            'F-D inline alias' => ['"vendor/jwt-auth": "dev-main as 1.0"', '"vendor/jwt-auth": "***"'],
             // Review round 4: digit-shaped values that are no Composer version
             'R4 four digits on both sides of a dot' => ['"vendor/db-password": "4815.1623"', '"vendor/db-password": "***"'],
             'R4 long first part' => ['{"x/api_key":"48151623.42"}', '{"x/api_key":"***"}'],
@@ -4595,6 +4594,313 @@ class MessageHelperTest extends TestCase
 
         $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
         $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
+    // ---------------------------------------------------------------------
+    // #340, #342, #345: Laravel rules written as an array under a secret key,
+    // composer audit maps under a package name, and an inline alias
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function ruleListAuditMapAndAliasRows(): array
+    {
+        $kept = [
+            '#340 php rule list' => "'password' => ['required', 'string']",
+            '#340 json rule list' => '{"password":["required","confirmed"]}',
+            '#340 stock guard in a rule list' => "'password' => ['required', 'current_password:api']",
+            '#340 sanctum guard and web guard' => "'password' => ['current_password:sanctum', 'current_password:web']",
+            '#340 pipe-joined element' => "'password' => ['required|string', 'min:8']",
+            '#340 double-quoted php rule list' => '"password" => ["required", "string", "confirmed"]',
+            '#340 trailing comma' => "'password' => ['required', 'string',]",
+            '#340 single rule' => "'password' => ['required']",
+            '#340 in a validate call' => "\$request->validate(['password' => ['required', 'string', 'min:8']]);",
+            '#340 confirmation key' => "'password_confirmation' => ['required', 'string']",
+            '#340 spaced json' => '{"password": [ "required" , "string" ]}',
+            '#340 rules any case' => "'password' => ['Required', 'MIN:8']",
+            '#340 before another key' => "['password' => ['required', 'string'], 'email' => ['required', 'email']]",
+            '#340 path-style key, as with a single rule' => '{"db/password": ["required"]}',
+            '#342 abandoned replacement' => '{"abandoned":{"tymon/jwt-auth":"php-open-source-saver/jwt-auth"}}',
+            '#342 abandoned replacement after a null and before another' => '{"abandoned":{"acme/old-token":null, "tymon/jwt-auth": "php-open-source-saver/jwt-auth", "a/b":"c/d"}}',
+            '#342 advisories' => '{"advisories":{"tymon/jwt-auth":[{"advisoryId":"PKSA-1","title":"x"}]}}',
+            '#342 full advisory' => '{"advisories":{"tymon/jwt-auth":[{"advisoryId":"PKSA-n2f8-ab12-cd34","packageName":"tymon/jwt-auth",'
+                .'"affectedVersions":">=1.0,<1.0.2","title":"Signature bypass","cve":null,"link":"https://symfony.com/blog/cve-2024-1234-signature-bypass",'
+                .'"reportedAt":"2024-01-02T03:04:05+00:00","sources":[{"name":"GitHub","remoteId":"GHSA-xxxx"}],"severity":"high"}]}}',
+            '#342 advisories with numbered keys' => '{"advisories":{"tymon/jwt-auth":{"1":{"advisoryId":"PKSA-1","cve":null},"3":{"title":"y"}}}}',
+            '#342 composer audit sample' => self::composerAuditSample(),
+            'R3 sections side by side' => '{"advisories":{"tymon/jwt-auth":[{"title":"x"}]}, "abandoned":{"tymon/jwt-auth":"a/b"}}',
+            'R3 section after prose' => 'Audit {"advisories":{"tymon/jwt-auth":[{"title":"x"}]}}',
+            'R3 rule list after a spaced arrow' => "password=> ['required', 'string']",
+            'R5 real link 1' => '{"advisories":{"tymon/jwt-auth":[{"link":"https://github.com/advisories/GHSA-2wrf-9xmh-3pqv"}]}}',
+            'R5 real link 2' => '{"advisories":{"tymon/jwt-auth":[{"link":"https://github.com/FriendsOfPHP/security-advisories/blob/master/tymon/jwt-auth/CVE-2024-1234.yaml"}]}}',
+            'R5 real link 3' => '{"advisories":{"tymon/jwt-auth":[{"link":"https://symfony.com/blog/cve-2023-46734-security-fix"}]}}',
+            'R5 short advisory id' => '{"advisories":{"tymon/jwt-auth":[{"advisoryId":"PKSA-1"}]}}',
+            'R5 GHSA advisory id and a seven-digit cve' => '{"advisories":{"tymon/jwt-auth":[{"advisoryId":"GHSA-2wrf-9xmh-3pqv","cve":"CVE-2024-1234567"}]}}',
+            'R6 escaped GitHub link' => '{"advisories":{"tymon/jwt-auth":[{"link":"https:\\/\\/github.com\\/advisories\\/GHSA-2wrf-9xmh-3pqv"}]}}',
+            'R6 FriendsOfPHP date file' => '{"advisories":{"tymon/jwt-auth":[{"link":"https://github.com/FriendsOfPHP/security-advisories/blob/main/tymon/jwt-auth/2024-01-15-2.yaml"}]}}',
+            'R6 symfony link without words' => '{"advisories":{"tymon/jwt-auth":[{"link":"https://symfony.com/blog/cve-2023-46734"}]}}',
+            // Review round 4: a title is free text, so it is kept as written (by design)
+            'R4 title is free text' => '{"advisories":{"a/x-token":[{"title":"hunter2xyz"}]}}',
+            // Review round 4: a full stop and the closing quote of the string around the rule
+            'R4 rule before a full stop and the closing quote' => "['msg' => 'Rule \"password\" => \"required\".']",
+            'R4 colon rule before a full stop and the closing quote' => "'Rule \"password\": \"required\".'",
+            'R4 single-quoted rule before a full stop and the closing quote' => "\"Rule 'password' => 'required'.\"",
+            'R4 rule before a full stop in a call' => "log('\"password\" => \"required\".')",
+            '#345 inline alias' => '"tymon/jwt-auth": "dev-main as 1.0"',
+            '#345 dev alias' => '"tymon/jwt-auth": "dev-master as 2.0.x-dev"',
+            '#345 version alias' => '{"tymon/jwt-auth":"1.0.x-dev as 1.0.0"}',
+            '#345 php array alias' => "'tymon/jwt-auth' => 'dev-develop as 1.2.3'",
+        ];
+
+        return array_map(static fn (string $message): array => [$message, $message], $kept) + [
+            '#340 rule list before a secret' => ["'password' => ['required'], 'token' => 'hunter2xyz'", "'password' => ['required'], 'token' => '***'"],
+            '#342 pretty-printed composer audit sample' => [self::composerAuditSample(true), str_replace("\n", ' ', self::composerAuditSample(true))],
+            '#345 alias before a secret' => ['"tymon/jwt-auth": "dev-main as 1.0", "password": "hunter2xyz"', '"tymon/jwt-auth": "dev-main as 1.0", "password": "***"'],
+        ];
+    }
+
+    /**
+     * composer audit --format=json for two packages with advisories, an abandoned package
+     * with a replacement and one without, compact or pretty-printed as Composer writes it.
+     */
+    private static function composerAuditSample(bool $pretty = false): string
+    {
+        $audit = [
+            'advisories' => [
+                'tymon/jwt-auth' => [[
+                    'advisoryId' => 'PKSA-2wrf-1xmk-1pky', 'packageName' => 'tymon/jwt-auth', 'affectedVersions' => '>=1.0.0,<1.0.2',
+                    'title' => 'Signature verification bypass', 'cve' => 'CVE-2024-12345', 'link' => 'https://github.com/advisories/GHSA-2wrf-9xmh-3pqv',
+                    'reportedAt' => '2024-01-02T03:04:05+00:00', 'sources' => [['name' => 'GitHub', 'remoteId' => 'GHSA-abcd-efgh-ijkl']], 'severity' => 'high',
+                ]],
+                'league/oauth2-server-auth' => [[
+                    'advisoryId' => 'PKSA-y3bz-4rgv-8xq1', 'packageName' => 'league/oauth2-server-auth', 'affectedVersions' => '<8.3.2',
+                    'title' => 'Private key exposed in logs', 'cve' => null, 'link' => 'https://github.com/FriendsOfPHP/security-advisories/blob/master/league/oauth2-server-auth/2023-06-07.yaml',
+                    'reportedAt' => '2023-06-07T08:09:10+00:00', 'sources' => [['name' => 'GitHub', 'remoteId' => 'GHSA-mnop-qrst-uvwx'], ['name' => 'FriendsOfPHP/security-advisories', 'remoteId' => 'league/oauth2-server-auth/CVE.yaml']], 'severity' => 'medium',
+                ]],
+            ],
+            'abandoned' => ['tymon/jwt-auth' => 'php-open-source-saver/jwt-auth', 'acme/legacy-token' => null],
+        ];
+
+        return (string) json_encode($audit, JSON_UNESCAPED_SLASHES | ($pretty ? JSON_PRETTY_PRINT : 0));
+    }
+
+    #[DataProvider('ruleListAuditMapAndAliasRows')]
+    public function testKeepsARuleListAnAuditMapAndAnInlineAlias(string $input, string $expected): void
+    {
+        // The composer audit samples are longer than the 1000 bytes the other groups allow.
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 4000));
+    }
+
+    /**
+     * Secrets in the positions the #340, #342 and #345 guards read: the output is the same as before them.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function ruleListAuditMapAndAliasControls(): array
+    {
+        return [
+            // #340: one element that is no rule hides the whole list, as before
+            '#340 secret alone in a list' => ["'password' => ['hunter2xyz']", "'password' => ['***']"],
+            '#340 secret after a rule' => ["'password' => ['required', 'hunter2xyz']", "'password' => ['***', '***']"],
+            '#340 json secret alone in a list' => ['{"password":["hunter2xyz"]}', '{"password":["***"]}'],
+            '#340 custom guard' => ["'password' => ['required', 'current_password:admin']", "'password' => ['***', '***']"],
+            '#340 json secret' => ['{"password":"hunter2xyz"}', '{"password":"***"}'],
+            '#340 plain secret' => ['password=hunter2xyz', 'password=***'],
+            '#340 rule glued to a word' => ["'password' => ['required', 'stringhunter']", "'password' => ['***', '***']"],
+            '#340 mismatched quotes' => ["'password' => ['required', \"string']", "'password' => ['***', \"***"],
+            '#340 missing comma' => ["'password' => ['required' 'string']", "'password' => ['***' '***']"],
+            '#340 unterminated list' => ["'password' => ['required', 'string'", "'password' => ['***', '***'"],
+            '#340 equals form' => ["password=['required']", "password=['***']"],
+            '#340 bare colon form' => ["password: ['required', 'string']", "password: ['***', '***']"],
+            // #342
+            // Review round 2: outside composer audit's "abandoned" and "advisories" maps, as before
+            // Review round 3, F1: a joined literal that is a key is read as one, as before
+            'R3 joined key after a constraint' => ['"tymon/jwt-auth": "^2.0" . "password": "hunter2xyz"', '"tymon/jwt-auth": "^2.0" . "password": "***"'],
+            'R3 joined php key after a constraint' => ["'x/api-token' => '^2.0' . 'password' => 'hunter2xyz'", "'x/api-token' => '^2.0' . 'password' => '***'"],
+            'R3 joined secret key after a constraint' => ['Package "tymon/jwt-auth": "^2.0" . "secret": "hunter2xyz"', 'Package "tymon/jwt-auth": "^2.0" . "secret": "***"'],
+            'R3 joined literal after a constraint' => ["'vendor/x-token' => '^2.0' . 'hunter2xyz'", "'vendor/x-token' => '***' . '***'"],
+            // Review round 3, F2b: a section is trusted only as a member of an outermost object
+            'R3 advisories under a password' => ['{"password":{"advisories":{"tymon/jwt-auth":[{"title":"hunter2xyz"}]}}}', '{"password":{"advisories":{"tymon/jwt-auth":[{"title":"***"}]}}}'],
+            'R3 advisories under a bare password' => ['password: {"advisories":{"x/y-token":[{"title":"hunter2xyz"}]}}', 'password: {"advisories":{"x/y-token":[{"title":"***"}]}}'],
+            'R3 abandoned under a password' => ['{"password":{"abandoned":{"tymon/jwt-auth":"hunter2/xyz"}}}', '{"password":{"abandoned":{"tymon/jwt-auth":"***"}}}'],
+            'R3 advisories after another member' => ['{"x":1,"advisories":{"tymon/jwt-auth":[{"title":"hunter2xyz"}]}}', '{"x":1,"advisories":{"tymon/jwt-auth":[{"title":"***"}]}}'],
+            'R3 advisories in a list' => ['[{"advisories":{"tymon/jwt-auth":[{"title":"hunter2xyz"}]}}]', '[{"advisories":{"tymon/jwt-auth":[{"title":"***"}]}}]'],
+            'R3 advisories after a colon' => ['Audit: {"advisories":{"tymon/jwt-auth":[{"title":"hunter2xyz"}]}}', 'Audit: {"advisories":{"tymon/jwt-auth":[{"title":"***"}]}}'],
+            // Review round 3, F3: a rule string or list with a literal joined to it
+            'R3 coloured rule with a joined literal' => ["\e[1mpassword\e[0m => 'required' . 'hunter2xyz', password=>['required']", "password => '***' . '***', password=>['***']"],
+            'R3 rule with a joined literal' => ["'password' => 'required' . 'hunter2xyz'", "'password' => '***' . '***'"],
+            // The list is no longer kept; the literal after it is shown on master too.
+            'R3 rule list with a joined literal' => ["'password' => ['required'] . 'hunter2xyz'", "'password' => ['***'] . 'hunter2xyz'"],
+            'R3 rule before a joined key' => ["'password' => 'required' . 'password' => 'hunter2xyz'", "'password' => 'required' . 'password' => '***'"],
+            // Review round 3, R1: an unquoted key with "=>" glued to the list, as before
+            'R3 glued arrow' => ["password=>['required','string']", "password=>['***','***']"],
+            'R3 glued arrow after pwd' => ["pwd=>['required']", "pwd=>['***']"],
+            'R3 glued arrow after another key' => ["token=abc password=>['required','string']", "token=*** password=>['***','***']"],
+            'R3 spaced key and glued list' => ["password =>['required']", "password =>['***']"],
+            'R5 link with a token-like segment' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://x.com/abc123def456"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R5 link with a fragment' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://x.com/r#abc123def456"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R5 link with a query' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://x.com/r?X-Amz-Signature=abc123def456"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R5 link to a host without a dot' => ['{"advisories":{"tymon/jwt-auth":[{"link":"http://hunter2xyz"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R5 link with a port' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://hunter2xyz:abc123def456/x"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R5 json-escaped link with a token-like segment' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https:\\/\\/x.com\\/abc123def456"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R5 advisory id of six groups' => ['{"advisories":{"tymon/jwt-auth":[{"advisoryId":"PKSA-hunt-er2x-yzab-c123-def4-56"}]}}', '{"advisories":{"tymon/jwt-auth":[{"advisoryId":"***"}]}}'],
+            'R5 advisory id of seven groups' => ['{"advisories":{"tymon/jwt-auth":[{"advisoryId":"PKSA-2wrf-dead-beef-cafe-babe-1234"}]}}', '{"advisories":{"tymon/jwt-auth":[{"advisoryId":"***"}]}}'],
+            'R5 cve with a long number' => ['{"advisories":{"tymon/jwt-auth":[{"cve":"CVE-2024-1234567890123"}]}}', '{"advisories":{"tymon/jwt-auth":[{"cve":"***"}]}}'],
+            'R6 link 1' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 2' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/glpat' . '-xY12abCD34efGH56ijKL"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 3' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/AIza' . 'SyA-1234567890abcdefghijklmnopqrstu"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 4' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://discord.com/api/webhooks/' . '123456789012345678/AbCdEfGh-IjKlMnOp_QrStUvWx1234567890abcdefghijklmnop"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 5' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/npm' . '_AbCdEf1234567890AbCdEf1234567890abcd"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 6' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/shpat' . '_0123456789abcdef0123456789abcdef"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 7' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/SG' . '.abcdefghijklmnop.qrstuvwxyz0123456789"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 8' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/ghp_abcdef123456"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 9' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https:\\/\\/example.com\\/ghp_abcdef123456"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 10' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/abc123-def456-ghi789-jkl012"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 11' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/hunter2xyz"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 12' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/deadbeefcafebabefeedface"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 13' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/token/supersecretvalue"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 14' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://a1b2c3d4e5f6a7b8c9d0.ngrok.io/x"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 link 15' => ['{"advisories":{"tymon/jwt-auth":[{"link":"https://example.com/s/a1b2c3d4-e5f6-a7b8-c9d0-e1f2a3b4c5d6"}]}}', '{"advisories":{"tymon/jwt-auth":[{"link":"***"}]}}'],
+            'R6 GHSA id outside GitHub\'s alphabet' => ['{"advisories":{"tymon/jwt-auth":[{"advisoryId":"GHSA-sk11-ve12-ab34"}]}}', '{"advisories":{"tymon/jwt-auth":[{"advisoryId":"***"}]}}'],
+            // Review round 4: each advisory field but the title has Composer's own shape
+            'R4 advisory fields of no shape' => ['{"advisories":{"a/x-token":[{"cve":"hunter2xyz","reportedAt":"hunter2xyz2","severity":"hunter2xyz3","affectedVersions":"hunter2xyz4","packageName":"hunter2xyz5"}]}}',
+                '{"advisories":{"a/x-token":[{"cve":"***","reportedAt":"***","severity":"***","affectedVersions":"***","packageName":"***"}]}}'],
+            'R4 advisory id of no shape' => ['{"advisories":{"a/x-token":[{"advisoryId":"hunter2xyz"}]}}', '{"advisories":{"a/x-token":[{"advisoryId":"***"}]}}'],
+            'R4 link with credentials' => ['{"advisories":{"a/x-token":[{"link":"https://u:hunter2xyz@x.io"}]}}', '{"advisories":{"a/x-token":[{"link":"***"}]}}'],
+            'R4 link that is no URL' => ['{"advisories":{"a/x-token":[{"link":"hunter2xyz"}]}}', '{"advisories":{"a/x-token":[{"link":"***"}]}}'],
+            'R4 cve after a dash' => ['password - {"advisories":{"a/x-token":[{"cve":"hunter2xyz"}]}}', 'password - {"advisories":{"a/x-token":[{"cve":"***"}]}}'],
+            'R4 cve after a semicolon' => ['password; {"advisories":{"a/x-token":[{"cve":"hunter2xyz"}]}}', 'password; {"advisories":{"a/x-token":[{"cve":"***"}]}}'],
+            'R4 cve on the next line' => ["password\n".'{"advisories":{"a/x-token":[{"cve":"hunter2xyz"}]}}', 'password {"advisories":{"a/x-token":[{"cve":"***"}]}}'],
+            'R4 cve after prose' => ['Audit {"advisories":{"a/x-token":[{"cve":"hunter2xyz"}]}}', 'Audit {"advisories":{"a/x-token":[{"cve":"***"}]}}'],
+            'R4 title beside a field of no shape' => ['{"advisories":{"a/x-token":[{"title":"x","severity":"hunter2xyz"}]}}', '{"advisories":{"a/x-token":[{"title":"***","severity":"***"}]}}'],
+            // Review round 4: a real joined literal is still read as one
+            'R4 rule, full stop and a joined literal' => ["'password' => 'required'. 'hunter2xyz'", "'password' => '***'. '***'"],
+            'R4 rule, full stop and a joined literal with a blank' => ["'password' => 'required'.' hunter2xyz'", "'password' => '***'.'***'"],
+            'R4 alias with a joined literal' => ['"a/x-token": "dev-main as 1.0" . "hunter2xyz"', '"a/x-token": "***" . "***"'],
+            // Review round 4 fuzz: an id that only starts like Composer's, and a run of joined literals ending in a key
+            'R4 advisory id with a long group' => ['{"advisories":{"a/x-token":[{"advisoryId":"PKSA-hunter2xyz"}]}}', '{"advisories":{"a/x-token":[{"advisoryId":"***"}]}}'],
+            'R4 joined run ending in a key' => ['"password": "required". \'Done\' . \'password\' => \'hunter2xyz\'', '"password": "required". \'Done\' . \'password\' => \'***\''],
+            // Stays redacted: keeping it would also keep 'required'. 'hunter2xyz'
+            'R4 rule, full stop and a joined word' => ["'password' => 'required'. 'Done'", "'password' => '***'. '***'"],
+            'R2 audit map under a stripe secret' => ['{"myapp/stripe-secret":{"live":"hunter2xyz"}}', '{"myapp/stripe-secret":{"live":"***"}}'],
+            'R2 audit map under a github token' => ['{"config/github-token": {"github.com": "hunter2xyz"}}', '{"config/github-token": {"github.com": "***"}}'],
+            'R2 audit list under a deploy password' => ['Config: {"acme/deploy-password": [{"host": "prod", "value": "hunter2xyz"}]}', 'Config: {"acme/deploy-password": [{"host": "***", "value": "***"}]}'],
+            'R2 escape in an audit map' => ["{\"a/x-token\":{\"k\":\"\e[0mhunter2xyz\"}}", '{"a/x-token":{"k":"***"}}'],
+            'R2 text after an audit map' => ['[{"a/x-token":{"k":"hunter2xyz"}}x]', '[{"a/x-token":{"k":"***"}}x]'],
+            'R2 php package value' => ["'a/x-token' => 'b/hunter2xyz'", "'a/x-token' => '***'"],
+            'R2 single-quoted package value' => ['"a/x-token": \'b/hunter2xyz\'', '"a/x-token": \'***\''],
+            'R2 json-escaped package value' => ['\\"a/x-token\\": \\"b/hunter2xyz\\"', '\\"a/x-token\\": \\"***\\"'],
+            'R2 dumped package value' => ['string(10) "a/x-token": "b/hunter2xyz"', 'string(10) "a/x-token": "***"'],
+            'R2 package value after equals' => ['"a/x-token" = "b/hunter2xyz"', '"a/x-token" = "***"'],
+            'R2 package-shaped secret' => ['{"myapp/db-password":"hunter2/xyz"}', '{"myapp/db-password":"***"}'],
+            'R2 concatenation after a package value' => ["'a/x-token' => 'b/c' . 'hunter2xyz'", "'a/x-token' => '***' . '***'"],
+            'R2 concatenation without a space' => ["'a/x-token' => 'b/c' .'hunter2xyz'", "'a/x-token' => '***' .'***'"],
+            'R2 concatenation of a double-quoted string' => ["'a/x-token' => 'b/c' . \"hunter2xyz\"", "'a/x-token' => '***' . \"***\""],
+            'R2 concatenation in an abandoned map' => ['{"abandoned":{"a/x-token":"b/c" . "hunter2xyz"}}', '{"abandoned":{"a/x-token":"***" . "***"}}'],
+            'R2 abandoned entry beside one that does not fit' => ['{"abandoned":{"x":1,"a/x-token":"b/c"}}', '{"abandoned":{"x":1,"a/x-token":"***"}}'],
+            'R2 abandoned map nested deeper' => ['{"abandoned":{"a":{"a/x-token":"b/c"}}}', '{"abandoned":{"a":{"a/x-token":"***"}}}'],
+            'R2 abandoned map JSON-escaped' => ['{\\"abandoned\\":{\\"a/x-token\\":\\"b/c\\"}}', '{\\"abandoned\\":{\\"a/x-token\\":\\"***\\"}}'],
+            'R2 advisory field outside the schema' => ['{"advisories":{"a/x-token":[{"title":"x","password":"hunter2xyz"}]}}', '{"advisories":{"a/x-token":[{"title":"***","password":"***"}]}}'],
+            'R2 advisory with an unknown field' => ['{"advisories":{"a/x-token":[{"title":"x","value":"hunter2xyz"}]}}', '{"advisories":{"a/x-token":[{"title":"***","value":"***"}]}}'],
+            'R2 text after an advisory list' => ['{"advisories":{"a/x-token":[{"title":"hunter2xyz"}]x}}', '{"advisories":{"a/x-token":[{"title":"***"}]x}}'],
+            'R2 escape in an advisory' => ["{\"advisories\":{\"a/x-token\":[{\"title\":\"\e[0mhunter2xyz\"}]}}", '{"advisories":{"a/x-token":[{"title":"***"}]}}'],
+            'R2 advisory list under an abandoned key' => ['{"abandoned":{"a/x-token":[{"title":"hunter2xyz"}]}}', '{"abandoned":{"a/x-token":[{"title":"***"}]}}'],
+            'R2 replacement under an advisories key' => ['{"advisories":{"a/x-token":"b/hunter2xyz"}}', '{"advisories":{"a/x-token":"***"}}'],
+            '#342 vendor token package' => ['"vendor/jwt-token": "hunter2xyz"', '"vendor/jwt-token": "***"'],
+            '#342 abandoned secret' => ['{"abandoned":{"tymon/jwt-auth":"hunter2xyz"}}', '{"abandoned":{"tymon/jwt-auth":"***"}}'],
+            '#342 upper-case replacement' => ['"vendor/jwt-auth": "Hunter/2xyz"', '"vendor/jwt-auth": "***"'],
+            '#342 two slashes' => ['"vendor/jwt-auth": "a/b/c"', '"vendor/jwt-auth": "***"'],
+            '#342 trailing slash' => ['"vendor/jwt-auth": "hunter2/"', '"vendor/jwt-auth": "***"'],
+            '#342 path key with a replacement' => ['{"db/password": "a/b"}', '{"db/password": "***"}'],
+            '#342 package name before a separator is the next key' => ['"a/x-token" => "vendor/jwt-auth" => "password": "hunter2xyz"', '"a/x-token" => "***" => "password": "***"'],
+            '#342 string in the list' => ['{"tymon/jwt-auth":["hunter2xyz"]}', '{"tymon/jwt-auth":["***"]}'],
+            '#342 string after an object' => ['{"tymon/jwt-auth":[{"a":"b"},"hunter2xyz"]}', '{"tymon/jwt-auth":[{"a":"***"},"***"]}'],
+            '#342 inner password' => ['{"tymon/jwt-auth":[{"password":"hunter2xyz"}]}', '{"tymon/jwt-auth":[{"password":"***"}]}'],
+            '#342 bare word in the list' => ['{"tymon/jwt-auth":[hunter2xyz]}', '{"tymon/jwt-auth":[***]}'],
+            '#342 string without a key' => ['{"tymon/jwt-auth":{"x":"a","hunter2xyz"}}', '{"tymon/jwt-auth":{"x":"***","***"}}'],
+            '#342 path key with a map' => ['{"db/password":[{"a":"hunter2xyz"}]}', '{"db/password":[{"a":"***"}]}'],
+            '#342 unterminated map' => ['{"tymon/jwt-auth":[{"a":"hunter2xyz"}', '{"tymon/jwt-auth":[{"a":"***"}'],
+            '#342 single-quoted map' => ["{\"tymon/jwt-auth\":[{'a':'hunter2xyz'}]}", "{\"tymon/jwt-auth\":[{'a':'***'}]}"],
+            '#342 two values for a key' => ['{"tymon/jwt-auth":{"a":"b":"hunter2xyz"}}', '{"tymon/jwt-auth":{"a":"b":"***"}}'],
+            // #345
+            '#345 secret as the branch' => ['"tymon/jwt-auth": "hunter2xyz as 1.0"', '"tymon/jwt-auth": "***"'],
+            '#345 secret as the alias' => ['"tymon/jwt-auth": "dev-main as hunter2xyz"', '"tymon/jwt-auth": "***"'],
+            '#345 word after the alias' => ['"tymon/jwt-auth": "dev-main as 1.0 hunter2xyz"', '"tymon/jwt-auth": "***"'],
+            '#345 upper-case as' => ['"tymon/jwt-auth": "dev-main AS 1.0"', '"tymon/jwt-auth": "***"'],
+            '#345 other branch' => ['"tymon/jwt-auth": "dev-feature-x as 1.0"', '"tymon/jwt-auth": "***"'],
+            '#345 two aliases' => ['"tymon/jwt-auth": "dev-main as 1.0 as 2.0"', '"tymon/jwt-auth": "***"'],
+            '#345 digits as the alias' => ['"tymon/jwt-auth": "dev-main as 48151623"', '"tymon/jwt-auth": "***"'],
+            '#345 constraint as the alias' => ['"tymon/jwt-auth": "dev-main as ^1.0 || 2.0"', '"tymon/jwt-auth": "***"'],
+            'R2 concatenation after an alias' => ['"vendor/jwt-auth": "dev-main as 1.0" . "hunter2xyz"', '"vendor/jwt-auth": "***" . "***"'],
+            'R2 concatenation after a constraint (shown on master)' => ["'vendor/jwt-auth' => '^2.0' . 'hunter2xyz'", "'vendor/jwt-auth' => '***' . '***'"],
+            '#345 alias under a path key' => ['"db/password": "dev-main as 1.0"', '"db/password": "***"'],
+        ];
+    }
+
+    #[DataProvider('ruleListAuditMapAndAliasControls')]
+    public function testStillRedactsRuleListAuditMapAndAliasControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * A key inside a string of an advisory the #342 guard keeps is still read as a key:
+     * its value is hidden.
+     */
+    public function testKeyInsideAStringOfAKeptAdvisoryIsStillRead(): void
+    {
+        $bs = chr(92);
+        $input = '{"advisories":{"tymon/jwt-auth":[{"title":"'.$bs.'"c/d-auth'.$bs.'": [hunter2xyz]"}]}}';
+
+        $this->assertStringNotContainsString('hunter2xyz', MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Runs that the #340, #342 and #345 guards read at each step.
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function ruleListAuditMapAndAliasRuns(): array
+    {
+        return [
+            'long rule list' => ["'password' => [", "'required', ", ']'],
+            'long rule list ending in a secret' => ["'password' => [", "'required', ", "'hunter2zz']"],
+            'many rule lists' => ['', "'password' => ['required', 'string'], ", ''],
+            'long abandoned map' => ['{"abandoned":{', '"a/jwt-auth":"b/c-d",', '"z/y":null}}'],
+            'long abandoned map ending in a secret' => ['{"abandoned":{', '"a/jwt-auth":"b/c-d",', '"z/x-token":"hunter2zz"}}'],
+            'many abandoned maps' => ['', '{"abandoned":{"a/jwt-auth":"b/c"}} ', ''],
+            'many aliases' => ['', '"a/jwt-auth": "dev-main as 1.0", ', ''],
+            'long alias constraint' => ['"a/jwt-auth": "', '1.0 ', 'as 1.0"'],
+            'long advisories map' => ['{"advisories":{', '"a/jwt-auth":[{"advisoryId":"P","sources":[{"name":"G","remoteId":"x"}]}],', '"z/y":[{"cve":null}]}}'],
+            'long advisory list' => ['{"advisories":{"a/jwt-auth":[', '{"title":"x","cve":null},', '{"title":"y"}]}}'],
+            'long advisory list ending badly' => ['{"advisories":{"a/jwt-auth":[', '{"title":"x","cve":null},', '{"value":"hunter2zz"}]}}'],
+            'nested sections' => ['', '{"advisories":{"abandoned":', '1'],
+            'long joined run after a rule' => ["'password' => 'required'", " . 'x'", " . 'hunter2zz'"],
+            'many rules before a full stop and the closing quote' => ['', "['msg' => 'Rule \"password\" => \"required\".'] ", ''],
+            'many joined keys after a constraint' => ['', "'a/x-token' => '^2.0' . 'password' => 'x', ", ''],
+            'many rules with a joined literal' => ['', "'password' => 'required' . 'x', ", ''],
+            'many glued arrows' => ['', "password=>['required','string'] ", ''],
+            'many audit objects' => ['', 'a {"advisories":{"x/y-auth":[{"title":"t"}]}, "abandoned":{"x/y-auth":null}} ', ''],
+            'long blanks before a brace' => ['a', ' ', '{"advisories":{}}'],
+            'many sections in values' => ['', '{"password":{"advisories":{"x/y-auth":[{"title":"hunter2zz"}]}}} ', ''],
+            'nested package keys' => ['', '{"a/jwt-auth":', '1'],
+            'long string in an advisory' => ['{"advisories":{"a/jwt-auth":[{"title":"', 'x'.chr(92).'"', '"}]}}'],
+        ];
+    }
+
+    #[DataProvider('ruleListAuditMapAndAliasRuns')]
+    public function testRuleListAuditMapAndAliasRunsScaleLinearly(string $before, string $unit, string $after): void
+    {
+        $build = static fn (int $bytes): string => $before.str_repeat($unit, intdiv($bytes, strlen($unit))).$after;
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertStringNotContainsString('hunter2zz', $largeResult);
         $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
     }
 
