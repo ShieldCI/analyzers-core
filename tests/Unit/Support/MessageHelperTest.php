@@ -2395,43 +2395,73 @@ class MessageHelperTest extends TestCase
 
     // ---------------------------------------------------------------------
     // #148: the AWS key and bearer patterns stay linear with pcre.jit=0
+    // #347: so do the token, password, API key, Basic and Slack webhook patterns
     // ---------------------------------------------------------------------
 
     public function testEveryQuadraticPatternDisablesStartOptimisations(): void
     {
-        // With pcre.jit=0, PCRE2 rescans to the end of the subject for the pattern's
-        // required last code unit from every start, so a run of 'a' or of "bearer "
-        // costs quadratic time. (*NO_START_OPT) skips that scan. Checked on the source
-        // text because the second copies are inline in redact(), and because a runtime
+        // With pcre.jit=0, PCRE2's start-of-match optimisations search ahead from every
+        // start: for the pattern's required last code unit, which a run of 'a' or of
+        // "bearer " makes it rescan to the end of the subject, and, for a caseless
+        // pattern with one fixed first letter, for each case of that letter apart, which
+        // runs to the end of the subject when one case never occurs again. Either costs
+        // quadratic time; (*NO_START_OPT) skips both. Checked on the source text because
+        // the second copies are inline in redact(), and because a runtime
         // ini_set('pcre.jit', '0') does not reach a pattern PHP has already compiled.
         $source = file_get_contents(dirname(__DIR__, 3).'/src/Support/MessageHelper.php');
         $this->assertIsString($source);
 
-        foreach (['AKIA[0-9A-Z]{16}/i', '\bbearer\s+', '\b(bearer)[ \t]++'] as $pattern) {
+        foreach (self::START_OPTIMISED_PATTERN_STARTS as $pattern) {
             $this->assertGreaterThanOrEqual(1, substr_count($source, $pattern), $pattern);
             $this->assertSame(substr_count($source, $pattern), substr_count($source, '(*NO_START_OPT)'.$pattern), $pattern);
         }
     }
 
     /**
-     * @return array<string, array{int, string, int}>
+     * The start of each redaction pattern that must disable PCRE2's start-of-match
+     * optimisations, as written in MessageHelper.php.
+     */
+    private const START_OPTIMISED_PATTERN_STARTS = [
+        'AKIA[0-9A-Z]{16}/i',
+        '\\bbearer\\s+',
+        '\\b(bearer)[ \\t]++',
+        '\\btoken\\s*=\\s*',
+        '(password|passwd|pwd|pass)(\\s*=\\s*)',
+        '(api[_-]?key|auth[_-]?token)(\\s*[=:]\\s*)',
+        '\\b((?i:basic))',
+        '(https?://hooks\\.slack\\.com/services/)',
+        '(?<![\\w.\\/\\\\\\\\-])(["\\\']?)((?:proxy-)?authorization',
+        '(?<![\\w-])(--password',
+    ];
+
+    /**
+     * @return array<string, array{string, string, int}>
      */
     public static function quadraticFloorPatterns(): array
     {
         return [
-            'aws key on a run of a' => [6, 'a', 65536],
-            'bearer on a run of bearer' => [3, 'bearer ', 524288],
+            'aws key on a run of a' => [self::previousReleasePattern(6), 'a', 65536],
+            'bearer on a run of bearer' => [self::previousReleasePattern(3), 'bearer ', 524288],
+            'token on token=1.0' => [self::previousReleasePattern(4), 'token=1.0 ', 262144],
+            'token on a/token="1.0"' => [self::previousReleasePattern(4), 'a/token="1.0" ', 262144],
+            'password on password=1.0' => [self::previousReleasePattern(1), 'password=1.0 ', 262144],
+            'api key on api_key=1.0' => [self::previousReleasePattern(2), 'api_key=1.0 ', 262144],
+            'basic on basic aaaaaaaa' => [self::redactPattern('\\b((?i:basic))'), 'basic aaaaaaaa ', 524288],
+            'slack webhook on its url' => [self::redactPattern('hooks\\.slack\\.com'), 'https://hooks.slack.com/services/x ', 524288],
+            'authorization on aN' => [self::redactPattern('(?:proxy-)?authorization('), 'aN', 262144],
+            '--password on -D' => [self::redactPattern('(--password'), '-D', 262144],
         ];
     }
 
     #[DataProvider('quadraticFloorPatterns')]
-    public function testPreviousReleasePatternIsLinearWithoutJit(int $index, string $seed, int $bytes): void
+    public function testRedactionPatternIsLinearWithoutJit(string $pattern, string $seed, int $bytes): void
     {
-        $pattern = self::previousReleasePattern($index);
-
         // PHP caches each compiled pattern by its text, with the JIT setting it was
         // compiled under, so the same regex is compiled afresh under other delimiters.
-        $fresh = '~'.substr($pattern, 1, (int) strrpos($pattern, '/') - 1).'~i';
+        $close = (int) strrpos($pattern, $pattern[0]);
+        $body = substr($pattern, 1, $close - 1);
+        $this->assertStringNotContainsString('%', $body);
+        $fresh = '%'.$body.'%'.substr($pattern, $close + 1);
         $jit = ini_get('pcre.jit');
 
         try {
@@ -2445,9 +2475,150 @@ class MessageHelperTest extends TestCase
 
         // 4x the input: about 4x the CPU time when linear, about 16x when quadratic
         // (before: AKIA on 64/256 KB of 'a' about 0.14 s and 2.2 s, bearer on 512 KB/2 MB of
-        // "bearer " about 0.13 s and 2.7 s; fixed: 0.03 s or less). The 0.3 s floor keeps
-        // timer resolution on a fast run out of the result.
+        // "bearer " about 0.13 s and 2.7 s; #347: the token, password and API key patterns
+        // on 256 KB/1 MB about 0.06 s and 0.8-1.0 s, Basic and the Slack webhook on 512 KB/
+        // 2 MB about 0.18/0.08 s and 2.8/1.2 s; fixed: 0.03 s or less). The 0.3 s floor
+        // keeps timer resolution on a fast run out of the result.
         $this->assertLessThan(max(8 * $small, 0.3), $large, sprintf('%d KB: %.3fs, %d KB: %.3fs', $bytes / 1024, $small, 4 * $bytes / 1024, $large));
+    }
+
+    /**
+     * @return array<string, array{string, string, int}>
+     */
+    public static function linearWithoutJitMessages(): array
+    {
+        return [
+            'a and uppercase N' => ['aN', 'aN', 131072],
+            'basic credentials' => ['Basic dXNlcjpwYXNz ', 'Basic *** ', 262144],
+            'dash and uppercase D' => ['-D', '-D', 131072],
+            'token' => ['token=1.0 ', 'token=*** ', 131072],
+        ];
+    }
+
+    /**
+     * The whole helper, so that a slow pattern not listed in quadraticFloorPatterns()
+     * is caught too. In a fresh PHP, because pcre.jit set in this process would not
+     * reach a pattern it has already compiled.
+     */
+    #[DataProvider('linearWithoutJitMessages')]
+    public function testSanitizeErrorMessageIsLinearWithoutJit(string $unit, string $expected, int $bytes): void
+    {
+        $script = <<<'PHP'
+            require $argv[1];
+            $unit = $argv[2];
+            $bytes = (int) $argv[3];
+            $cpu = static function (): float {
+                $usage = getrusage();
+                return $usage['ru_utime.tv_sec'] + $usage['ru_utime.tv_usec'] / 1e6 + $usage['ru_stime.tv_sec'] + $usage['ru_stime.tv_usec'] / 1e6;
+            };
+            $times = [];
+            foreach ([$bytes, 4 * $bytes] as $size) {
+                $message = str_repeat($unit, intdiv($size, strlen($unit)));
+                $best = INF;
+                for ($run = 0; $run < 2; $run++) {
+                    $start = $cpu();
+                    ShieldCI\AnalyzersCore\Support\MessageHelper::sanitizeErrorMessage($message);
+                    $best = min($best, $cpu() - $start);
+                }
+                $times[] = $best;
+            }
+            $single = ShieldCI\AnalyzersCore\Support\MessageHelper::sanitizeErrorMessage($unit);
+            echo "\nRESULT> ", json_encode(['jit' => (string) ini_get('pcre.jit'), 'single' => $single, 'times' => $times]), "\n";
+            PHP;
+
+        $command = [PHP_BINARY, '-d', 'pcre.jit=0', '-d', 'xdebug.mode=off', '-d', 'display_errors=stderr'];
+        array_push($command, '-r', $script, dirname(__DIR__, 3).'/vendor/autoload.php', $unit, (string) $bytes);
+
+        $process = proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        $this->assertIsResource($process);
+        $output = (string) stream_get_contents($pipes[1]).(string) stream_get_contents($pipes[2]);
+        proc_close($process);
+
+        $lines = array_values(preg_grep('/^RESULT> /', explode("\n", $output)) ?: []);
+        $this->assertCount(1, $lines, $output);
+
+        /** @var array{jit: string, single: string, times: array{float, float}} $run */
+        $run = json_decode(substr($lines[0], strlen('RESULT> ')), true, 512, JSON_THROW_ON_ERROR);
+        [$small, $large] = $run['times'];
+
+        $this->assertSame('0', $run['jit']);
+        $this->assertSame($expected, $run['single']);
+
+        // 4x the input: about 4x the CPU time when linear (before #347, from 128 KB to
+        // 512 KB: "aN" about 13x, "Basic dXNlcjpwYXNz " and "-D" more than 8x).
+        $this->assertLessThan(max(8 * $small, 0.3), $large, sprintf('%d KB: %.3fs, %d KB: %.3fs', $bytes / 1024, $small, 4 * $bytes / 1024, $large));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function repeatedKeyedValues(): array
+    {
+        return [
+            'token' => ['token=1.0 ', 'token=*** token=*** token=*** '],
+            'token after a path' => ['a/token="1.0" ', 'a/token="***" a/token="***" a/token="***" '],
+            'password' => ['password=1.0 ', 'password=*** password=*** password=*** '],
+            'api key' => ['api_key=1.0 ', 'api_key=*** api_key=*** api_key=*** '],
+            'basic that is not credentials' => ['basic aaaaaaaa ', 'basic aaaaaaaa basic aaaaaaaa basic aaaaaaaa '],
+            'slack webhook' => ['https://hooks.slack.com/services/x ', str_repeat('https://hooks.slack.com/services/*** ', 3)],
+        ];
+    }
+
+    #[DataProvider('repeatedKeyedValues')]
+    public function testRepeatedKeyedValuesAreRedactedAsBefore(string $unit, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage(str_repeat($unit, 3)));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function startOptimisedPatternSubjects(): array
+    {
+        $patterns = [
+            'token' => [self::previousReleasePattern(4), 'tToOkKeEnN= 1.;&/"'],
+            'password' => [self::previousReleasePattern(1), 'pPaAsSwWoOrRdD= 1;&'],
+            'api key' => [self::previousReleasePattern(2), 'aApPiI_-kKeEyYuUtThHoO=: 1;'],
+            'basic' => [self::redactPattern('\\b((?i:basic))'), "bBaAsSiIcC \tdXNlcjpwYXNz=+/x"],
+            'slack webhook' => [self::redactPattern('hooks\\.slack\\.com'), 'hHtTpPsS:/.kKoOlLaAcCmMvVeEiI x'],
+            'authorization' => [self::redactPattern('(?:proxy-)?authorization('), 'aAuUtThHoOrRiIzZnNpPyY-"\'=>: x'],
+            '--password' => [self::redactPattern('(--password'), '-pPaAsSwWoOrRdD= "\'xy'],
+        ];
+        $subjects = [];
+
+        mt_srand(347);
+
+        foreach ($patterns as $name => [$pattern, $alphabet]) {
+            $subjects[$name.' empty'] = [$pattern, ''];
+
+            for ($i = 0; $i < 100; $i++) {
+                $subject = '';
+
+                for ($length = mt_rand(0, 60); $length > 0; $length--) {
+                    $subject .= $alphabet[mt_rand(0, strlen($alphabet) - 1)];
+                }
+
+                $subjects[$name.' random '.$i] = [$pattern, $subject];
+            }
+        }
+
+        $subjects['token runs'] = [self::previousReleasePattern(4), 'Token=a TOKEN=b xtoken=c token = d a/token="e"'];
+        $subjects['password runs'] = [self::previousReleasePattern(1), 'PASSWORD=a Passwd=b pwd = c xpass=d'];
+        $subjects['api key runs'] = [self::previousReleasePattern(2), 'API_KEY=a Api-Key: b apikey=c AUTH_TOKEN=d auth-token:e'];
+        $subjects['basic runs'] = [self::redactPattern('\\b((?i:basic))'), "BASIC dXNlcjpwYXNz Basic\tdXNlcjpwYXNz= xbasic dXNlcjpwYXNz"];
+        $subjects['authorization runs'] = [self::redactPattern('(?:proxy-)?authorization('), 'AUTHORIZATION: Bearer x "Proxy-Authorization" => \'y\' xauthorization=z'];
+        $subjects['--password runs'] = [self::redactPattern('(--password'), '--PASSWORD=a --Password "b c" x--password d --password requires a value'];
+        $subjects['slack runs'] = [self::redactPattern('hooks\\.slack\\.com'), 'HTTPS://HOOKS.SLACK.COM/SERVICES/T0/B1 http://hooks.slack.com/services/x'];
+
+        return $subjects;
+    }
+
+    #[DataProvider('startOptimisedPatternSubjects')]
+    public function testDisablingStartOptimisationsChangesNoMatch(string $pattern, string $subject): void
+    {
+        $this->assertNotFalse(preg_match_all(str_replace('(*NO_START_OPT)', '', $pattern), $subject, $expected, PREG_OFFSET_CAPTURE));
+        $this->assertNotFalse(preg_match_all($pattern, $subject, $actual, PREG_OFFSET_CAPTURE));
+        $this->assertSame($expected, $actual);
     }
 
     /**
@@ -4912,6 +5083,32 @@ class MessageHelperTest extends TestCase
         self::assertIsString($patterns[$index][0]);
 
         return $patterns[$index][0];
+    }
+
+    /**
+     * The single-quoted pattern literal in MessageHelper.php that contains $needle,
+     * for a pattern written inline in redact().
+     */
+    private static function redactPattern(string $needle): string
+    {
+        $source = file_get_contents(dirname(__DIR__, 3).'/src/Support/MessageHelper.php');
+        self::assertIsString($source);
+
+        $found = [];
+
+        foreach (explode("\n", $source) as $line) {
+            self::assertNotFalse(preg_match_all("/'((?:[^'\\\\]|\\\\.)*+)'/", $line, $literals));
+
+            foreach ($literals[1] as $literal) {
+                if (str_contains($literal, $needle)) {
+                    $found[] = strtr($literal, ['\\\\' => '\\', "\\'" => "'"]);
+                }
+            }
+        }
+
+        self::assertCount(1, $found, $needle);
+
+        return $found[0];
     }
 
     private function fastestMatchAll(string $pattern, string $subject): float
