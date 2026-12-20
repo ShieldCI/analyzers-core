@@ -48,6 +48,14 @@ class FileParser
     private const IMPORT_GROUP = '/^\\\\?([A-Za-z_\x80-\xff][\w\x80-\xff]*(?:\\\\[A-Za-z_\x80-\xff][\w\x80-\xff]*)*)\\\\\{(.*)\}$/';
 
     /**
+     * Bytes of source the extractors of `use` statements lex whole, in one call, as fast as
+     * ever; longer source is lexed in TokenPieces' windows, so that the tokens of a
+     * multi-megabyte classmap are never all held (#323). Their walks cost more per piece than
+     * those of declarations, which use TokenPieces' window throughout.
+     */
+    private const USE_LEXED_WHOLE_UP_TO = 524288;
+
+    /**
      * The keywords declarations() reads. One lookup, as most tokens are none of these.
      */
     private const DECLARATION_KEYWORDS = [
@@ -70,7 +78,7 @@ class FileParser
 
     /**
      * extractNamespace() for source already in hand, which may be a fragment without an open
-     * tag (see tokenizeSource()).
+     * tag (see rawPiecesOfSource()).
      */
     public static function extractNamespaceFromSource(string $code): ?string
     {
@@ -92,7 +100,7 @@ class FileParser
 
     /**
      * extractClassName() for source already in hand, which may be a fragment without an open
-     * tag (see tokenizeSource()).
+     * tag (see rawPiecesOfSource()).
      */
     public static function extractClassNameFromSource(string $code): ?string
     {
@@ -114,7 +122,7 @@ class FileParser
 
     /**
      * extractFullyQualifiedClassName() for source already in hand, which may be a fragment
-     * without an open tag (see tokenizeSource()).
+     * without an open tag (see rawPiecesOfSource()).
      */
     public static function extractFullyQualifiedClassNameFromSource(string $code): ?string
     {
@@ -140,18 +148,18 @@ class FileParser
      */
     public static function extractUseStatements(string $filePath): array
     {
-        return self::useStatements(self::tokenizeIfMentions(self::readFile($filePath), 'use'));
+        return self::useStatements(self::rawPiecesOfFile($filePath, self::USE_LEXED_WHOLE_UP_TO, 'use'));
     }
 
     /**
      * extractUseStatements() for source already in hand, which may be a fragment without an
-     * open tag (see tokenizeSource()).
+     * open tag (see rawPiecesOfSource()).
      *
      * @return array<string>
      */
     public static function extractUseStatementsFromSource(string $code): array
     {
-        return self::useStatements(self::tokenizeSource($code, 'use'));
+        return self::useStatements(self::rawPiecesOfSource($code, self::USE_LEXED_WHOLE_UP_TO, 'use'));
     }
 
     /**
@@ -179,18 +187,18 @@ class FileParser
      */
     public static function extractImports(string $filePath): array
     {
-        return self::imports(self::tokenizeIfMentions(self::readFile($filePath), 'use'));
+        return self::imports(self::rawPiecesOfFile($filePath, self::USE_LEXED_WHOLE_UP_TO, 'use'));
     }
 
     /**
      * extractImports() for source already in hand, which may be a fragment without an open
-     * tag (see tokenizeSource()).
+     * tag (see rawPiecesOfSource()).
      *
      * @return array<string, string>
      */
     public static function extractImportsFromSource(string $code): array
     {
-        return self::imports(self::tokenizeSource($code, 'use'));
+        return self::imports(self::rawPiecesOfSource($code, self::USE_LEXED_WHOLE_UP_TO, 'use'));
     }
 
     /**
@@ -215,7 +223,7 @@ class FileParser
 
     /**
      * extractClassLikes() for source already in hand, which may be a fragment without an open
-     * tag (see tokenizeSource()).
+     * tag (see rawPiecesOfSource()).
      *
      * @return list<array{name: string, kind: 'class'|'interface'|'trait'|'enum'}>
      */
@@ -257,45 +265,56 @@ class FileParser
     }
 
     /**
-     * @param  array<int, \PhpToken>  $tokens
+     * @param  \Generator<int, list<\PhpToken>, void, void>  $pieces
      * @return array<string>
      */
-    private static function useStatements(array $tokens): array
+    private static function useStatements(\Generator $pieces): array
     {
         $statements = [];
+        $tokens = [];
+        $i = 0;
 
-        // Index-based so the walk resumes after each statement it consumed: rescanning those
-        // tokens from the next `use` makes malformed input quadratic.
-        for ($i = 0; isset($tokens[$i]); $i++) {
-            if ($tokens[$i]->id !== T_USE) {
-                continue;
-            }
+        while (($moved = self::nextPiece($pieces, $tokens, $i)) !== null) {
+            [$shift, $from] = $moved;
+            $horizon = null;
 
-            if (! self::startsStatement($tokens, $i) || self::startsConflictRule($tokens, $i)) {
-                continue;
-            }
-
-            $body = '';
-            $last = null;
-            for ($j = $i + 1; ; $j++) {
-                if (! isset($tokens[$j])) {
-                    // Unterminated statement at end of file.
-                    return $statements;
+            // Index-based so the walk resumes after each statement it consumed: rescanning those
+            // tokens from the next `use` makes malformed input quadratic.
+            for ($i -= $shift; isset($tokens[$i]); $i++) {
+                if ($tokens[$i]->id !== T_USE || ! self::startsStatement($tokens, $i)) {
+                    continue;
                 }
 
-                // The statement ends at `;` or a close tag, or at the `{` opening a trait conflict block.
-                // The `{` of a group import (`use App\{A, B};`) follows a namespace separator.
-                $token = $tokens[$j];
-                if ($token->is([';', T_CLOSE_TAG]) || ($token->is('{') && $last?->is(T_NS_SEPARATOR) !== true)) {
+                if ($i >= ($horizon ??= self::horizon($pieces, $tokens, $from))) {
                     break;
                 }
 
-                $body .= $token->is([T_COMMENT, T_DOC_COMMENT]) ? ' ' : $token->text;
-                $last = $token->isIgnorable() ? $last : $token;
-            }
+                if (self::startsConflictRule($tokens, $i)) {
+                    continue;
+                }
 
-            $statements[] = trim($body);
-            $i = $j;
+                $body = '';
+                $last = null;
+                for ($j = $i + 1; ; $j++) {
+                    if (! isset($tokens[$j])) {
+                        // Unterminated statement at end of file.
+                        return $statements;
+                    }
+
+                    // The statement ends at `;` or a close tag, or at the `{` opening a trait conflict block.
+                    // The `{` of a group import (`use App\{A, B};`) follows a namespace separator.
+                    $token = $tokens[$j];
+                    if ($token->is([';', T_CLOSE_TAG]) || ($token->is('{') && $last?->is(T_NS_SEPARATOR) !== true)) {
+                        break;
+                    }
+
+                    $body .= $token->is([T_COMMENT, T_DOC_COMMENT]) ? ' ' : $token->text;
+                    $last = $token->isIgnorable() ? $last : $token;
+                }
+
+                $statements[] = trim($body);
+                $i = $j;
+            }
         }
 
         return $statements;
@@ -323,61 +342,154 @@ class FileParser
      * kind of opener counts, including `{$` and `${` inside interpolated strings and heredocs,
      * since each closes with a plain `}`.
      *
-     * @param  array<int, \PhpToken>  $tokens
+     * @param  \Generator<int, list<\PhpToken>, void, void>  $pieces
      * @return array<string, string>
      */
-    private static function imports(array $tokens): array
+    private static function imports(\Generator $pieces): array
     {
         $imports = [];
         $taken = [];
         $depth = 0;
+        // Positions in the whole token list, of which $tokens starts at $offset.
         $namespaceBrace = null;
         $resume = null;
+        $offset = 0;
+        $tokens = [];
+        $i = 0;
 
-        for ($i = 0; isset($tokens[$i]); $i++) {
-            $token = $tokens[$i];
+        while (($moved = self::nextPiece($pieces, $tokens, $i)) !== null) {
+            [$shift, $from] = $moved;
+            $offset += $shift;
+            $horizon = null;
 
-            if ($token->is(['{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])) {
-                $depth += $i === $namespaceBrace ? 0 : 1;
+            for ($i -= $shift; isset($tokens[$i]); $i++) {
+                $token = $tokens[$i];
 
-                continue;
-            }
+                if ($token->is(['{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES])) {
+                    $depth += $offset + $i === $namespaceBrace ? 0 : 1;
 
-            if ($token->is('}')) {
-                // At depth 0 this closes a braced namespace, or is stray.
-                $depth = max(0, $depth - 1);
-
-                continue;
-            }
-
-            // A namespace declaration is top level in any code that parses, so a brace still
-            // open before it was left unclosed and must not hide the imports that follow. One
-            // an import missing its `;` ran into ends that import and is read here ($resume).
-            if ($token->id === T_NAMESPACE) {
-                if (($i === $resume || self::startsStatement($tokens, $i)) && self::declaresNamespace($tokens, $i)) {
-                    $depth = 0;
-                    $namespaceBrace = self::namespaceBrace($tokens, $i);
+                    continue;
                 }
 
-                continue;
-            }
+                if ($token->is('}')) {
+                    // At depth 0 this closes a braced namespace, or is stray.
+                    $depth = max(0, $depth - 1);
 
-            if ($token->id !== T_USE || $depth !== 0 || ! self::startsStatement($tokens, $i) || self::startsConflictRule($tokens, $i)) {
-                continue;
-            }
+                    continue;
+                }
 
-            [$i, $body] = self::importBody($tokens, $i);
-            $resume = $i + 1;
-            foreach ($body === null ? [] : self::parseImportBody($body) as $alias => $name) {
-                $key = strtolower($alias);
-                if (! isset($taken[$key])) {
-                    $taken[$key] = true;
-                    $imports[$alias] = $name;
+                // A namespace declaration is top level in any code that parses, so a brace still
+                // open before it was left unclosed and must not hide the imports that follow. One
+                // an import missing its `;` ran into ends that import and is read here ($resume).
+                // Its declaration is read within the piece: one takes two code tokens after the
+                // keyword at most, and a piece cut off before them ends in a `,` or `;` that no
+                // declaration starts with.
+                if ($token->id === T_NAMESPACE) {
+                    if (($offset + $i === $resume || self::startsStatement($tokens, $i)) && self::declaresNamespace($tokens, $i)) {
+                        $depth = 0;
+                        $brace = self::namespaceBrace($tokens, $i);
+                        $namespaceBrace = $brace === null ? null : $offset + $brace;
+                    }
+
+                    continue;
+                }
+
+                if ($token->id !== T_USE || $depth !== 0 || ! self::startsStatement($tokens, $i)) {
+                    continue;
+                }
+
+                if ($i >= ($horizon ??= self::horizon($pieces, $tokens, $from))) {
+                    break;
+                }
+
+                if (self::startsConflictRule($tokens, $i)) {
+                    continue;
+                }
+
+                [$i, $body] = self::importBody($tokens, $i);
+                $resume = $offset + $i + 1;
+                foreach ($body === null ? [] : self::parseImportBody($body) as $alias => $name) {
+                    $key = strtolower($alias);
+                    if (! isset($taken[$key])) {
+                        $taken[$key] = true;
+                        $imports[$alias] = $name;
+                    }
                 }
             }
         }
 
         return $imports;
+    }
+
+    /**
+     * Moves a walk of the `use` extractors on to its next piece (TokenPieces), so that it never
+     * holds every token of a multi-megabyte classmap at once (#323). $tokens keeps what the walk
+     * still needs of them: from the last `,` or `;` before position $i, where the walk stopped,
+     * at which any look back from there ends (see piecesOfFile()). The piece is appended in
+     * place, so a statement held over many pieces costs no more than its own tokens. Returns
+     * how far positions in $tokens moved down and where the piece starts in it, or null when
+     * there is no piece left.
+     *
+     * @param  \Generator<int, list<\PhpToken>, void, void>  $pieces
+     * @param  list<\PhpToken>  $tokens
+     * @return array{int, int}|null
+     */
+    private static function nextPiece(\Generator $pieces, array &$tokens, int $i): ?array
+    {
+        if (! $pieces->valid()) {
+            return null;
+        }
+
+        for ($kept = $i - 1; $kept > 0 && ! $tokens[$kept]->is([',', ';']); $kept--);
+        $kept = max(0, $kept);
+
+        if ($kept > 0) {
+            $tokens = array_slice($tokens, $kept);
+        }
+
+        $from = count($tokens);
+        if ($tokens === []) {
+            $tokens = $pieces->current();
+        } else {
+            foreach ($pieces->current() as $token) {
+                $tokens[] = $token;
+            }
+        }
+        $pieces->next();
+
+        return [$kept, $from];
+    }
+
+    /**
+     * Position of the last token from $from on that ends every statement-starting `use`: a `;`,
+     * a close tag, or a `{` that opens no group (`use A\{B};`), at which both walks stop; or
+     * past every position when no piece follows $tokens. A walk of the `use` extractors stops
+     * at a statement-starting `use` at or past it and reads that with the next piece, since
+     * whatever it looks ahead at from such a `use` lies before the first of those after it.
+     *
+     * Only the piece from $from on is searched: before it, none follows the place the walk
+     * stopped at, or the walk did not stop.
+     *
+     * @param  \Generator<int, list<\PhpToken>, void, void>  $pieces
+     * @param  list<\PhpToken>  $tokens
+     */
+    private static function horizon(\Generator $pieces, array $tokens, int $from): int
+    {
+        if (! $pieces->valid()) {
+            return PHP_INT_MAX;
+        }
+
+        for ($h = count($tokens) - 1; $h >= $from; $h--) {
+            if ($tokens[$h]->is([';', T_CLOSE_TAG])) {
+                return $h;
+            }
+
+            if ($tokens[$h]->is('{') && ! $tokens[(int) self::adjacentIndex($tokens, $h, -1)]->is(T_NS_SEPARATOR)) {
+                return $h;
+            }
+        }
+
+        return -1;
     }
 
     /**
@@ -671,8 +783,7 @@ class FileParser
 
     /**
      * The tokens of a file for the extractors that find declarations, a piece at a time
-     * (TokenPieces) so that a multi-megabyte classmap fits in memory_limit=128M (#314). None
-     * when the file cannot be read or mentions none of the keywords.
+     * (rawPiecesOfFile()).
      *
      * Each piece is led by the last token of the piece before it, and every check of a keyword
      * can then be made within its piece. That token is a `,` or `;`, and nothing further back
@@ -680,31 +791,88 @@ class FileParser
      * Nothing further on does either: both end what a `class` or `namespace` before them
      * could declare.
      *
-     * @return iterable<list<\PhpToken>>
+     * @return \Generator<int, list<\PhpToken>, void, void>
      */
-    private static function piecesOfFile(string $filePath, string ...$keywords): iterable
+    private static function piecesOfFile(string $filePath, string ...$keywords): \Generator
     {
-        $content = self::readFile($filePath);
-
-        return $content !== null && self::mentions($content, ...$keywords) ? self::ledByThePieceBefore(TokenPieces::of($content)) : [];
+        return self::ledByThePieceBefore(self::rawPiecesOfFile($filePath, TokenPieces::WINDOW, ...$keywords));
     }
 
     /**
-     * piecesOfFile() for source passed to a *FromSource() extractor, which is read as a
-     * fragment when tokenizeSource() would. The first piece tells: there is no cut outside of
-     * code, so it runs to the first open tag and past it, if there is any.
+     * piecesOfFile() for source passed to a *FromSource() extractor (rawPiecesOfSource()).
      *
-     * @return iterable<list<\PhpToken>>
+     * @return \Generator<int, list<\PhpToken>, void, void>
      */
-    private static function piecesOfSource(string $code, string ...$keywords): iterable
+    private static function piecesOfSource(string $code, string ...$keywords): \Generator
+    {
+        return self::ledByThePieceBefore(self::rawPiecesOfSource($code, TokenPieces::WINDOW, ...$keywords));
+    }
+
+    /**
+     * The tokens of a file a piece at a time (TokenPieces), so that a multi-megabyte classmap
+     * fits in memory_limit=128M (#314, #323): whole when it is no longer than $wholeUpTo bytes,
+     * else in TokenPieces' windows. None when the file cannot be read or mentions none of the
+     * keywords.
+     *
+     * @return \Generator<int, list<\PhpToken>, void, void>
+     */
+    private static function rawPiecesOfFile(string $filePath, int $wholeUpTo, string ...$keywords): \Generator
+    {
+        $content = self::readFile($filePath);
+
+        if ($content !== null && self::mentions($content, ...$keywords)) {
+            yield from TokenPieces::of($content, self::window($content, $wholeUpTo));
+        }
+    }
+
+    /**
+     * rawPiecesOfFile() for source passed to a *FromSource() extractor, which may be a
+     * fragment. The source is lexed as it is; when that yields no open-tag token (`<?php`,
+     * `<?=`) it is a tagless fragment, read as PHP code by lexing it again behind `<?php `. The
+     * first piece tells: there is no cut outside of code, so it runs to the first open tag and
+     * past it, if there is any. Deciding by token rather than by `<?php` appearing in the text
+     * means a fragment that mentions `'<?php'` in a string still reads as code. Source that has
+     * a real open tag anywhere is read as written, so text before it is inline HTML. A tagless
+     * fragment whose string or comment holds an open tag the tokenizer accepts (`'<?php '`,
+     * `'<?='`, a docblock reading `Usage: <?php foo();`) is therefore read as a template: what
+     * precedes that tag is inline HTML and what follows it is read from inside the string or
+     * comment, so declarations after it are missed (a docblock like that before `use A\B;`
+     * gives no import).
+     *
+     * The file-path extractors do not do this: a file with no open tag is inline HTML and
+     * declares nothing, as PHP itself would run it.
+     *
+     * @return \Generator<int, list<\PhpToken>, void, void>
+     */
+    private static function rawPiecesOfSource(string $code, int $wholeUpTo, string ...$keywords): \Generator
     {
         if (! self::mentions($code, ...$keywords)) {
-            return [];
+            return;
         }
 
-        $pieces = TokenPieces::of($code);
+        $pieces = TokenPieces::of($code, self::window($code, $wholeUpTo));
 
-        return self::ledByThePieceBefore(self::hasOpenTag($pieces->current()) ? $pieces : TokenPieces::of('<?php '.$code));
+        if (self::hasOpenTag($pieces->current())) {
+            yield from $pieces;
+
+            return;
+        }
+
+        // Not held while the fragment is lexed again: its first piece is a copy of all of it.
+        unset($pieces);
+
+        yield from TokenPieces::of('<?php '.$code, self::window('<?php '.$code, $wholeUpTo));
+    }
+
+    /**
+     * The window to lex $code in: all of it when it is no longer than $wholeUpTo bytes, else
+     * TokenPieces' own.
+     *
+     * @return positive-int
+     */
+    private static function window(string $code, int $wholeUpTo): int
+    {
+        return strlen($code) > $wholeUpTo ? TokenPieces::WINDOW : max(TokenPieces::WINDOW, strlen($code));
     }
 
     /**
@@ -753,46 +921,6 @@ class FileParser
         }
 
         return false;
-    }
-
-    /**
-     * Tokenize PHP source, or return no tokens when it is missing or does not mention the
-     * keyword.
-     *
-     * The extractors of `use` statements walk ahead through whole statements, so unlike those
-     * of declarations (piecesOfFile()) they hold all the tokens, about 160 bytes each: 135 MB
-     * for an 8.5 MB autoload_static.php that does mention `use`.
-     *
-     * @return array<int, \PhpToken>
-     */
-    private static function tokenizeIfMentions(?string $content, string $keyword): array
-    {
-        return $content !== null && self::mentions($content, $keyword) ? @\PhpToken::tokenize($content) : [];
-    }
-
-    /**
-     * Tokenize source passed to a *FromSource() extractor, which may be a fragment. The
-     * source is tokenized as it is; when that yields no open-tag token (`<?php`, `<?=`) it is
-     * a tagless fragment, read as PHP code by tokenizing it again behind `<?php `. Deciding by
-     * token rather than by `<?php` appearing in the text means a fragment that mentions
-     * `'<?php'` in a string still reads as code. Source that has a real open tag anywhere is
-     * read as written, so text before it is inline HTML. A tagless fragment whose string or
-     * comment holds an open tag the tokenizer accepts (`'<?php '`, `'<?='`, a docblock reading
-     * `Usage: <?php foo();`) is therefore read as a template: what precedes that tag is
-     * inline HTML and what follows it is read from inside the string or comment, so
-     * declarations after it are missed (a docblock like that before `use A\B;` gives no
-     * import).
-     *
-     * The file-path extractors do not do this: a file with no open tag is inline HTML and
-     * declares nothing, as PHP itself would run it.
-     *
-     * @return array<int, \PhpToken>
-     */
-    private static function tokenizeSource(string $code, string $keyword): array
-    {
-        $tokens = self::tokenizeIfMentions($code, $keyword);
-
-        return $tokens === [] || self::hasOpenTag($tokens) ? $tokens : @\PhpToken::tokenize('<?php '.$code);
     }
 
     /**
