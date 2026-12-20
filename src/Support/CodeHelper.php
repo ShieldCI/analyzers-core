@@ -1791,7 +1791,10 @@ class CodeHelper
      * string, comment, heredoc or command the prefix opens closes, within the first $maxHead
      * bytes of code, and what follows is PHP with a statement in it, nothing side by side, no
      * other sign of text and nothing left open at the end (see readFragment()). After a `//`
-     * comment there is no markup lexed as code either: the first line is then a template's text.
+     * comment there is no markup lexed as code either, as the first line is then a template's
+     * text, nor a word of text before a `)` or `]` first thing (`requirement);`), as the first
+     * line then goes on into it. A `)` or `]` that closes what the cut started inside is fine
+     * after anything else: a comment in an array or a closure is followed by its end.
      *
      * @param  iterable<string>  $prefixes
      * @param  list<\PhpToken>|null  $tokens  Set to the tokens of that prefix and code when they
@@ -1803,7 +1806,7 @@ class CodeHelper
             $reading = self::readFragment($prefix, $code, true);
 
             // Two operands side by side set 'signAt'.
-            if (! ($prefix === '<?php //' && $reading['markup']) && $reading['head'] !== null && $reading['head'] <= $maxHead && ! $reading['broken']
+            if (! ($prefix === '<?php //' && ($reading['markup'] || $reading['cutWord'])) && $reading['head'] !== null && $reading['head'] <= $maxHead && ! $reading['broken']
                 && $reading['statement'] && ! $reading['unclosed'] && $reading['signAt'] === PHP_INT_MAX) {
                 $tokens = $reading['tokens'];
 
@@ -1821,7 +1824,10 @@ class CodeHelper
      * likeliest first, each only when code may hold what closes that text:
      *  - a heredoc whose label has HEREDOC_END after it;
      *  - a `//` comment (a `#` one reads the same), when there is a line after the first and no
-     *    close tag on the first, which would end the comment;
+     *    close tag on the first, which would end the comment. Nor when the first line reads as
+     *    code: it opens a heredoc or nowdoc, whose body the next lines are, or ends with a `;`,
+     *    `{` or `}`. Nor when the rest is a single word and its `;` (`Relax;`), which is as
+     *    likely the end of a sentence as a statement;
      *  - a heredoc whose label has HEREDOC_END_IN_LIST after it;
      *  - a backtick command.
      *
@@ -1832,7 +1838,11 @@ class CodeHelper
     {
         yield from self::heredocPrefix($code, $firstLineEnd, self::HEREDOC_END);
 
-        if ($firstLineEnd < strlen($code) && ! str_contains(substr($code, 0, $firstLineEnd), '?>')) {
+        $firstLine = rtrim(substr($code, 0, $firstLineEnd));
+
+        if ($firstLineEnd < strlen($code) && ! str_contains($firstLine, '?>')
+            && preg_match('/<<<[ \t]*+[\'"]?[a-z_]/i', $firstLine) !== 1 && ! in_array(substr($firstLine, -1), [';', '{', '}'], true)
+            && preg_match('/\G\s*+[a-z_]\w*+\s*+;\s*+\z/i', $code, $match, 0, $firstLineEnd) !== 1) {
             yield '<?php //';
         }
 
@@ -1976,7 +1986,11 @@ class CodeHelper
      *    whitespace and comments between). Any other `</` may be HTML further on;
      *  - 'closingTag': whether a `</` is lexed as code, a break or not;
      *  - 'attribute': whether one is, and is a break;
-     *  - 'markup': whether one is, or a `{{` or `{!!`, which opens an echo in Blade;
+     *  - 'markup': whether one is, or a `{{` or `{!!`, which opens an echo in Blade, or a Blade
+     *    directive stands alone on its line (see isLoneDirectiveAt());
+     *  - 'cutWord': whether the code's first token is a name in lower case letters that is no
+     *    constant PHP has (`true`, `null`, `self` …), and its second a `)` or `]`: a word of
+     *    text, not a constant ending an argument list or array;
      *  - 'template': whether the reading is a template's (see fragmentPrefix()), before it has
      *    broken: a `<?` lexed as code, or a `//` or `#` comment holding an open tag and ended
      *    by a `?>` after two operands side by side. An open tag is `<?php` (any case) before
@@ -2010,7 +2024,7 @@ class CodeHelper
      * or has two operands side by side: fragmentPrefix() rules it out then whatever the rest
      * holds, so the other entries are left as far as they got.
      *
-     * @return array{head: ?int, broken: bool, closingTag: bool, attribute: bool, markup: bool, template: bool, lateTemplate: bool, cutKeyword: bool, statement: bool, adjacent: bool, words: bool, unclosed: bool, signAt: int, newlines: int, tokens: list<\PhpToken>|null}
+     * @return array{head: ?int, broken: bool, closingTag: bool, attribute: bool, markup: bool, cutWord: bool, template: bool, lateTemplate: bool, cutKeyword: bool, statement: bool, adjacent: bool, words: bool, unclosed: bool, signAt: int, newlines: int, tokens: list<\PhpToken>|null}
      */
     private static function readFragment(string $prefix, string $code, bool $outOnce = false): array
     {
@@ -2030,6 +2044,9 @@ class CodeHelper
         $inAttribute = self::startsInAttribute($code);
         $closingTag = false;
         $echo = false; // whether a Blade echo opens in code
+        $directive = false; // whether a Blade directive stands alone on its line in code
+        $cutWord = false; // whether code starts with a word in lower case and a `)` or `]`
+        $firstWord = ''; // the code's first token, when it is a name
         $template = false;
         $lateTemplate = false;
         $statement = false; // whether a `;`, `{` or `}` is lexed as code, after the head if there is one
@@ -2178,7 +2195,12 @@ class CodeHelper
                     $statement = true;
                 }
 
+                // A word in lower case that closes a bracket first thing (`requirement);`).
+                $firstWord = $words === 0 && $id === T_STRING ? $token->text : $firstWord;
+                $cutWord = $cutWord || ($words === 1 && ($id === 41 || $id === 93) // `)`, `]`
+                    && preg_match('/\A[a-z]++\z/', $firstWord) === 1 && ! in_array($firstWord, ['true', 'false', 'null', 'self', 'parent'], true));
                 $echo = $echo || ($id === 123 && preg_match('/\G\{(?:\{|!!)/', $source, $match, 0, $pos) === 1);
+                $directive = $directive || ($id === 64 && $depth === 0 && self::isLoneDirectiveAt($source, $pos, $base)); // `@`
                 $mayPrecedeString = self::FRAGMENT_KEYWORDS[$id] ?? null;
 
                 if (($last === 1 || $last === 2) && ($kind === -1 || $kind === 3)) {
@@ -2227,11 +2249,33 @@ class CodeHelper
 
         return [
             'head' => $head, 'broken' => $breaks > 0, 'closingTag' => $closingTag, 'attribute' => $closingTag && $inAttribute,
-            'markup' => $closingTag || $echo,
+            'markup' => $closingTag || $echo || $directive, 'cutWord' => $cutWord,
             'template' => $template, 'lateTemplate' => $lateTemplate && ! $cutKeyword, 'cutKeyword' => $cutKeyword,
             'statement' => $statement, 'adjacent' => $adjacent, 'words' => $sideBySide, 'unclosed' => $unclosed,
             'signAt' => $signAt, 'newlines' => $newlines, 'tokens' => $onePiece ? $tokens : null,
         ];
+    }
+
+    /**
+     * Whether the `@` at $pos in source starts a Blade directive with no arguments on a line of
+     * its own (`@php`, `@endforeach`): only spaces or tabs stand between it and the line's start
+     * (or $base, where code starts) and between its word and the line's end. In PHP an `@`
+     * silences an expression, which does not end at a bare word and a line break.
+     */
+    private static function isLoneDirectiveAt(string $source, int $pos, int $base): bool
+    {
+        if (preg_match('/\G@[a-z]\w*+[ \t]*+(?:[\r\n]|\z)/i', $source, $match, 0, $pos) !== 1) {
+            return false;
+        }
+
+        // Back over the spaces and tabs before it, which no other `@` shares.
+        $i = $pos - 1;
+
+        while ($i >= $base && ($source[$i] === ' ' || $source[$i] === "\t")) {
+            $i--;
+        }
+
+        return $i < $base || $source[$i] === "\n" || $source[$i] === "\r";
     }
 
     /**
