@@ -2558,6 +2558,225 @@ class CodeHelperTest extends TestCase
     }
 
     /**
+     * @return array<string, array{string}>
+     */
+    public static function templatesCutInsideAnAttributeOrAnEchoProvider(): array
+    {
+        return [
+            // #331: a cut inside a quoted attribute.
+            'an attribute with no closing tag after it' => ["btn\">\n {{ \$a ?? '' }}\n"],
+            'a space before the end of the tag' => ["btn\" >\n {{ \$a ?? '' }}\n</a>"],
+            'a single-quoted attribute' => ["1'>\n  {{ \$head ?? '' }}\n</head>"],
+            'a single-quoted attribute with no closing tag' => ["btn'>\n {{ \$a ?? '' }}\n"],
+            'a tag before the echo' => ["btn\" >\n  <b>{{ \$a ?? 1 }}"],
+            'a directive after the tag' => ["btn\">\n  @if (\$a)\n  - x; y\n  @endif\n"],
+            // #336: a cut inside a string in an echo.
+            'an echo, then a directive' => ["words in here.') }}</p>\n<p>@if (\$a) {{ \$b ?? 1 }} @endif"],
+            'an echo, then an unfinished directive' => ["here to send the email.') }}\n </button>\n @if (\$x"],
+            'an echo in an attribute' => ["ssword.request') }}\">\n  {{ __('Forgot your password?') }}\n</a>\n@endif\n\n<x class=\"a"],
+            'an unescaped echo' => ["some words') !!}\n <b>{{ \$b ?? 1 }}</b>"],
+            'an echo after words and a comma' => ["Sorry, no words.') }}\n <b>{{ \$b ?? 1 }}</b>"],
+            'an echo of an array item' => ["key'] }}\n <b>{{ \$b ?? 1 }}</b>"],
+            'a double-quoted string in an echo' => ["it's here\") }}\n <b>{{ \$b ?? 1 }}</b>"],
+        ];
+    }
+
+    /**
+     * A template cut inside a quoted attribute whose tag has markup or Blade after it (#331), or
+     * inside a string that ends its Blade echo (#336), is text up to its first PHP tag.
+     */
+    #[DataProvider('templatesCutInsideAnAttributeOrAnEchoProvider')]
+    public function testATemplateCutInsideAnAttributeOrAnEchoIsText(string $code): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity($code));
+        $this->assertSame(
+            trim((string) preg_replace('/\s+/', ' ', $code)).' // x',
+            CodeHelper::normalizeCode("{$code} // x")
+        );
+        $this->assertFalse(CodeHelper::hasPhpDoc("{$code}\n<i>\n/** D */ function f() {}\n</i>"));
+    }
+
+    /**
+     * @return array<string, array{string, int, string}>
+     */
+    public static function phpLikeAnAttributeOrAnEchoEndProvider(): array
+    {
+        $blade = "\n@endphp\n<b>{{ \$y }}</b>";
+
+        return [
+            'a comparison' => ['foo" > $b ? 1 : 2; // c', 2, 'foo" > $b ? 1 : 2;'],
+            'a comparison before a template' => ["foo\" > \$b ? 1 : 2; // c{$blade}", 2, 'foo" > $b ? 1 : 2; @endphp <b>{{ $y }}</b>'],
+            'a comparison with a constant' => ["foo' > BAR ? 1 : 2; // c{$blade}", 2, "foo' > BAR ? 1 : 2; @endphp <b>{{ \$y }}</b>"],
+            'a comparison with a string of Blade' => ["foo\" > BAR ? '{{ x }}' : '<b>'; // c", 2, "foo\" > BAR ? '{{ x }}' : '<b>';"],
+            'a double arrow' => ["foo' => \$b ? 1 : 2, 'c' => '<b>{{ x }}</b>']; // c", 2, "foo' => \$b ? 1 : 2, 'c' => '<b>{{ x }}</b>'];"],
+            'an object arrow' => ["foo')->b(\$c ?? 1, '<b>{{ x }}</b>'); // c", 2, "foo')->b(\$c ?? 1, '<b>{{ x }}</b>');"],
+            'a string that builds HTML' => ["btn\">' . (\$a ? 1 : 2) . '</a>'; // c", 2, "btn\">' . (\$a ? 1 : 2) . '</a>';"],
+            'a string that builds Blade' => ["btn\">{{ x }}' . (\$a ? 1 : 2) . '</a>'; // c", 2, "btn\">{{ x }}' . (\$a ? 1 : 2) . '</a>';"],
+            'Blade in a later heredoc' => ["foo');\n\$x = \$a ?? <<<HTML\n<b>{{ x }}</b>\nHTML;\nif (\$a) {} // c", 3, "foo'); \$x = \$a ?? <<<HTML <b>{{ x }}</b> HTML; if (\$a) {}"],
+            'an attribute in a heredoc' => ["btn'>\n  {{ x }}\nHTML;\nif (\$a) {} // c\n\$y = 'b", 2, "btn'> {{ x }} HTML; if (\$a) {} \$y = 'b"],
+            'a brace after an interpolation in a heredoc' => ["x']}}\nJSON;\nif (\$a) {} // c", 2, "x']}} JSON; if (\$a) {}"],
+            'a brace after an interpolation' => ['x\']}}" . ($a ? "b" : "c"); // c', 2, 'x\']}}" . ($a ? "b" : "c");'],
+            'nested matches' => ["x' }}; // c\nif (\$a) {}", 2, "x' }}; if (\$a) {}"],
+            'nested matches before a template' => ["x' }};\nif (\$a) {} // c{$blade}", 2, "x' }}; if (\$a) {} @endphp <b>{{ \$y }}</b>"],
+            'nested matches in a call' => ["x') }}); // c\nif (\$a) {}", 2, "x') }}); if (\$a) {}"],
+            'an unfinished string after an echo in a line comment' => ["x') }} note\nif (\$a) {} // c\n\$y = 'b", 2, "x') }} note if (\$a) {} \$y = 'b"],
+            'an echo that ends a line comment' => ["btn\">{{ x }}\nif (\$a) {} // c", 2, 'btn">{{ x }} if ($a) {}'],
+            'a string of an echo end' => ["\$x . ' }}'; if (\$a) {} // c", 2, "\$x . ' }}'; if (\$a) {}"],
+            'an echo in a line comment' => ["words') }} here\nif (\$a) {} // c", 2, "words') }} here if (\$a) {}"],
+            'a tag in a line comment' => ["btn\">{{ x }}</a> here\nif (\$a) {} // c", 2, 'if ($a) {}'],
+        ];
+    }
+
+    /**
+     * PHP that looks like the end of an attribute or of an echo is still read as PHP.
+     */
+    #[DataProvider('phpLikeAnAttributeOrAnEchoEndProvider')]
+    public function testPhpLikeAnAttributeOrAnEchoEndIsNoTemplate(string $code, int $complexity, string $normalized): void
+    {
+        $this->assertSame($complexity, CodeHelper::calculateComplexity($code));
+        $this->assertSame($normalized, CodeHelper::normalizeCode($code));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function phpAfterAHeredocOrAnOpenedStringProvider(): array
+    {
+        $rest = "\n}\nfunction f() { if (\$a) {} }";
+
+        return [
+            // The cut is inside the markup of a heredoc, whose label is in lower case, or has its
+            // `;`, `)` or `->` on the next line or right after it, or starts with a non-ASCII letter.
+            'an indented label in lower case' => ["btn\">\n    {{ \$slot }}\n        blade;\n    }\n\n    public function f() { return \$a ? 1 : 2; }\n}"],
+            'a single-quoted attribute' => ["btn'>\n  {{ \$slot }}\n</div>\nblade;{$rest}"],
+            'a space before the end of the tag' => ["btn\" >\n  {{ \$slot }}\n</div>\nblade;{$rest}"],
+            'an echo' => ["Save') }}\n</div>\nblade;{$rest}"],
+            'a label in lower case as an argument' => ["btn\">\n    {{ \$slot }}\n        blade, \$a ? 1 : 2);"],
+            'a label before an arrow on the next line' => ["btn'>\n  {{ \$slot }}\n</div>\nHTML\n    ->foo(\$a ? 1 : 2);"],
+            'a label before a dot on the next line' => ["btn'>\n  {{ \$slot }}\n</div>\nHTML\n    . (\$a ? 1 : 2);"],
+            'a label as an array key' => ["Save') }}\n</div>\nBLADE => \$a ? 1 : 2];"],
+            'a bracket on the line after the label' => ["btn\">\n  {{ \$s }}\nHTML\n);\nif (\$a) {}\necho 'cut"],
+            'a bracket on the line after a label in lower case' => ["btn'>\n  {{ \$s }}\nhtml\n);\nif (\$a) {}"],
+            'an echo, then a bracket on the line after the label' => ["Save') }}\n  <b>x</b>\nblade\n);\nif (\$a) {}"],
+            'an arrow after the label' => ["btn'>\n  {{ \$s }}\nHTML->foo();\nif (\$a) {}"],
+            'an arrow after a label in lower case' => ["btn'>\n  {{ \$s }}\nblade->foo();\nif (\$a) {}"],
+            'a label that starts with a non-ASCII letter' => ["btn'>\n  {{ \$s }}\n".chr(0xC3).chr(0xA9).'t'.chr(0xC3).chr(0xA9).";\nif (\$a) {}"],
+            // The first quote opens a string, and the code is cut off in a later one.
+            'a cut keyword before a single-quoted tag end' => ["cho '></div>';\nif (\$a) { echo 'x"],
+            'a cut keyword before a double-quoted tag end' => ["cho \"></div>\";\nif (\$a) { echo \"x"],
+            'a cut keyword before a return value' => ["eturn '></option>';\n}\nfunction f() { return \$a ? 'x"],
+            'a cut keyword before an echo end' => ["eturn ' }}';\n}\nfunction f() { return \$a ? 'x"],
+            'a cut keyword before a string of several lines' => ["cho '>\n<b>{{ x }}</b>\n';\nif (\$a) { echo 'x"],
+            'a string after a concatenation' => ["eturn 'a'.\"><b>\";\nif (\$a) { echo 'x"],
+            'words before a quoted tag end' => ["n the tag '>{{ x }}' is used\n\$y = \$a ? 1 : 2;\n\$z = 'b"],
+            'words before a call' => ["foo bar baz('><b>'); if (\$a) { echo 'x"],
+            'words before a statement' => ["n is text; echo '><b>'; if (\$a) {} \$z = 'b"],
+            'words before an echo end' => ["onst A string B = '}}'; if (\$a) {} \$z = 'b"],
+        ];
+    }
+
+    /**
+     * The PHP after a heredoc the fragment starts inside, or after a string its first quote
+     * opens, still counts.
+     */
+    #[DataProvider('phpAfterAHeredocOrAnOpenedStringProvider')]
+    public function testPhpAfterAHeredocOrAnOpenedStringIsStillRead(string $code): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+    }
+
+    /**
+     * Its doc comments and comments are found too.
+     */
+    public function testCommentsAfterAHeredocOrAnOpenedStringAreStillRead(): void
+    {
+        foreach (["btn'>\n  {{ \$slot }}\n</div>\nblade;\n}\n", "Save') }}\n</div>\nblade;\n}\n"] as $start) {
+            $code = "{$start}/** Doc */ public function f() { return 1; } // note";
+
+            $this->assertTrue(CodeHelper::hasPhpDoc($code), $start);
+            $this->assertSame(trim((string) preg_replace('/\s+/', ' ', $start)).' public function f() { return 1; }', CodeHelper::normalizeCode($code), $start);
+        }
+
+        $code = "Save') }}\n  <b>x</b>\nblade\n);\n/** Doc */\nfunction f() { return \$a ? 1 : 2; }\n";
+        $this->assertTrue(CodeHelper::hasPhpDoc($code));
+        $this->assertSame("Save') }} <b>x</b> blade ); function f() { return \$a ? 1 : 2; }", CodeHelper::normalizeCode($code));
+
+        $code = "cho '></div>';\n/** Doc */\nfunction f() {} // note\necho 'x";
+        $this->assertTrue(CodeHelper::hasPhpDoc($code));
+        $this->assertSame("cho '></div>'; function f() {} echo 'x", CodeHelper::normalizeCode($code));
+    }
+
+    /**
+     * The first line of a template is not dropped as the end of a `//` comment for what follows.
+     */
+    public function testTheFirstLineOfATemplateIsKept(): void
+    {
+        foreach ([
+            "btn\">{{ \$x }}\n&nbsp;",
+            "btn\">{{ \$x }}\n<br>&nbsp;",
+            "btn\">{!! \$x !!}\n&nbsp;",
+            "Save') }}</b>\n&nbsp;",
+            "Save') }}</b>\nblade;\n}\nfunction f() { if (\$a) {} }",
+        ] as $code) {
+            $this->assertSame((string) preg_replace('/\s+/', ' ', $code), CodeHelper::normalizeCode($code));
+        }
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function operatorsAfterAHeredocLabelProvider(): array
+    {
+        $rest = "\nif (\$a) {}";
+        $attribute = "btn'>\n  {{ \$s }}\n";
+        $echo = "Save') }}\n<b>{{ \$y }}</b>\n";
+
+        return [
+            'a dot after a label in lower case' => ["Save') }}\n</div>\nhtml . \$x;\nif (\$a) { \$b = \$c ? 1 : 2; }", 3],
+            'a dot after a label' => ["e logged in!\") }}\n</x-app-layout>\nEOT . \$x;\nif (\$a) { \$b = \$c ? 1 : 2; }", 3],
+            'a null coalescing operator' => ["{$attribute}HTML ?? 1;{$rest}", 3],
+            'a double colon' => ["{$attribute}HTML::x;{$rest}", 2],
+            'a nullsafe arrow' => ["{$attribute}HTML?->x;{$rest}", 2],
+            'an identity comparison' => ["{$attribute}HTML === \$x;{$rest}", 2],
+            'a dot before a constant' => ["x')) }}\n<b>{{ \$y }}</b>\nblade . PHP_EOL;{$rest}", 2],
+            'a dot before a constant, with CRLF' => ["x')) }}\r\n<b>{{ \$y }}</b>\r\nblade . PHP_EOL;\r\nif (\$a) {}", 2],
+            'a space before the semicolon' => ["{$echo}EOT ;{$rest}", 2],
+            'a label that starts with an underscore' => ["{$echo}    _blade;{$rest}", 2],
+        ];
+    }
+
+    /**
+     * Any operator after a label on its line may close a heredoc the fragment starts inside,
+     * so the PHP after it still counts.
+     */
+    #[DataProvider('operatorsAfterAHeredocLabelProvider')]
+    public function testAnOperatorAfterAHeredocLabelKeepsThePhpAfterIt(string $code, int $complexity): void
+    {
+        $this->assertSame($complexity, CodeHelper::calculateComplexity($code));
+    }
+
+    /**
+     * The comments after such a heredoc are found too.
+     */
+    public function testCommentsAfterAnOperatorAfterAHeredocLabelAreRead(): void
+    {
+        $code = "Save') }}\n</div>\nhtml . \$x;\n/** Doc */ function f() {} // note";
+
+        $this->assertTrue(CodeHelper::hasPhpDoc($code));
+        $this->assertSame("Save') }} </div> html . \$x; function f() {}", CodeHelper::normalizeCode($code));
+    }
+
+    /**
+     * A string the input starts inside that runs over lines of markup and ends the fragment's
+     * echo is read as master reads it when its first word may be a cut keyword.
+     */
+    public function testAStringThatEndsAnEchoAfterACutKeywordIsAString(): void
+    {
+        $this->assertSame(1, CodeHelper::calculateComplexity("Save') }}\n  <b>{{ \$y }}</b>\n  ';\nif (\$a) {}"));
+        $this->assertSame(1, CodeHelper::calculateComplexity("x') }}\n  <b>{{ \$y }}</b>\n  ', \$a ? 1 : 2);"));
+    }
+
+    /**
      * The text readings are for input no other reading explains: not for a keyword cut at the
      * start before a string, for input that opens with a quote, escaped or not, or for prose.
      */
