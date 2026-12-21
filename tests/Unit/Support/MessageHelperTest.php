@@ -4866,7 +4866,6 @@ class MessageHelperTest extends TestCase
             'bracketed key as the value after a pair' => ['user=bob token: [token] => "hunter2xyz"', 'user=bob token: [token] => "***"'],
             'key after an escape as the value after a pair' => ["user=bob secret: \e[0m password=hunter2xyz", 'user=bob secret:  ***'],
             'key after an escape as the value alone' => ["secret: \e[0m password=hunter2xyz", 'secret:  ***'],
-            'kept phrase before = after a pair' => ['user=bob password: "Wrong password" = hunter2xyz', 'user=bob password: "Wrong password" = ***'],
             // A pair whose value starts prose: a quote, or one capitalised word.
             'logfmt message' => ['level=error msg="Invalid token: expired"', 'level=error msg="Invalid token: expired"'],
             'capitalised pair value' => ['error=Expected token: identifier', 'error=Expected token: identifier'],
@@ -4923,6 +4922,286 @@ class MessageHelperTest extends TestCase
 
     #[DataProvider('keyAfterKeyedValueRuns')]
     public function testKeyAfterKeyedValueRunsScaleLinearly(string $unit): void
+    {
+        $build = static fn (int $bytes): string => str_repeat($unit, intdiv($bytes, strlen($unit)));
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
+    // ---------------------------------------------------------------------
+    // #357, #358: an outcome word as the whole value after an unquoted key and
+    // ':', and a kept message after a key=value pair
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function outcomeWordRows(): array
+    {
+        $rows = [];
+
+        foreach (['refreshed', 'changed', 'updated', 'rotated', 'expired', 'revoked', 'rejected', 'denied', 'failed', 'regenerated',
+            'generated', 'created', 'deleted', 'removed', 'renewed', 'reset', 'sent', 'verified', 'validated', 'accepted',
+            'unauthorized', 'unauthorised', 'unauthenticated', 'forbidden', 'mismatch'] as $word) {
+            $rows[$word] = ['token: '.$word, 'token: '.$word];
+        }
+
+        foreach ([
+            'before more words' => 'token: refreshed successfully',
+            'after a pair, before more words' => 'component=auth token: refreshed successfully',
+            'after two pairs' => 'level=info user_id=42 password: changed',
+            'password key' => 'password: changed',
+            'secret key' => 'secret: rotated',
+            'api key' => 'api_key: expired',
+            'api key before more words' => 'api_key: rotated successfully',
+            'auth token' => 'auth_token: refreshed',
+            'compound token key' => 'access_token: refreshed successfully',
+            'no blank after the colon' => 'token:expired',
+            'capitalised' => 'token: Refreshed',
+            'capitalised under an api key' => 'api_key: Expired',
+            'before a full stop' => 'password: changed. Log in again',
+            'before a full stop at the end' => 'api_key: expired.',
+            'before an exclamation mark' => 'password: changed!',
+            'before a colon' => 'token: rejected: signature',
+            'before a comma' => 'token: expired, retry',
+            'before a semicolon' => 'token: expired; retry',
+            'before an ampersand' => 'token: expired&x=1',
+            'in parentheses' => '(token: expired)',
+            'in brackets' => '[api_key: expired]',
+            'in a JSON string' => '{"msg":"token: refreshed"}',
+            'in a JSON string under an api key' => '{"msg":"api_key: refreshed"}',
+            'in a JSON string after a pair' => '{"msg":"user_id=42 password: changed"}',
+            'in a JSON string before a full stop' => '{"msg":"auth_token: refreshed."}',
+            'in an escaped JSON string' => '{\\"msg\\":\\"token: refreshed\\"}',
+            'in a single-quoted array value' => "['msg' => 'password: changed']",
+            'in a quoted list item' => '["token: refreshed", "x"]',
+            'in a quoted string after a word' => 'said "api_key: refreshed" twice',
+            'twice' => 'token: expired password: changed',
+            'before a full stop in parentheses' => '(password: changed.)',
+            'before an exclamation mark in brackets' => '[api_key: rotated!]',
+            'before a question mark and a comma' => 'token: expired?, retry',
+            'before a colon and a semicolon' => 'token: expired:; retry',
+            'before three full stops' => 'token: expired...',
+            'before three full stops and words' => 'api_key: expired... retrying',
+            'before an ellipsis character' => "token: expired\u{2026}",
+            'before a question mark' => 'password: sent?',
+            'before two exclamation marks' => 'password: failed!!',
+            'in a console tag' => '<error>token: expired</error>',
+            'in a console tag under an api key' => '<error>api_key: expired.</error> retry',
+            'in backticks' => '`token: expired`',
+            'in backticks under an api key' => 'Got `api_key: expired`, retry',
+        ] as $name => $message) {
+            $rows[$name] = [$message, $message];
+        }
+
+        return $rows + [
+            'on two lines' => ["password: changed\ntoken: refreshed", 'password: changed token: refreshed'],
+            'under a coloured key' => ["\e[33mapi_key\e[0m: refreshed ok", 'api_key: refreshed ok'],
+        ];
+    }
+
+    #[DataProvider('outcomeWordRows')]
+    public function testKeepsAnOutcomeWordAfterAnUnquotedKeyAndColon(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * A key after a kept outcome word is still a key, as it was after a redacted value.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function keyAfterOutcomeWordRows(): array
+    {
+        return [
+            'password' => ['token: expired password: hunter2xyz', 'token: expired password: ***'],
+            'password after a pair' => ['user=bob token: expired password: hunter2xyz', 'user=bob token: expired password: ***'],
+            'quoted password' => ['token: expired password: "hunter2xyz"', 'token: expired password: "***"'],
+            'password after a full stop' => ['token: expired. password: hunter2xyz', 'token: expired. password: ***'],
+            'password after a colon' => ['token: expired: password: hunter2xyz', 'token: expired: password: ***'],
+            'password after a comma' => ['token: expired, password: hunter2xyz', 'token: expired, password: ***'],
+            'token after an api key' => ['api_key: refreshed token: hunter2xyz', 'api_key: refreshed token: ***'],
+            'chain' => ['token: expired secret: rotated password: hunter2xyz', 'token: expired secret: rotated password: ***'],
+            'chain after a pair' => ['user=bob token: expired secret: rotated password: hunter2xyz', 'user=bob token: expired secret: rotated password: ***'],
+            'chain through a redacted value' => ['token: expired secret: abc123def password: changed token: hunter2xyz', 'token: expired secret: *** password: changed token: ***'],
+            // Where the message holds an ESC the word is redacted, as before (keptOutcome()).
+            'capitalised under an api key after a colour code' => ["\e[33mapi_key: Expired password: hunter2xyz", 'api_key: *** password: ***'],
+            'password parted by a colour code' => ["Invalid \e]8;;\x07token: expired password\e[0m: hunter2xyz", 'Invalid token: *** password: ***'],
+            'password parted by a colour code, after an api key' => ["secret: api_key: refreshed password\e[0m: hunter2xyz", 'secret: *** *** password: ***'],
+            // Another rule takes the only ESC before the keyed rule reads the message.
+            'ESC in a URL password' => ["token: expired password: hunter2xyz/token=abc123 https://u:s3c\e[0mret@h/", 'token: *** password: *** https://***:***@h/'],
+            'ESC in a Bearer token' => ["{\"m\":\"token: expired password: hunter2xyz\"}password: abc123\nAuthorization: Bearer abc\e[0mdef12345", '{"m":"token: *** password: *** *** Authorization: Bearer ***'],
+            'ESC in a URL password after an object value' => ["token: expired password: {\"v\":\"hunter2xyz\",\"token\":\"abc123def\"} x https://u:s3c\e[0mret@h/", 'token: *** password: {"v":"***","token":"***"} x https://***:***@h/'],
+            'under a coloured key' => ["\e[33mtoken\e[0m: expired password: hunter2xyz", 'token: expired password: ***'],
+            'in a JSON string' => ['{"msg":"token: expired password: hunter2xyz"}', '{"msg":"token: expired password: ***"}'],
+        ];
+    }
+
+    #[DataProvider('keyAfterOutcomeWordRows')]
+    public function testRedactsAKeyAfterAKeptOutcomeWord(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Values near those that stay as they were: no outcome word, one that is only part of
+     * the value, a quoted one, and the '=' forms.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function outcomeWordControls(): array
+    {
+        return [
+            'password' => ['password: hunter2xyz', 'password: ***'],
+            'token before a word' => ['token: abc123 successfully', 'token: *** successfully'],
+            'password after a pair' => ['user=bob password: hunter2xyz', 'user=bob password: ***'],
+            'weak password' => ['password: changeme', 'password: ***'],
+            'weak password, ok' => ['password: ok', 'password: ***'],
+            'weak password, valid' => ['password: valid', 'password: ***'],
+            'all capitals' => ['password: CHANGED', 'password: ***'],
+            'mixed case' => ['password: chanGed', 'password: ***'],
+            'before @' => ['password: changed@123', 'password: ***'],
+            'before ! and text' => ['password: changed!x9', 'password: ***'],
+            'before . and text' => ['api_key: changed.x9', 'api_key: ***'],
+            'before : and text' => ['password: changed:x9', 'password: ***'],
+            'before ... and text' => ['password: changed...hunter2xyz', 'password: ***'],
+            'before . and a word' => ['api_key: changed.hunter2xyz', 'api_key: ***'],
+            'before ? and text' => ['password: changed?hunter2xyz', 'password: ***'],
+            'before an ellipsis character and text' => ["password: changed\u{2026}hunter2xyz", 'password: ***'],
+            'before four full stops' => ['password: changed....', 'password: ***'],
+            'before an unclosed tag' => ['password: changed</hunter2xyz', 'password: ***'],
+            'before a closing tag and text' => ['password: changed</b>hunter2xyz', 'password: ***'],
+            'before a backtick and text' => ['password: changed`hunter2xyz', 'password: ***'],
+            'before a backtick none opened' => ['password: changed`', 'password: ***'],
+            'before the closing backtick and text' => ['`password: changed`hunter2xyz', '`password: ***`hunter2xyz'],
+            'in a quoted key' => ['"token: expired": retry', '"token: ***": retry'],
+            'path key' => ['x/api_key: changed', 'x/api_key: ***'],
+            'path key before a quote' => ['x/api_key: changed"', 'x/api_key: ***'],
+            'backslash path key' => ['x\\api_key: changed', 'x\\api_key: ***'],
+            'before -' => ['password: expired-abc', 'password: ***'],
+            'before a digit' => ['api_key: expired1', 'api_key: ***'],
+            'before a quote and text' => ['password: changed"x', 'password: ***'],
+            'before a quote no string opened' => ['password: changed"', 'password: ***'],
+            'before a quote no string opened, under an api key' => ['api_key: changed"', 'api_key: ***'],
+            'before the closing quote and text' => ['{"msg":"password: changed"x"}', '{"msg":"password: ***"x"}'],
+            'before the other quote' => ['{"msg":"password: changed\'"}', '{"msg":"password: ***"}'],
+            'in braces' => ['{password: changed}', '{password: ***}'],
+            'before an escape sequence and text' => ["password: changed\e[31mhunter2xyz", 'password: ***'],
+            'before a full stop, an escape sequence and text' => ["api_key: changed.\e[31mhunter2xyz", 'api_key: ***'],
+            'before a stray escape and text' => ["password: changed\x1Bhunter2xyz", 'password: ***'],
+            'under a coloured key, before an escape sequence and text' => ["\e[33mpassword\e[0m: changed\e[31mhunter2xyz", 'password: ***'],
+            'coloured' => ["password: \e[31mchanged\e[0m", 'password: ***'],
+            'coloured password' => ["password: \e[31mhunter2xyz\e[0m", 'password: ***'],
+            'double-quoted' => ['password: "changed"', 'password: "***"'],
+            'quoted key' => ['{"token":"refreshed"}', '{"token":"***"}'],
+            'quoted key, bare value' => ['"token": refreshed', '"token": ***'],
+            'quoted key, password' => ['"password": hunter2xyz', '"password": ***'],
+            'assignment' => ['password=changed', 'password=***'],
+            'spaced assignment' => ['token = expired', 'token = ***'],
+            'arrow' => ['token => refreshed', 'token => ***'],
+            'assigned elsewhere' => ['api_key: changed password=changed', 'api_key: *** password=***'],
+            'assigned elsewhere, an ordinary word' => ['api_key: expired token=expired', 'api_key: *** token=***'],
+            'stop word' => ['token: invalid', 'token: invalid'],
+            'other stop word' => ['token: missing', 'token: missing'],
+            'prose' => ['Invalid token: expired', 'Invalid token: expired'],
+            'prose of three words' => ['Password reset token: sent', 'Password reset token: sent'],
+            // A capitalised word and a lower-case one start a sentence (BARE_COLON_PROSE), as before.
+            'capitalised before prose' => ['token: Expired token: please log in', 'token: Expired token: please log in'],
+            'capitalised before prose, password' => ['password: Reset password: link sent', 'password: Reset password: link sent'],
+            'capitalised before a key, as master' => ['token: Expired password: hunter2xyz', 'token: Expired password: hunter2xyz'],
+            'capitalised before a key and a quoted value, as master' => ['token: Expired password: "p4ss word: hunter2xyz"', 'token: Expired password: "p4ss word: hunter2xyz"'],
+            'capitalised under an api key before a key, as master' => ['api_key: Expired password: hunter2xyz', 'api_key: *** password: hunter2xyz'],
+            'capitalised under an api key before prose, as master' => ['api_key: Expired token: please log in', 'api_key: *** token: please log in'],
+            // A word that blanks and '(' follow may name a call, whose strings are redacted, as before.
+            'before a call' => ['token: expired ("hunter2xyz")', 'token: expired ("***")'],
+            'before a call, single-quoted' => ["password: changed ('hunter2xyz')", "password: changed ('***')"],
+            'before a call with two strings' => ['password: changed ("hunter2xyz", "x")', 'password: changed ("***", "***")'],
+            'before an unclosed call' => ['api_key: expired ("hunter2xyz', 'api_key: *** ("***'],
+            'before a call after a pair' => ['user=bob token: expired ("hunter2xyz")', 'user=bob token: expired ("***")'],
+            'before a call after a capitalised word' => ['api_key: Reset auth_token: Reset ("hunter2xyz', 'api_key: *** auth_token: *** ("***'],
+            'before a call in a JSON string, as master' => ['{"m":"token: expired (\\"hunter2xyz\\")"}', '{"m":"token: *** (\\"hunter2xyz\\")"}'],
+            'before a parenthesised note' => ['token: expired (see log)', 'token: *** (see log)'],
+            'before a full stop and a parenthesised note' => ['token: expired. (see log)', 'token: *** (see log)'],
+            'prose in a logfmt message' => ['level=error msg="Invalid token: expired"', 'level=error msg="Invalid token: expired"'],
+        ];
+    }
+
+    #[DataProvider('outcomeWordControls')]
+    public function testOutcomeWordControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * A message kept after a key is kept whole after a pair too, so its last word and
+     * closing quote are not read as a quoted key; what follows it is judged as it is
+     * without the pair.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function keptMessageAfterAPairRows(): array
+    {
+        return [
+            'before a colon' => ['password: "Wrong password": login failed', 'password: "Wrong password": login failed'],
+            'before an arrow' => ['password: "Wrong password" => 422', 'password: "Wrong password" => 422'],
+            'before an equals sign' => ['password: "Wrong password" = hunter2xyz', 'password: "Wrong password" = hunter2xyz'],
+            'before a colon and a value' => ['password: "Wrong password": hunter2xyz', 'password: "Wrong password": hunter2xyz'],
+            'single-quoted' => ["token: 'Invalid token': retry", "token: 'Invalid token': retry"],
+            'stock message' => ['password: "These credentials do not match our records.": bob', 'password: "These credentials do not match our records.": bob'],
+            'before a comma and a key' => ['password: "Wrong password", token: abc123def', 'password: "Wrong password", token: ***'],
+            'before a key' => ['password: "Wrong password" token: abc123def', 'password: "Wrong password" token: ***'],
+            'before a colon and a key' => ['password: "Wrong password": token: abc123def', 'password: "Wrong password": token: ***'],
+            'before an outcome word' => ['password: "Wrong password" token: expired', 'password: "Wrong password" token: expired'],
+        ];
+    }
+
+    /**
+     * The same after a redacted value or a kept outcome word, which make the key after
+     * them a key as a pair does.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function keptMessageAfterAValueRows(): array
+    {
+        return [
+            'after a redacted value' => ['token: abc123def password: "Wrong password": login failed', 'token: *** password: "Wrong password": login failed'],
+            'after an outcome word' => ['token: expired password: "Wrong password": login failed', 'token: expired password: "Wrong password": login failed'],
+        ];
+    }
+
+    #[DataProvider('keptMessageAfterAValueRows')]
+    public function testKeepsAMessageWholeAfterARedactedValueOrOutcomeWord(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    #[DataProvider('keptMessageAfterAPairRows')]
+    public function testKeepsAMessageWholeAfterAPairAsWithoutIt(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+        $this->assertSame('user=bob '.$expected, MessageHelper::sanitizeErrorMessage('user=bob '.$input, 1000));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function outcomeWordRuns(): array
+    {
+        return [
+            'outcome words' => ['token: expired '],
+            'outcome words under an api key' => ['api_key: refreshed '],
+            'outcome words in JSON strings' => ['{"msg":"api_key: refreshed"} '],
+            'kept messages after pairs' => ['user=bob password: "Wrong password": x '],
+        ];
+    }
+
+    #[DataProvider('outcomeWordRuns')]
+    public function testOutcomeWordRunsScaleLinearly(string $unit): void
     {
         $build = static fn (int $bytes): string => str_repeat($unit, intdiv($bytes, strlen($unit)));
 
