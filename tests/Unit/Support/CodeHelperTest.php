@@ -2444,6 +2444,80 @@ class CodeHelperTest extends TestCase
     }
 
     /**
+     * @return array<string, array{string, int, string}>
+     */
+    public static function firstLinesThatAreNoLineCommentProvider(): array
+    {
+        return [
+            // #335: the first line opens a heredoc or nowdoc, whose body follows.
+            'a nowdoc opened in an array' => [
+                "input' => [<<<'PHP'\n  \$x = f(\$a) ? 1 : 2;\nPHP],\n",
+                1,
+                "input' => [<<<'PHP' \$x = f(\$a) ? 1 : 2; PHP],",
+            ],
+            'a nowdoc opened as an argument, cut off' => [
+                "ame', <<<'PHP'\n  if (\$a) {}\n  ",
+                1,
+                "ame', <<<'PHP' if (\$a) {}",
+            ],
+            // #337: prose before a lone word, code on the first line, or markup after it.
+            'prose before a lone name' => ["Don't panic.\nRelax;", 1, "Don't panic. Relax;"],
+            'a concatenation' => ["1.':'.(\$a ? 1 : 2);\nif (\$b) {}", 3, "1.':'.(\$a ? 1 : 2); if (\$b) {}"],
+            'prose before Blade directives' => ["You can't\n@php\n\$x = \$a ?? 1;\n@endphp", 1, "You can't @php \$x = \$a ?? 1; @endphp"],
+            'prose before indented Blade directives' => ["You can't\n  \t@php\n  \$x = \$a ?? 1;\n  \t@endphp", 1, "You can't @php \$x = \$a ?? 1; @endphp"],
+            'markup before a word that closes a bracket' => [
+                "text of <b>it's</b>\nrequirement);\n\$x = 1; // c",
+                1,
+                "text of <b>it's</b> requirement); \$x = 1; // c",
+            ],
+            'braces and variables' => ["if (\$a ?? 1) { \$x = \$y 'z'; }\nfoo();", 3, "if (\$a ?? 1) { \$x = \$y 'z'; } foo();"],
+        ];
+    }
+
+    /**
+     * A first line that opens a heredoc (#335), or reads as code, or whose rest is no PHP of its
+     * own (#337), is no `//` comment's tail: the fragment reads as it did before that reading.
+     */
+    #[DataProvider('firstLinesThatAreNoLineCommentProvider')]
+    public function testAFirstLineThatOpensAHeredocOrReadsAsCodeIsNoLineComment(string $code, int $complexity, string $normalized): void
+    {
+        $this->assertSame($complexity, CodeHelper::calculateComplexity($code));
+        $this->assertSame($normalized, CodeHelper::normalizeCode($code));
+    }
+
+    /**
+     * A first line of prose before PHP of its own is still a `//` comment's tail, and one that
+     * closes a string is still read as the string's tail.
+     */
+    public function testAFirstLineOfProseBeforePhpIsStillALineComment(): void
+    {
+        $this->assertSame(2, CodeHelper::calculateComplexity("don't care\nif (\$a) {}"));
+        $this->assertSame('if ($a) {}', CodeHelper::normalizeCode("don't care\nif (\$a) {}"));
+        $this->assertSame(2, CodeHelper::calculateComplexity("ile was not found.', 404);\nif (\$a) {}"));
+    }
+
+    /**
+     * A comment inside an array or a closure argument is followed by the `]`, `)` or `}` that
+     * ends what the cut started inside, which closes nothing the fragment opened: it is still
+     * a `//` comment's tail.
+     */
+    public function testALineCommentInsideAnArrayOrClosureIsStillOne(): void
+    {
+        $code = "r each of the view's engines.\n    foreach (\$a as \$e) { if (\$e) {} }\n});";
+        $this->assertSame(3, CodeHelper::calculateComplexity($code));
+        $this->assertSame('foreach ($a as $e) { if ($e) {} } });', CodeHelper::normalizeCode($code));
+
+        $code = "don't change\n    'b' => \$x ?: 2,\n];";
+        $this->assertSame(2, CodeHelper::calculateComplexity($code));
+        $this->assertSame("'b' => \$x ?: 2, ];", CodeHelper::normalizeCode($code));
+
+        $this->assertTrue(CodeHelper::hasPhpDoc("r each of the view's engines.\n    /** Doc */\n    function f() {}\n});", 'function'));
+
+        // A constant PHP has, before the `)` that ends an argument list, is no word of text.
+        $this->assertSame('null); if ($a) {}', CodeHelper::normalizeCode("don't care\n    null);\nif (\$a) {}"));
+    }
+
+    /**
      * A fragment cut from inside a backtick command starts in it: a backtick right after an
      * operand opens no command (#287).
      */
