@@ -314,6 +314,22 @@ class MessageHelper
     private const SINGLE_QUOTED_TEXT = '(?:[^\'\\\\\r\n\x1B]++|'.self::QUOTED_STRING_SEQUENCE.'|\x1B|\\\\.)*+';
 
     /**
+     * The text of a JSON-escaped string, after its \" and up to the next \": a quote or
+     * a backslash encoded twice (\\\" or \\\\, a JSON string inside a JSON string) is
+     * text, read whole before the pair it starts with, so its last \" does not close
+     * the string; any other backslash not before a quote escapes the character after it.
+     */
+    private const ESCAPED_QUOTED_TEXT = '(?:[^"\\\\\r\n]++|\\\\{3}["\\\\]|\\\\(?!")[^\r\n])*+';
+
+    /**
+     * A value that holds nothing but complete JSON-escaped strings (ESCAPED_QUOTED_TEXT)
+     * between brackets, braces, parentheses, ',' ':' and blanks ([\"a\",\"b\"]): then
+     * each string is redacted on its own (redactQuotedStrings()). Anything else in it, a
+     * number, a word, a plain quote, keeps the previous reading.
+     */
+    private const ESCAPED_STRINGS_ONLY = '/\A(?:[\s,:\[\]{}()]++|\\\\"'.self::ESCAPED_QUOTED_TEXT.'\\\\")*+\z/';
+
+    /**
      * Call arguments that hold no bare word, long number or operator next to their quoted
      * strings: a comma-separated list, also in nested ( ) or [ ], of complete quoted
      * strings, variables and property reads ($y, $this->id, $a?->b), null, true, false and
@@ -573,16 +589,54 @@ class MessageHelper
     private const RULE_VALUE = '/\G(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\1'.self::NO_JOINED_LITERAL.'/Ai';
 
     /**
-     * A bracketed list whose every entry is a RULE_VALUE on its own (['required', 'string'],
-     * ["required","current_password:api"]), with an optional trailing ','. Each entry
-     * closes with its own opening quote, and no literal is joined after the list
-     * (NO_JOINED_LITERAL). Kept in the same forms as RULE_VALUE, except right after an
+     * A list whose every entry is a kept rule (RULE_ENTRY): bracketed (['required', 'string'],
+     * ["required","current_password:api"], JSON-escaped [\"required\"]) or written with
+     * array( ... ), with an optional trailing ','. No literal is joined after the list
+     * (NO_JOINED_LITERAL), nor a JSON-escaped one. Kept in the same forms as RULE_VALUE, except right after an
      * unquoted key's "=>" with nothing between (password=>['required']): there the
      * compatibility floor reads "=" as the separator and takes ">['required'" as the
-     * value, so the list is redacted as before (redactValueAt()).
+     * value, so the list is redacted as before (redactValueAt()). The entry grammar is a
+     * named subpattern, compiled once; every repeat is possessive and each entry starts
+     * with its own byte, so a list is read once.
      */
-    private const RULE_LIST = '/\G\[\s*+(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\1'
-        .'(?:\s*+,\s*+(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\2)*+(?:\s*+,)?+\s*+\]'.self::NO_JOINED_LITERAL.'/Ai';
+    private const RULE_LIST = '/\G(?:\[\s*+(?&ruleEntries)\s*+\]|array[ \t]*+\(\s*+(?&ruleEntries)\s*+\))'.self::NO_JOINED_LITERAL.'(?![ \t]*+\.[ \t]*+\\\\")'
+        .'(?(DEFINE)(?<ruleEntries>(?&ruleEntry)(?:\s*+,\s*+(?&ruleEntry))*+(?:\s*+,)?+)(?<ruleEntry>'.self::RULE_ENTRY.'))/Ai';
+
+    /**
+     * One entry of a kept rule list (RULE_LIST): a quoted rule or pipe-joined rules, each
+     * string closed by its own opening quote, plain or JSON-escaped ('required',
+     * "required|string", \"required\"), or a Password rule object (RULE_OBJECT).
+     */
+    private const RULE_ENTRY = '(?:"'.self::RULE_RUN.'"|\''.self::RULE_RUN.'\'|\\\\"'.self::RULE_RUN.'\\\\"|'.self::RULE_OBJECT.')';
+
+    /** One or more LARAVEL_RULE joined by '|'. */
+    private const RULE_RUN = self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+';
+
+    /**
+     * Laravel's Password rule object in a rule list: Password::name(...) or
+     * new Password(...), optionally fully qualified (\Illuminate\Validation\Rules\Password),
+     * then any ->name(...) (Password::min(8)->mixedCase()->uncompromised()), each name a
+     * method of the rule's API (PASSWORD_RULE_METHOD). Each call's
+     * argument is empty or a number of up to three digits (a longer one may be a PIN),
+     * so a call holding a string, a word or a variable (Password::min('hunter2xyz'),
+     * Rule::in([...])) is not one, and the list is redacted as before. The class name is
+     * case-sensitive.
+     */
+    private const RULE_OBJECT = '(?:new[ \t]++'.self::PASSWORD_RULE_CLASS.'|'.self::PASSWORD_RULE_CLASS.'[ \t]*+::[ \t]*+'.self::PASSWORD_RULE_METHOD.')[ \t]*+'.self::RULE_OBJECT_ARGUMENTS
+        .'(?:[ \t]*+->[ \t]*+'.self::PASSWORD_RULE_METHOD.'[ \t]*+'.self::RULE_OBJECT_ARGUMENTS.')*+';
+
+    /**
+     * A method of Laravel's Password rule (Illuminate\Validation\Rules\Password), static or
+     * chained. Case-sensitive, as the class name is, so another name in its place
+     * (Password::abc123def456()) is not a rule object.
+     */
+    private const PASSWORD_RULE_METHOD = '(?-i:defaults|min|max|letters|mixedCase|numbers|symbols|uncompromised|rules|required|sometimes)';
+
+    /** Laravel's Password rule class, optionally fully qualified. Case-sensitive. */
+    private const PASSWORD_RULE_CLASS = '(?-i:(?:\\\\?+Illuminate\\\\Validation\\\\Rules\\\\)?+Password)';
+
+    /** A call's arguments in a RULE_OBJECT: none, or one number of up to three digits. */
+    private const RULE_OBJECT_ARGUMENTS = '\([ \t]*+(?:\d{1,3}+[ \t]*+)?+\)';
 
     /** A ${NAME} placeholder naming an environment variable (docker compose, shell). */
     private const ENV_PLACEHOLDER = '\$\{(?-i:[A-Z][A-Z0-9_]*+)\}';
@@ -611,7 +665,7 @@ class MessageHelper
         .'|(?<dump>string\(\d++\)[ \t]*+)(?<dumped>"'.self::DOUBLE_QUOTED_TEXT.'"?)'
         .'|(?<quoted>(?:"'.self::DOUBLE_QUOTED_TEXT.'"?|\''.self::SINGLE_QUOTED_TEXT.'\'?)'
         .'(?:[ \t]*+\.[ \t]*+(?:'.self::DOUBLE_QUOTED.'|'.self::SINGLE_QUOTED.'))*+)'
-        .'|(?<escaped>\\\\"(?:[^"\\\\\r\n]++|\\\\(?!")[^\r\n])*+(?:\\\\")?)'
+        .'|(?<escaped>\\\\"'.self::ESCAPED_QUOTED_TEXT.'(?:\\\\")?)'
         .'|(?<list>[\[(](?:[^\[\]()\r\n\x1B]++|\x1B\[?+)*+[\])]?)'
         .'|(?<object>\{[^{}\r\n]*+\}?)'
         .'|(?<plain>[^\s&;,)\]]))/Ai';
@@ -2888,9 +2942,17 @@ class MessageHelper
     /**
      * Redact every quoted string, keeping its quotes; a quoted string followed by ':'
      * is an object key and is kept whole, and an unterminated one is redacted to the end.
+     * A value of JSON-escaped strings only (ESCAPED_STRINGS_ONLY, [\"a\",\"b\"] in a JSON
+     * string) has each string redacted on its own, keys too, so the closing bracket
+     * after them is kept; any other value with one is read as before, where its first
+     * quote opens a string that runs to the end.
      */
     private static function redactQuotedStrings(string $value): string
     {
+        if (str_contains($value, '\\"') && preg_match(self::ESCAPED_STRINGS_ONLY, $value) === 1) {
+            return preg_replace('/\\\\"'.self::ESCAPED_QUOTED_TEXT.'\\\\"/', '\\\\"***\\\\"', $value) ?? '***'; // Fail closed: drop the whole value.
+        }
+
         // The key branch skips past a key whole, so the scan does not restart at its
         // closing quote and read '":"' as a string.
         return preg_replace_callback(
