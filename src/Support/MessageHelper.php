@@ -160,7 +160,9 @@ class MessageHelper
      * (*NO_START_OPT) changes no match; with JIT it stops PCRE2 from scanning to the end
      * of the message for the required '>' from every offset it is tried at.
      */
-    private const CLOSING_TAG = '/(*NO_START_OPT)\G<\/[A-Za-z][\w-]*+>(?:<\/[A-Za-z]?[\w-]*+>|\x1B\[[\x30-\x3F]*+[\x20-\x2F]*+[\x40-\x7E])*+(?=\s|\z)/';
+    private const CLOSING_TAG = '/(*NO_START_OPT)\G'.self::CLOSING_TAG_TEXT.'/';
+
+    private const CLOSING_TAG_TEXT = '<\/[A-Za-z][\w-]*+>(?:<\/[A-Za-z]?[\w-]*+>|\x1B\[[\x30-\x3F]*+[\x20-\x2F]*+[\x40-\x7E])*+(?=\s|\z)';
 
     /** A run of escape sequences that holds a string sequence (OSC, DCS, SOS, PM, APC), whose text a guard must still see. */
     private const STRING_SEQUENCE = '/\x1B[\]PX^_]/';
@@ -879,6 +881,26 @@ class MessageHelper
     private const ENCLOSING_END = '(?<enclosing>\\\\?["\'])'.self::AFTER_CLOSING_QUOTE;
 
     /**
+     * A plain value that is one outcome word, lower-case or capitalised, after an unquoted
+     * key and ':' ("token: refreshed successfully", "password: changed."). A fixed list of
+     * words that say what happened to a secret: none that is a plausible weak password
+     * (valid, ok, changeme), and not a capitalised one that starts a sentence ("token: Expired
+     * token: please log in", BARE_COLON_PROSE), which stays prose. It must be the whole value, with any sentence punctuation after
+     * it: before a blank, a character that ends a plain value, the end, a closing tag
+     * (CLOSING_TAG), or the quote or backtick that closes the string around the key (as
+     * ENCLOSING_END reads one, see endsWith()); not before blanks and '(', where the word
+     * may name a call whose strings the keyed rule redacts ("token: expired ("x")"). The first letters are checked apart, so
+     * EXPIRED is redacted, as a phrase in capitals is (PHRASE_WORDS).
+     */
+    private const OUTCOME_VALUE = '/\G(?=[A-Za-z][a-z]++(?![A-Za-z]))(?i:refreshed|changed|updated|rotated|expired|revoked|rejected|denied|failed'
+        .'|regenerated|generated|created|deleted|removed|renewed|reset|sent|verified|validated|accepted'
+        .'|unauthori[sz]ed|unauthenticated|forbidden|mismatch)(?:\.{1,3}+|[!?]{1,3}+|:|\xE2\x80\xA6)?+(?![ \t]*+\()'
+        .'(?=[\s&;,)\]]|\z|'.self::CLOSING_TAG_TEXT.'|(?<enclosing>\\\\?["\']|`)'.self::AFTER_CLOSING_QUOTE.')/A';
+
+    /** A key and ':' before a value, right after a '/' or '\' ("x/api_key: "), as in a file path. */
+    private const PATH_KEY = '/[\/\\\\][\w.-]++[ \t]*+:[ \t]*+\z/';
+
+    /**
      * What may follow a quote that closes the string around a value: only quotes, braces
      * and backslashes (the ends of outer structures) up to a character that ends a plain
      * value anyway. So when the quote was part of the secret after all (ab"cdef), the
@@ -1177,6 +1199,8 @@ class MessageHelper
      */
     private static function redact(string $message, array $previousReleaseValues, bool $firstPass, array $piecesOf = []): ?string
     {
+        // Read before any rule runs, since a rule may take the message's only ESC with a value.
+        $escaped = str_contains($message, "\x1B");
         $message = $firstPass ? self::emptyStringSequences($message) : $message;
 
         $message = $message === null ? null : preg_replace_callback_array([
@@ -1245,7 +1269,7 @@ class MessageHelper
         );
 
         // key=value, key: value, key => value, "key":"value" for keys that name a secret.
-        $message = $message === null ? null : self::redactKeyedSecrets($message);
+        $message = $message === null ? null : self::redactKeyedSecrets($message, $escaped);
 
         $message = $message === null ? null : preg_replace_callback_array([
             // Tokens recognisable by their prefix, with no key in front of them.
@@ -1622,6 +1646,7 @@ class MessageHelper
     {
         $values = [];
         $distinct = [];
+        $escaped = str_contains($message, "\x1B");
         $sequences = self::stringSequences($message);
 
         foreach (self::PREVIOUS_RELEASE_PATTERNS as [$pattern, $group]) {
@@ -1632,7 +1657,7 @@ class MessageHelper
             foreach ($matches as $match) {
                 [$value, $at] = $match[$group];
                 $before = substr($message, $match[0][1], $at - $match[0][1]);
-                $kept = self::isKeptFloorValue($message, $before, $value, $at);
+                $kept = self::isKeptFloorValue($message, $before, $value, $at, $escaped);
 
                 // A value that starts with colour codes is taken past them, up to where a
                 // value stops or the next ESC ("password=\e[0m\e[1;31mx\e[0m": x). A capture
@@ -1684,10 +1709,15 @@ class MessageHelper
      *   "Foo::make(api_key: $apiKey)"), so "password = $uperSecret", "token=$Token" and
      *   "api_key: $uperApiKey" are still scrubbed;
      * - in the colon form only, the first word of a quoted outcome phrase that the keyed
-     *   rule keeps (api_key: "Invalid API key", isPhraseValue()).
+     *   rule keeps (api_key: "Invalid API key", isPhraseValue());
+     * - in the colon form only, an outcome word ("api_key: expired", OUTCOME_VALUE), before
+     *   any closing quote, as only the word and quotes are then shown; the keyed rule still
+     *   redacts one whose quote closes no string around the key. Not after a path
+     *   ("x/api_key: expired", PATH_KEY), whose key that rule does not read, nor in text that
+     *   holds an ESC ($escaped), nor when it starts a sentence, as in keptOutcome().
      * $before is the matched text in front of the value: the key and its separator.
      */
-    private static function isKeptFloorValue(string $message, string $before, string $value, int $at): bool
+    private static function isKeptFloorValue(string $message, string $before, string $value, int $at, bool $escaped): bool
     {
         if (preg_match('/[ \t]=[ \t]++\z/', $before) === 1 && preg_match(self::SPACED_EQUALS_PROSE, $message, $unused, 0, $at) === 1) {
             return true;
@@ -1710,6 +1740,9 @@ class MessageHelper
         $key = rtrim($before, " \t:");
 
         return self::isPhraseValue($message, $at, $key, '', true)
+            || (! $escaped && preg_match(self::OUTCOME_VALUE, $message, $unused, 0, $at) === 1
+                && preg_match(self::BARE_COLON_PROSE, $message, $unused, 0, $at) === 0
+                && preg_match(self::PATH_KEY, substr($message, max(0, $at - self::QUOTE_BEFORE_REACH), min($at, self::QUOTE_BEFORE_REACH))) === 0)
             || (preg_match(self::FLOOR_CODE_VARIABLE, $message, $variable, 0, $at) === 1 && $variable[0] === $value
                 && strcasecmp(str_replace(['_', '-', '.'], '', $variable['name']), str_replace(['_', '-', '.'], '', $key)) === 0);
     }
@@ -1975,10 +2008,12 @@ class MessageHelper
      *
      * Candidates (a key and its separator) are found left to right; each is then
      * judged in PHP and, when it names a secret, its value is matched anchored right
-     * after the separator. Text is consumed only for a redacted value, so a value can
-     * never hide a later key. Returns null when a pattern fails to run.
+     * after the separator. Text is consumed only for a redacted value or a kept message
+     * or outcome word, so a value can never hide a later key. $escaped tells whether the
+     * pass's input held an ESC, also one that another rule has taken since; an outcome
+     * word is then not kept (keptOutcome()). Returns null when a pattern fails to run.
      */
-    private static function redactKeyedSecrets(string $message): ?string
+    private static function redactKeyedSecrets(string $message, bool $escaped): ?string
     {
         $output = '';
         $cursor = 0;
@@ -1994,7 +2029,7 @@ class MessageHelper
         $auditKeys = self::auditKeys($message);
 
         // One candidate at a time: the search resumes after the separator, or after a
-        // redacted value, so the text inside a redacted value is never searched again.
+        // redacted or kept value, so the text inside one is never searched again.
         while (! $failed && ($found = preg_match(self::KEY_CANDIDATE, $message, $candidate, PREG_OFFSET_CAPTURE, $offset)) === 1) {
             $start = $candidate[0][1];
             $valueStart = $start + strlen($candidate[0][0]);
@@ -2014,14 +2049,18 @@ class MessageHelper
             $open = $quoteMissed ? $close : $open;
             $enclosing = $close !== '' ? self::enclosingQuote($message, $quoteMissed ? $quoteStart : $start)
                 : ($open === '' ? self::quoteBefore($message, $start) : '');
-            $redaction = $names === true ? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart, $sequences, $enclosing) : null;
+            $outcome = $names === true && ! $escaped && $close === '' && ! str_contains($sep, '=')
+                ? self::keptOutcome($message, $valueStart, $open === '' ? $enclosing : ltrim($open, '[')) : null;
+            $redaction = $names === true ? $outcome ?? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart, $sequences, $enclosing) : null;
             // A key read as one only after a keyed value (user=bob password: x) was prose
             // before, so its value is taken only when it hides something and, unless it is
             // bounded (isBoundedValue()), holds no other key, which then stays that key's to
-            // judge, as before.
-            $inner = $afterValue && is_array($redaction) && ! self::isBoundedValue($message, $valueStart, $redaction[0])
+            // judge, as before. A kept message or outcome word is passed over whole, as it
+            // is without the pair in front.
+            $kept = is_array($redaction) && isset($redaction[2]);
+            $inner = $afterValue && ! $kept && is_array($redaction) && ! self::isBoundedValue($message, $valueStart, $redaction[0])
                 ? preg_match(self::KEY_CANDIDATE, $message, $next, PREG_OFFSET_CAPTURE, $valueStart) : 0;
-            $redaction = is_array($redaction) && $afterValue && ($redaction[1] === substr($message, $valueStart, $redaction[0])
+            $redaction = is_array($redaction) && $afterValue && ! $kept && ($redaction[1] === substr($message, $valueStart, $redaction[0])
                 || ($inner === 1 && $next[0][1] < $valueStart + $redaction[0])) ? null : $redaction;
             $failed = $names === null || $redaction === false || $inner === false;
 
@@ -2092,7 +2131,8 @@ class MessageHelper
      * "_confirmation" suffix is ignored. A quoted Composer package name before a
      * Composer value ("vendor/jwt-auth": "^2.0", isPackageEntry()) is no secret key.
      * The word in front is no prose when it ends a key=value pair or the value last
-     * redacted, which ends at $redactedEnd (user=bob password: x, followsKeyedValue());
+     * redacted or kept, which ends at $redactedEnd (user=bob password: x, token: expired
+     * password: x, followsKeyedValue());
      * $afterValue then tells the caller so (see redactKeyedSecrets()).
      * Returns null when the pattern fails to run.
      *
@@ -2153,8 +2193,8 @@ class MessageHelper
 
     /**
      * Whether the word that ends right before the blank at $blank is a value rather than
-     * prose: the end of the value last redacted ($redactedEnd), or of a key=value pair
-     * whose value does not start prose (KEYED_PAIR_START).
+     * prose: the end of the value last redacted or kept ($redactedEnd), or of a key=value
+     * pair whose value does not start prose (KEYED_PAIR_START).
      * Only a single-word key after a word gets here, and the word lies between that key
      * and the one before it, so each byte is read back at most once and a long run stays
      * linear. A pattern that fails to run reads as a value (fails closed).
@@ -2301,16 +2341,16 @@ class MessageHelper
     /**
      * Redact the value that starts at $offset, after a secret key's separator.
      *
-     * Returns [length consumed, replacement] (the same text for a kept message, see
-     * keptMessage()), null when the value is not a secret (a literal, a rule, a config
-     * lookup, prose), or false when a pattern failed.
+     * Returns [length consumed, replacement] (for a kept message the same text, and true as
+     * a third element, see keptMessage()), null when the value is not a secret (a literal,
+     * a rule, a config lookup, prose), or false when a pattern failed.
      * The guards for an empty value and for prose read $view, the message as
      * guardView() gives it, at $viewOffset, so an escape sequence in a sentence does
      * not make it a value; the value itself is matched in the message.
      *
      * @param array{list<int>, list<int>} $sequences stringSequences() of the message
      *
-     * @return array{int, string}|false|null
+     * @return array{0: int, 1: string, 2?: true}|false|null
      */
     private static function redactKeyedValue(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start, string $view, int $viewOffset, array $sequences, string $enclosing): array|false|null
     {
@@ -2382,15 +2422,36 @@ class MessageHelper
     /**
      * The result of redactKeyedValue() for a kept message at $offset: a complete quoted
      * string (KEPT_STRING) is consumed unchanged, so its last word and closing quote are not
-     * read as a key (password: "Wrong password": login failed). Null, so that the scan goes
+     * read as a key (password: "Wrong password": login failed), also where the key is one only
+     * after a key=value pair, a redacted value or a kept outcome word (user=bob password: "Wrong
+     * password": x), which the third element tells redactKeyedSecrets(). Null, so that the scan goes
      * on inside the value, for any other, also one with an escape sequence: the guards read
      * the message without it, so its closing quote may not be the one found here.
      *
-     * @return array{int, string}|null
+     * @return array{int, string, true}|null
      */
     private static function keptMessage(string $message, int $offset): ?array
     {
-        return preg_match(self::KEPT_STRING, $message, $string, 0, $offset) === 1 ? [strlen($string[0]), $string[0]] : null;
+        return preg_match(self::KEPT_STRING, $message, $string, 0, $offset) === 1 ? [strlen($string[0]), $string[0], true] : null;
+    }
+
+    /**
+     * The result of redactKeyedSecrets() for an outcome word (OUTCOME_VALUE) at $offset,
+     * after an unquoted key and ':', or null when there is none; $around is the quote of the
+     * string the key sits in, the only one that may close it. The word is consumed, as the
+     * value redacted there would be, so that a key after it is still one (token: expired
+     * password: x). The caller asks only in a pass whose input holds no ESC, so never in a
+     * first pass that a second follows: a word kept there would take away the marker by which
+     * the second pass knows such a key when a colour code parted it from its value
+     * ("Invalid \e]8;;\x07token: expired password\e[0m: x"). A second pass
+     * whose input holds none may keep the word ("\e[33mapi_key\e[0m: refreshed ok").
+     *
+     * @return array{int, string, true}|null
+     */
+    private static function keptOutcome(string $message, int $offset, string $around): ?array
+    {
+        return preg_match(self::OUTCOME_VALUE, $message, $outcome, 0, $offset) === 1 && self::endsWith($outcome, $around)
+            && preg_match(self::BARE_COLON_PROSE, $message, $unused, 0, $offset) === 0 ? [strlen($outcome[0]), $outcome[0], true] : null;
     }
 
     /**
