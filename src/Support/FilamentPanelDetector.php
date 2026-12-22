@@ -57,8 +57,9 @@ final class FilamentPanelDetector
     private const PANEL_PROVIDER_BASES = ['filament\\panelprovider', 'filament\\panel\\panelprovider'];
 
     /**
-     * The names, as written and lower-cased, that have always made a panel provider whatever
-     * they resolve to. See isPanelProviderBase().
+     * The names, as written and lower-cased, that have always made a panel provider wherever the
+     * file's own namespace puts them -- but not where an import or a leading backslash sends
+     * them somewhere else (#350). See isPanelProviderBase().
      */
     private const LEGACY_PANEL_PROVIDER_NAMES = ['panelprovider', 'filament\\panel\\panelprovider'];
 
@@ -67,6 +68,21 @@ final class FilamentPanelDetector
      * start of the source.
      */
     private const STATEMENT_BOUNDARIES = [null, 59, 123, 125, T_CLOSE_TAG, T_INLINE_HTML];
+
+    /**
+     * Tokens a class-like declaration's keyword can follow, by id: a statement boundary, a
+     * modifier, or the `]` closing an attribute. After anything else -- `function`, `const`,
+     * `new`, `::`, `->`, `(` -- the keyword is a name, not a declaration.
+     */
+    private const DECLARATION_LEADS = [...self::STATEMENT_BOUNDARIES, T_ABSTRACT, T_FINAL, T_READONLY, 93];
+
+    /**
+     * Tokens PHP allows after a braced namespace's closing brace, by id: another namespace and
+     * __halt_compiler(). A `?>` decides nothing on its own, since PHP allows it there only with
+     * no output after it, so the token after it decides; the end of the file closes the
+     * namespace too. A `}` followed by anything else -- code, a declare, HTML -- did not close it.
+     */
+    private const AFTER_A_BRACED_NAMESPACE = [T_NAMESPACE, T_HALT_COMPILER];
 
     /**
      * Tokens an import statement is made of, between its `use` and its `;`: names, `function`,
@@ -384,8 +400,9 @@ final class FilamentPanelDetector
     /**
      * Name of the first class in $classes that extends PanelProvider, or null for none.
      *
-     * Reads the `resolvedName` resolveNames() leaves on each `extends`; a parser that leaves
-     * none is judged on the name as written alone.
+     * Reads the `resolvedName` resolveNames() leaves on each `extends`, and the namespace off
+     * the `namespacedName` it leaves on each class; a parser that leaves either out is judged on
+     * the name as written alone, as it was before either was read.
      *
      * @param  array<Class_>  $classes
      */
@@ -397,8 +414,10 @@ final class FilamentPanelDetector
             }
 
             $resolved = $class->extends->getAttribute('resolvedName');
+            // The namespace the class is declared in, off the name resolveNames() gives it
+            $namespace = isset($class->namespacedName) ? ($class->namespacedName->slice(0, -1)?->toString() ?? '') : null;
 
-            if (self::isPanelProviderBase($class->extends->toString(), $resolved instanceof Name ? $resolved->toString() : null)) {
+            if (self::isPanelProviderBase($class->extends->toString(), $resolved instanceof Name ? $resolved->toString() : null, $namespace)) {
                 return $class->name->name;
             }
         }
@@ -410,23 +429,35 @@ final class FilamentPanelDetector
      * Whether a class extending $written, which PHP resolves to $resolved, is a panel provider.
      *
      * Filament's base is recognised by the name PHP resolves it to: through an import, a
-     * leading backslash or the global namespace. The name as written counts only in the forms
-     * this has always accepted -- a bare PanelProvider whatever the file imports, and
-     * Filament\Panel\PanelProvider with or without its leading backslash -- so no provider found
-     * before is lost, and a `Filament\PanelProvider` written relative to a namespace of the
-     * application's own is not mistaken for Filament's. Case is ignored throughout, as PHP
-     * ignores it in a class name.
+     * leading backslash or the global namespace. The name as written counts too in the forms
+     * this has always accepted -- a bare PanelProvider, and Filament\Panel\PanelProvider -- so
+     * no provider found before is lost, but only where it resolves against $namespace, the one
+     * the class is declared in: $resolved is $namespace, a backslash and $written, or $written
+     * alone in the global namespace. So a bare PanelProvider with no import still counts in
+     * App\Providers\Filament, while one an import of Acme\PanelProvider or a leading backslash
+     * sends elsewhere does not, nor does a Filament\Panel\PanelProvider whose first segment is
+     * an alias for another namespace (#350). And a `Filament\PanelProvider` written relative to
+     * a namespace of the application's own is not mistaken for Filament's. Case is ignored
+     * throughout, as PHP ignores it in a class name.
      *
-     * $written is as Name::toString() spells it, which drops a `namespace\` prefix, or as the
-     * recovery reads it, with any leading backslash.
+     * With no $resolved, or no $namespace, there is no telling whether anything redirected the
+     * name, and the name as written is judged alone, as it always was.
+     *
+     * $written is as Name::toString() spells it, which drops a `namespace\` prefix and a leading
+     * backslash, or as the recovery reads it, with any leading backslash.
      */
-    private static function isPanelProviderBase(string $written, ?string $resolved): bool
+    private static function isPanelProviderBase(string $written, ?string $resolved, ?string $namespace): bool
     {
-        if (in_array(strtolower(ltrim($written, '\\')), self::LEGACY_PANEL_PROVIDER_NAMES, true)) {
+        if ($resolved !== null && in_array(strtolower($resolved), self::PANEL_PROVIDER_BASES, true)) {
             return true;
         }
 
-        return $resolved !== null && in_array(strtolower($resolved), self::PANEL_PROVIDER_BASES, true);
+        if (! in_array(strtolower(ltrim($written, '\\')), self::LEGACY_PANEL_PROVIDER_NAMES, true)) {
+            return false;
+        }
+
+        return $resolved === null || $namespace === null
+            || strcasecmp($resolved, ltrim($namespace.'\\'.$written, '\\')) === 0;
     }
 
     /**
@@ -475,15 +506,73 @@ final class FilamentPanelDetector
      * class, and a closure's follows its parameter list. A label (`foo: use A\B;`) ends a
      * statement as `;` does.
      *
+     * Broken code can leave a `}` unmatched, and which one is stray is anyone's guess, so a
+     * `use` that looks top level counted forward may yet sit inside a class, as a trait's does
+     * (#351). Counted forward, a `}` with no `{` open, other than the one closing a braced
+     * namespace, is set aside as stray rather than read as closing anything; a `}` that would
+     * close a braced namespace but has anything after it other than another namespace or
+     * __halt_compiler(), past any `?>`, is stray too, since PHP allows nothing else there:
+     * not a declare, and not HTML.
+     *
+     * A `use` with a stray `}` after it and no top-level declaration of a class, interface,
+     * trait or enum in between, in the same namespace, is read as code rather than as an
+     * import: a trait's use is closed by its class's brace before any declaration can follow.
+     * One with a declaration in between is an import still, so a spare brace at the end of a
+     * file costs nothing. A declaration is the keyword after a statement boundary, a modifier
+     * or an attribute, so a member named `class` or `TRAIT` declares nothing.
+     *
      * @return list<array{string, self::NAMESPACE_PIECE|self::IMPORT_PIECE|self::CODE_PIECE}>
      */
     private static function declarationPieces(string $content): array
     {
+        // Two passes over the tokens, each streamed through TokenPieces: the first finds the
+        // stretches a stray `}` turns imports down in, so the second knows at every `use`
+        // whether it lies in one, without holding back the pieces in between.
+        [, , $strayRanges] = self::declarationCuts($content, []);
+        [$cuts, $startsInHtml] = self::declarationCuts($content, $strayRanges);
+
+        $pieces = [];
+
+        foreach ($cuts as $at => [$start, $kind]) {
+            $length = isset($cuts[$at + 1]) ? $cuts[$at + 1][0] - $start : null;
+
+            if ($length !== 0) {
+                $openTag = $start === 0 ? '' : (($startsInHtml[$start] ?? false) ? '<?php ?>' : '<?php ');
+                $pieces[] = [$openTag.substr($content, $start, $length), $kind];
+            }
+        }
+
+        return $pieces;
+    }
+
+    /**
+     * Where declarationPieces() cuts $content, the cuts that start in HTML, and one range per
+     * stray `}`: from the last top-level class-like declaration before it in its namespace (or
+     * the namespace's own declaration, or -1 at the start of the file) to the brace itself.
+     *
+     * A `use` strictly inside a range is turned down as an import, so the first pass is called
+     * with no ranges to find them and the second with what the first found. The ranges come in
+     * order of their braces, and so of their starts too, so the second pass walks them with a
+     * single cursor. A `use` turned down is still read up to its `;` as an import would be, so
+     * both passes count the same braces.
+     *
+     * @param  list<array{int, int}>  $strayRanges  Start => stray `}` offsets, in order.
+     * @return array{list<array{int, self::NAMESPACE_PIECE|self::IMPORT_PIECE|self::CODE_PIECE}>, array<int, bool>, list<array{int, int}>}
+     */
+    private static function declarationCuts(string $content, array $strayRanges): array
+    {
         $cuts = [[0, self::CODE_PIECE]];
         $startsInHtml = [];
+        $ranges = [];
+        $range = 0;
         $state = self::CODE_PIECE;
         $previous = [null, null];
         $depth = 0;
+        $bracedNamespace = false;
+        // The offset of a `}` that closes the braced namespace only if what follows may
+        $closing = null;
+        $lastDeclaration = -1;
+        $importBraces = 0;
 
         foreach (TokenPieces::of($content) as $tokens) {
             foreach ($tokens as $i => $token) {
@@ -495,6 +584,19 @@ final class FilamentPanelDetector
                 $previous = [$before, $token->id];
                 $end = $token->pos + strlen($token->text);
 
+                if ($closing !== null && $token->id !== T_CLOSE_TAG) {
+                    // Code after it means the namespace is still open and the brace was stray.
+                    // A close tag leaves it to the next token: HTML or code after it is output
+                    // PHP refuses there, and an open tag is ignorable.
+                    if ($token->is(self::AFTER_A_BRACED_NAMESPACE)) {
+                        $bracedNamespace = false;
+                    } else {
+                        $ranges[] = [$lastDeclaration, $closing];
+                    }
+
+                    $closing = null;
+                }
+
                 if ($state === self::IMPORT_PIECE) {
                     if ($token->is([';', T_CLOSE_TAG])) {
                         $cuts[] = [$end, $state = self::CODE_PIECE];
@@ -503,7 +605,11 @@ final class FilamentPanelDetector
                         continue;
                     }
 
-                    if ($token->is(self::IMPORT_TOKENS)) {
+                    // A `}` the import opened no brace for is not its own: it ends the import
+                    // and is counted below, so a stray one is not swallowed unseen
+                    if ($token->is(self::IMPORT_TOKENS) && ($importBraces > 0 || ! $token->is('}'))) {
+                        $importBraces += $token->is('{') ? 1 : ($token->is('}') ? -1 : 0);
+
                         continue;
                     }
 
@@ -512,9 +618,11 @@ final class FilamentPanelDetector
 
                 if ($state === self::NAMESPACE_PIECE) {
                     if ($token->is([';', '{', T_CLOSE_TAG])) {
-                        // A braced namespace's own brace is the top level of its imports
+                        // A braced namespace's own brace is the top level of its imports, and
+                        // the first `}` left over closes it
                         $cuts[] = [$end, $state = self::CODE_PIECE];
                         $startsInHtml[$end] = $token->id === T_CLOSE_TAG;
+                        $bracedNamespace = $token->is('{');
 
                         continue;
                     }
@@ -533,7 +641,13 @@ final class FilamentPanelDetector
                 }
 
                 if ($token->is('}')) {
-                    $depth = max(0, $depth - 1);
+                    if ($depth > 0) {
+                        $depth--;
+                    } elseif ($bracedNamespace) {
+                        $closing = $token->pos;
+                    } else {
+                        $ranges[] = [$lastDeclaration, $token->pos];
+                    }
 
                     continue;
                 }
@@ -555,24 +669,23 @@ final class FilamentPanelDetector
                     // before it does not hide the imports that follow.
                     $cuts[] = [$token->pos, $state = self::NAMESPACE_PIECE];
                     $depth = 0;
+                    $bracedNamespace = false;
+                    $lastDeclaration = $token->pos;
+                } elseif ($token->is([T_CLASS, T_INTERFACE, T_TRAIT, T_ENUM]) && $depth === 0 && in_array($before, self::DECLARATION_LEADS, true)) {
+                    $lastDeclaration = $token->pos;
                 } elseif ($token->id === T_USE && $depth === 0 && in_array($before, self::STATEMENT_BOUNDARIES, true)) {
-                    $cuts[] = [$token->pos, $state = self::IMPORT_PIECE];
+                    for (; isset($strayRanges[$range]) && $strayRanges[$range][1] < $token->pos; $range++);
+
+                    // Read as an import either way; marked as one only outside every range
+                    $inRange = isset($strayRanges[$range]) && $strayRanges[$range][0] < $token->pos;
+                    $cuts[] = [$token->pos, $inRange ? self::CODE_PIECE : self::IMPORT_PIECE];
+                    $state = self::IMPORT_PIECE;
+                    $importBraces = 0;
                 }
             }
         }
 
-        $pieces = [];
-
-        foreach ($cuts as $at => [$start, $kind]) {
-            $length = isset($cuts[$at + 1]) ? $cuts[$at + 1][0] - $start : null;
-
-            if ($length !== 0) {
-                $openTag = $start === 0 ? '' : (($startsInHtml[$start] ?? false) ? '<?php ?>' : '<?php ');
-                $pieces[] = [$openTag.substr($content, $start, $length), $kind];
-            }
-        }
-
-        return $pieces;
+        return [$cuts, $startsInHtml, $ranges];
     }
 
     /**
@@ -625,7 +738,7 @@ final class FilamentPanelDetector
             }
 
             foreach ($matches as [, $className, $extends]) {
-                if (! self::isPanelProviderBase($extends, self::resolveFromSource($extends, $namespace, $imports))) {
+                if (! self::isPanelProviderBase($extends, self::resolveFromSource($extends, $namespace, $imports), $namespace ?? '')) {
                     continue;
                 }
 
