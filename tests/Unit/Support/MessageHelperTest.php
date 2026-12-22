@@ -5515,6 +5515,23 @@ class MessageHelperTest extends TestCase
             'long rule object chain' => ["'password' => [Password::defaults()", '->letters()', ']'],
             'long escaped string with double-encoded quotes' => ['{'.chr(92).'"password'.chr(92).'":['.chr(92).'"', 'a'.str_repeat(chr(92), 3).'"', chr(92).'"]}'],
             'long escaped list ending in a bare word' => ['{'.chr(92).'"password'.chr(92).'":[', chr(92).'"a'.chr(92).'",', 'hunter2zz]}'],
+            // #367-#372
+            'long regex body' => ["'password' => ['required', 'regex:/[", 'a', "]/']"],
+            'long regex body without its closing quote' => ["'password' => 'regex:/[", 'a', 'hunter2zz'],
+            'long plain regex body' => ["'password' => 'regex:/", 'a', "hunter2zz/'"],
+            'long regex body of escapes' => ["'password' => 'regex:/", chr(92).'d', "/'"],
+            'many regex rules' => ['', "'password' => 'regex:/^[a-z]+$/', ", ''],
+            'many new passwords without parentheses' => ['', "'password' => ['required', new Password], ", ''],
+            'long rule object chain with named arguments' => ["'password' => [Password::defaults()", '->uncompromised(threshold: 3)', ']'],
+            'many coloured rule lists' => ['', "'password' => array(\e[31m'required'\e[0m, 'string'), ", ''],
+            'long coloured rule list' => ["'password' => [", "\e[1m'required'\e[22m, ", ']'],
+            'long escaped list of numbers' => ['{'.chr(92).'"password'.chr(92).'":['.chr(92).'"x'.chr(92).'"', ',481', ']}'],
+            'long list with brackets in strings' => ["'password' => [", "'a[b]', ", "'hunter2zz']"],
+            'long list of unterminated quotes' => ["'password' => [", '"a'.chr(92), "hunter2zz]"],
+            'long quoted string list with brackets' => ["'password' => [", "'a[b]', ", "'hunter2zz']"],
+            // Falls back to the previous reading at the end, after reading the list once.
+            'long quoted string list ending in an arrow' => ["'password' => [", "'a[b]', ", "'b' => 1]"],
+            'many escaped values with tails' => ['', '{'.chr(92).'"password'.chr(92).'":'.chr(92).'"a'.chr(92).'"b'.chr(92).'" . '.chr(92).'"c'.chr(92).'" == d} ', ''],
         ];
     }
 
@@ -5619,8 +5636,9 @@ class MessageHelperTest extends TestCase
 
     /**
      * Review round 1: a JSON-escaped string is read on its own only in a value that holds
-     * nothing else but structure (A), and a quote encoded twice (\\\" in the message) is
-     * text, not the closing \" (B). The rest of each value is hidden as before.
+     * nothing else but structure and bare JSON scalars, each then redacted on its own (A,
+     * since #371), and a quote encoded twice (\\\" in the message) is text, not the
+     * closing \" (B). The rest of each value is hidden as before.
      *
      * @return array<string, array{string, string}>
      */
@@ -5631,18 +5649,18 @@ class MessageHelperTest extends TestCase
         $dq = $bs.$bs.$q;
 
         return [
-            'A number after an escaped string in an object' => ["{{$q}auth{$q}:{{$q}password{$q}:481516234,{$q}user{$q}:{$q}bob{$q}}}", "{{$q}auth{$q}:{{$q}***}"],
-            'A number under an escaped secret key' => ["{{$q}password{$q}:{{$q}password{$q}:481516234}}", "{{$q}password{$q}:{{$q}***}"],
-            'A number under an escaped key in a secret' => ["{{$q}token{$q}:{{$q}pin{$q}:481516234}}", "{{$q}token{$q}:{{$q}***}"],
-            'A escaped object under an arrow' => ["\"password\" => {{$q}password{$q}:481516234}", "\"password\" => {{$q}***"],
+            'A number after an escaped string in an object' => ["{{$q}auth{$q}:{{$q}password{$q}:481516234,{$q}user{$q}:{$q}bob{$q}}}", "{{$q}auth{$q}:{{$q}***{$q}:***,{$q}***{$q}:{$q}***{$q}}}"],
+            'A number under an escaped secret key' => ["{{$q}password{$q}:{{$q}password{$q}:481516234}}", "{{$q}password{$q}:{{$q}***{$q}:***}}"],
+            'A number under an escaped key in a secret' => ["{{$q}token{$q}:{{$q}pin{$q}:481516234}}", "{{$q}token{$q}:{{$q}***{$q}:***}}"],
+            'A escaped object under an arrow' => ["\"password\" => {{$q}password{$q}:481516234}", "\"password\" => {{$q}***{$q}:***}"],
             'A bare word in an escaped object under an arrow' => ["'api_key' => {{$q}password{$q}:Zq9sEcReT}", "'api_key' => {{$q}***"],
-            'A number after an escaped string in a list' => ["{{$q}password{$q}:[{$q}x{$q},481516234]}", "{{$q}password{$q}:[{$q}***}"],
-            'A literal and a number after an escaped string' => ["{{$q}password{$q}:[{$q}x{$q},true,481516234]}", "{{$q}password{$q}:[{$q}***}"],
+            'A number after an escaped string in a list' => ["{{$q}password{$q}:[{$q}x{$q},481516234]}", "{{$q}password{$q}:[{$q}***{$q},***]}"],
+            'A literal and a number after an escaped string' => ["{{$q}password{$q}:[{$q}x{$q},true,481516234]}", "{{$q}password{$q}:[{$q}***{$q},***,***]}"],
             'A bare word after an escaped string, colon key' => ["token: [{$q}a{$q}, hunter2xyz]", "token: [{$q}***"],
             'A bare word after an escaped string, equals key' => ["password=[{$q}a{$q}, hunter2xyz]", "password=[{$q}***"],
             'A bare word between escaped strings' => ["{{$q}password{$q}:[{$q}x{$q} hunter2xyz {$q}y{$q}]}", "{{$q}password{$q}:[{$q}***}"],
             'A bare word after an escaped call argument' => ["'token' => md5('a', {$q}x{$q}, hunter2xyz)", "'token' => md5('***', {$q}***"],
-            'A secret as an escaped key' => ["{{$q}password{$q}:{{$q}hunter2xyz{$q}:1}}", "{{$q}password{$q}:{{$q}***}"],
+            'A secret as an escaped key' => ["{{$q}password{$q}:{{$q}hunter2xyz{$q}:1}}", "{{$q}password{$q}:{{$q}***{$q}:***}}"],
             'A secret as an escaped key of a string' => ["{{$q}password{$q}:{{$q}hunter2xyz{$q}:{$q}a{$q}}}", "{{$q}password{$q}:{{$q}***{$q}:{$q}***{$q}}}"],
             'A bare word after an escaped string and a colon' => ["{{$q}password{$q}:[{$q}x{$q} : hunter2xyz]}", "{{$q}password{$q}:[{$q}***}"],
             'B double-encoded quote in an escaped entry' => ["{{$q}password{$q}:[{$q}hunter2{$dq}xyz98765{$q}]}", "{{$q}password{$q}:[{$q}***{$q}]}"],
@@ -5670,6 +5688,238 @@ class MessageHelperTest extends TestCase
     public function testStillRedactsRuleObjectAndEscapedListControls(string $input, string $expected): void
     {
         $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    // ---------------------------------------------------------------------
+    // #367-#372: more Password rule object spellings, regex:, different: and
+    // same: rules, a single JSON-escaped rule, scalars in a JSON-escaped list
+    // and a coloured array( ... ) under a secret key
+    // ---------------------------------------------------------------------
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function moreRuleShapeRows(): array
+    {
+        $bs = chr(92);
+        $q = $bs.'"';
+        $e = "\e";
+
+        $kept = [
+            '#367 new password without parentheses' => "'password' => ['required', new Password]",
+            '#367 new password without parentheses first' => "'password' => [new Password, 'confirmed']",
+            '#367 four-digit argument' => "'password' => ['required', Password::min(10)->max(1000)]",
+            '#367 named argument' => "'password' => ['required', Password::defaults()->uncompromised(threshold: 3)]",
+            '#367 named argument without a blank' => "'password' => ['required', Password::min(min:8)]",
+            '#368 regex rule in a list' => "'password' => ['required', 'regex:/[a-z]/']",
+            '#368 regex rule alone' => "'password' => 'regex:/[a-z]/'",
+            '#368 not_regex rule' => "'password' => ['required', 'not_regex:/^[0-9]+$/']",
+            '#368 regex rule with a hash delimiter and flags' => "'password' => ['required', 'regex:#[A-Z]#iu']",
+            '#368 regex rule with a tilde delimiter' => "'password' => ['required', 'regex:~\\d~']",
+            '#368 regex rule with an alternation' => "'password' => 'regex:/a|b/'",
+            '#368 regex rule under a quoted json key' => '{"password":["required","regex:/[a-z]/"]}',
+            '#368 escaped regex rule' => '{'.$q.'password'.$q.':['.$q.'required'.$q.','.$q.'regex:/[a-z]/'.$q.']}',
+            '#369 different rule in a list' => "'password' => ['required', 'different:current_password']",
+            '#369 different rule alone' => "'password' => 'different:current_password'",
+            '#369 same rule' => "'password' => ['required', 'same:password_confirmation']",
+            '#369 different rule in a pipe run' => "'password' => 'required|different:old_password|min:8'",
+            '#369 same rule with a field name' => "'password' => 'same:username'",
+            '#370 escaped single rule' => '{'.$q.'password'.$q.':'.$q.'required'.$q.'}',
+            '#370 escaped pipe-joined rules' => '{'.$q.'password'.$q.':'.$q.'required|string'.$q.'}',
+            '#370 escaped rule before another key' => '{'.$q.'password'.$q.':'.$q.'required'.$q.','.$q.'name'.$q.':'.$q.'string'.$q.'}',
+        ];
+
+        return array_map(static fn (string $message): array => [$message, $message], $kept) + [
+            '#371 number after an escaped string in a list' => ['{'.$q.'password'.$q.':['.$q.'x'.$q.',481516234]}', '{'.$q.'password'.$q.':['.$q.'***'.$q.',***]}'],
+            '#371 literal and number after an escaped string' => ['{'.$q.'password'.$q.':['.$q.'x'.$q.',true,481516234]}', '{'.$q.'password'.$q.':['.$q.'***'.$q.',***,***]}'],
+            '#371 null and a decimal in an escaped list' => ['{'.$q.'password'.$q.':['.$q.'x'.$q.', null, -12.5e3]}', '{'.$q.'password'.$q.':['.$q.'***'.$q.', ***, ***]}'],
+            '#372 coloured array form' => ["'password' => array({$e}[31m'required'{$e}[0m, 'string')", "'password' => array('required', 'string')"],
+            '#372 coloured bracketed list' => ["'password' => [{$e}[1m'required'{$e}[22m, 'string']", "'password' => ['required', 'string']"],
+        ];
+    }
+
+    #[DataProvider('moreRuleShapeRows')]
+    public function testKeepsMoreRuleShapes(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Secrets in the positions the #367-#372 guards read.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function moreRuleShapeControls(): array
+    {
+        $bs = chr(92);
+        $q = $bs.'"';
+        $e = "\e";
+
+        return [
+            'secret after rules' => ["'password' => ['required', 'hunter2xyz']", "'password' => ['***', '***']"],
+            'secret alone' => ["'password' => 'hunter2xyz'", "'password' => '***'"],
+            '#370 escaped secret' => ['{'.$q.'password'.$q.':'.$q.'hunter2xyz'.$q.'}', '{'.$q.'password'.$q.':'.$q.'***'.$q.'}'],
+            '#370 escaped rule joined to a secret' => ['{'.$q.'password'.$q.':'.$q.'required|hunter2xyz'.$q.'}', '{'.$q.'password'.$q.':'.$q.'***'.$q.'}'],
+            '#369 different with a secret' => ["'password' => 'different:hunter2xyz'", "'password' => '***'"],
+            '#369 same with a secret' => ["'password' => ['required', 'same:hunter_two']", "'password' => ['***', '***']"],
+            '#369 different with an upper-case field' => ["'password' => 'different:Password'", "'password' => '***'"],
+            '#369 different with a longer field' => ["'password' => 'different:passwords'", "'password' => '***'"],
+            '#368 regex with a plain word' => ["'password' => 'regex:hunter2xyz'", "'password' => '***'"],
+            '#368 delimited regex with a plain word' => ["'password' => 'regex:/hunter2xyz/'", "'password' => '***'"],
+            '#368 delimited regex with a plain word in a list' => ["'password' => ['required', 'regex:/hunter2xyz/']", "'password' => ['***', '***']"],
+            '#368 regex with an unknown flag' => ["'password' => 'regex:/[a-z]/q'", "'password' => '***'"],
+            '#368 regex with mismatched delimiters' => ["'password' => 'regex:/[a-z]#'", "'password' => '***'"],
+            '#368 regex with text after its closing delimiter' => ["'password' => 'regex:/[a-z]/hunter2xyz'", "'password' => '***'"],
+            '#368 regex in a pipe run' => ["'password' => 'required|regex:/[a-z]/'", "'password' => '***'"],
+            '#368 regex beside a secret, redacted whole' => ["'password' => ['x', 'regex:/[a-z]/']", "'password' => ['***', '***']"],
+            '#368 bracket in a secret, redacted whole' => ["'password' => ['x', 'hunter[2]xyz']", "'password' => ['***', '***']"],
+            '#367 new password before a secret' => ["'password' => ['required', new Password, 'hunter2xyz']", "'password' => ['***', new Password, '***']"],
+            '#367 five-digit argument' => ["'password' => ['required', Password::min(48151)]", "'password' => ['***', Password::min(48151)]"],
+            '#367 upper-case argument label' => ["'password' => ['required', Password::min(Hunter: 8)]", "'password' => ['***', Password::min(Hunter: 8)]"],
+            '#367 label with a digit' => ["'password' => ['required', Password::min(hunter2: 8)]", "'password' => ['***', Password::min(hunter2: 8)]"],
+            '#367 label with a string' => ["'password' => ['required', Password::min(min: 'hunter2xyz')]", "'password' => ['***', Password::min(min: 'hunter2xyz')]"],
+            '#367 two arguments' => ["'password' => ['required', Password::min(8, 9)]", "'password' => ['***', Password::min(8, 9)]"],
+            '#367 string argument (shown on master)' => ["'password' => [Password::min('hunter2xyz')]", "'password' => [***('hunter2xyz')]"],
+            '#367 long number (shown on master)' => ["'password' => [Password::min(48151623)]", "'password' => [***(48151623)]"],
+            '#371 bare word in an escaped list' => ['{'.$q.'password'.$q.':['.$q.'x'.$q.',hunter2xyz]}', '{'.$q.'password'.$q.':['.$q.'***}'],
+            '#372 coloured secret in an array form' => ["'password' => array({$e}[31m'hunter2xyz'{$e}[0m, 'string')", "'password' => ***, 'string')"],
+            '#372 coloured secret after a rule' => ["'password' => ['required', {$e}[31m'hunter2xyz'{$e}[0m]", "'password' => ['***', '***']"],
+        ];
+    }
+
+    #[DataProvider('moreRuleShapeControls')]
+    public function testStillRedactsMoreRuleShapeControls(string $input, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        foreach (['hunter2xyz', '481516234', 'hunter_two'] as $secret) {
+            if (! str_contains($expected, $secret)) {
+                $this->assertStringNotContainsString($secret, $output);
+            }
+        }
+
+        $this->assertSame($expected, $output);
+    }
+
+    /**
+     * Review round 2 of #367-#372: shapes around the guards, with the secret each must
+     * keep hidden ('' where master shows it too) and the exact output (the previous
+     * release's where it hid the secret).
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function moreRuleShapeReviewControls(): array
+    {
+        $bs = chr(92);
+        $q = $bs.'"';
+
+        return [
+            'H1 escaped list before a plain key' => ['{"password":['.$q.'x'.$q.'],"token":"zz2secret"}', 'zz2secret', '{"password":['.$q.'***'.$q.'],"token":"***"}'],
+            'H1 escaped list in an object before a plain key' => ['{"context":{"password":['.$q.'x'.$q.']},"api_key":"zz2secret"}', 'zz2secret', '{"context":{"password":['.$q.'***'.$q.']},"api_key":"***"}'],
+            'H1 json in a json string' => ['{"data":"{'.$q.'password'.$q.':['.$q.'hunter2xyz'.$q.']}","user":"bob"}', 'hunter2xyz', '{"data":"{'.$q.'password'.$q.':['.$q.'***'.$q.']}","user":"bob"}'],
+            'H2 backslash in a list string' => ['secret: ["C:'.$bs.$bs.'x"] user="bob" password: hunter2xyz', 'hunter2xyz', 'secret: ["***"] user="bob" password: ***'],
+            'H2 backslash in regex strings' => ["token: ('not_regex:#{$bs}d#' , 'not_regex:#{$bs}d#'), token: zz4secret'", 'zz4secret', "token: ('***' , '***'), token: ***"],
+            'M1 key inside a list after a quoted bracket' => ["token: ['a]', password: hunter2xyz]", 'hunter2xyz', "token: ['***', password: ***]"],
+            'M1 key after an unclosed list' => ["'password' => [\"x]\", token: zz4secret", 'zz4secret', "'password' => [\"***\", token: ***"],
+            'M1 keyed pair inside a list after a quoted bracket' => ["token: ['a]', user=bob password: hunter2xyz]", 'hunter2xyz', "token: ['***', user=bob password: ***]"],
+            'M2 arrow after a bracket in a string' => ["'api_key' => ['hunter2xyz', 'https://x/?a[]=1', 'b' => 'c']", 'hunter2xyz', "'api_key' => ['***', '***[]=1', 'b' => 'c']"],
+            'M2 arrow after a quoted bracket in json' => ['{"token":["abc123def456","x]","y"=>1]}', 'abc123def456', '{"token":["***","***","y"=>1]}'],
+            'M2 arrow after a parenthesis in a string' => ["token: ('hunter2xyz', 'a(b)', 'x' => 1)", 'hunter2xyz', "token: ('***', '***(b)', 'x' => 1)"],
+            '#368 escaped regex rule beside a secret' => ['{'.$q.'password'.$q.':['.$q.'regex:/[a-z]/'.$q.','.$q.'hunter2xyz'.$q.']}', 'hunter2xyz', '{'.$q.'password'.$q.':['.$q.'***'.$q.','.$q.'***'.$q.']}'],
+            '#368 parenthesis in a secret' => ["'password' => ('x', 'hunter(2)xyz')", 'hunter2xyz', "'password' => ('***', '***')"],
+            // The escaped rule is not kept before them; what follows is read as on master.
+            '#370 escaped rule joined to an escaped literal (same as master)' => ['{'.$q.'password'.$q.':'.$q.'required'.$q.' . '.$q.'hunter2xyz'.$q.'}', '', '{'.$q.'password'.$q.':'.$q.'***'.$q.' . '.$q.'hunter2xyz'.$q.'}'],
+            '#370 escaped rule glued to a word (same as master)' => ['{'.$q.'password'.$q.':'.$q.'required'.$q.'hunter2xyz'.$q.'}', '', '{'.$q.'password'.$q.':'.$q.'***'.$q.'hunter2xyz'.$q.'}'],
+            '#370 escaped rule compared to a word (same as master)' => ["'password' => {$q}required{$q} == hunter2xyz", '', "'password' => {$q}***{$q} == hunter2xyz"],
+            '#370 escaped rule compared to an escaped string (same as master)' => ["'password' => {$q}required{$q} !== {$q}hunter2xyz{$q}", '', "'password' => {$q}***{$q} !== {$q}hunter2xyz{$q}"],
+            // Round 4: a secret key glued to an escaped value is still read as a key.
+            'escaped value before a glued colon key' => ["token: {$q}x{$q}password: hunter2xyz", 'hunter2xyz', "token: {$q}***{$q}password: ***"],
+            'escaped value before a glued arrow key' => ["token: {$q}x{$q}password => hunter2xyz", 'hunter2xyz', "token: {$q}***{$q}password => ***"],
+            'escaped value before a glued key and an escaped secret' => ["token: {$q}x{$q}password: {$q}hunter2xyz{$q}", 'hunter2xyz', "token: {$q}***{$q}password: {$q}***{$q}"],
+            'escaped value before a glued key, an escape and a comparison' => ["token: {$q}x{$q}password\e[0m == hunter2xyz", 'hunter2xyz', "token: {$q}***{$q}password == ***"],
+            'escaped value before a glued quoted key and a comparison' => ["token: {$q}x{$q}password{$q} == a{$bs}hunter2xyz", 'hunter2xyz', "token: {$q}***{$q}password{$q} == ***"],
+            // Round 4: under a quoted key a kept rule leaves a compared operand as on master.
+            'quoted key, rule list compared (same as master)' => ["'password' => ['required'] == hunter2xyz", '', "'password' => ['required'] == hunter2xyz"],
+            'quoted key, rule value compared (same as master)' => ["'password' => 'required' === 'hunter2xyz'", '', "'password' => 'required' === 'hunter2xyz'"],
+            'json key, rule value compared (same as master)' => ['{"password":"required" == "hunter2xyz"}', '', '{"password":"required" == "hunter2xyz"}'],
+            'quoted key, rule object compared (same as master)' => ["'password' => [new Password(8)] !== hunter2xyz", '', "'password' => [new Password(8)] !== hunter2xyz"],
+            // Under an unquoted key the rule is not kept; the operand reads as on master.
+            'unquoted key, rule list compared (operand shown on master)' => ["password => ['required'] == zz1secret", '', "password => ['***'] == zz1secret"],
+        ];
+    }
+
+    #[DataProvider('moreRuleShapeReviewControls')]
+    public function testHidesTheSecretAroundMoreRuleShapes(string $input, string $secret, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        if ($secret !== '') {
+            $this->assertStringNotContainsString($secret, $output);
+        }
+
+        $this->assertSame($expected, $output);
+    }
+
+    /**
+     * Review round 3 of #367-#372: an escape sequence or base-kept punctuation after a
+     * JSON-escaped value, a comparison after a kept rule, and a named argument with no
+     * number. Each row: input, the secret that must stay hidden ('' for none), and the
+     * exact output or null where only the secret and escape residue are asserted.
+     *
+     * @return array<string, array{string, string, ?string}>
+     */
+    public static function moreRuleShapeRoundThreeControls(): array
+    {
+        $bs = chr(92);
+        $q = $bs.'"';
+
+        return [
+            'escape after an escaped value' => ["password={$q}x{$q}\e[0mzz2secret", 'zz2secret', null],
+            'escape after glued text' => ["password={$q}x{$q}x\e[0mzz2secret", 'zz2secret', null],
+            'coloured secret after an escaped value' => ["password={$q}x{$q}\e[1mzz2secret\e[0m", 'zz2secret', null],
+            'escape after a glued rule' => ["secret={$q}same:password_confirmation{$q}x\e[1mzz2secret", 'zz2secret', null],
+            'osc after an escaped value' => ["password={$q}x{$q}\e]0;zz2secret\x07", 'zz2secret', null],
+            'escape before a json pair' => ["password={$q}x{$q}\e[0m,{$q}user{$q}:{$q}bob{$q}", '', null],
+            'comparison after a rule object list' => ["password => [Password::defaults()->uncompromised(threshold: 3) , 'same:password_confirmation'] == zz1secret", 'zz1secret', null],
+            'comparison after a coloured rule list' => ["'token' => ['regex:~(x)~', \e[0m\"different:current_password\"]=={$q}zz1secret{$q}", 'zz1secret', null],
+            'comparison after a rule value (same as master)' => ["'password' => 'required' != zz1secret", '', "'password' => 'required' != zz1secret"],
+            'query pair after an escaped value' => ["password={$q}x{$q}&remember=1", '', "password={$q}***{$q}&remember=1"],
+            'question mark after an escaped value' => ["password={$q}x{$q}?", '', "password={$q}***{$q}?"],
+            'exclamation mark after an escaped value' => ["password={$q}x{$q}!", '', "password={$q}***{$q}!"],
+            'pipe pair after an escaped value' => ["password: {$q}x{$q}|user=bob", '', "password: {$q}***{$q}|user=bob"],
+            'slash between escaped values' => ["password: {$q}x{$q}/{$q}y{$q}", '', "password: {$q}***{$q}/{$q}y{$q}"],
+            'comparison without blanks in an escaped object (same as master)' => ["{{$q}password{$q}:{$q}x{$q}=={$q}zz1secret{$q}}", '', "{{$q}password{$q}:{$q}***{$q}=={$q}zz1secret{$q}}"],
+            'word glued to an escaped value' => ["password={$q}x{$q}zz2secret", 'zz2secret', "password={$q}***{$q}***"],
+            'named argument without a number' => ["'password' => [Password::min(hunter:)]", 'hunter', "'password' => [***(hunter:)]"],
+            'chained named argument without a number' => ["'password' => [Password::min(8)->max(hunter:)]", '', "'password' => [***(8)->max(hunter:)]"],
+        ];
+    }
+
+    #[DataProvider('moreRuleShapeRoundThreeControls')]
+    public function testHidesTheSecretAfterMoreRuleShapes(string $input, string $secret, ?string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        if ($secret !== '' && $expected === null) {
+            $this->assertStringNotContainsString($secret, $output);
+        }
+
+        foreach (['[0m', '[1m', ']0;'] as $residue) {
+            $this->assertStringNotContainsString($residue, $output);
+        }
+
+        if ($expected !== null) {
+            $this->assertSame($expected, $output);
+        }
+    }
+
+    /**
+     * A quoted bracket that ends a list early, with a secret glued to the string: shown
+     * by the previous release too, and the list reads as before.
+     */
+    public function testKeepsThePreviousReadingOfAStringGluedToAQuotedBracket(): void
+    {
+        $this->assertSame("token: ['***'hunter2xyz']", MessageHelper::sanitizeErrorMessage("token: ['a]'hunter2xyz']", 1000));
     }
 
     private static function previousReleasePattern(int $index): string

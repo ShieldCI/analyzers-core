@@ -325,11 +325,21 @@ class MessageHelper
 
     /**
      * A value that holds nothing but complete JSON-escaped strings (ESCAPED_QUOTED_TEXT)
-     * between brackets, braces, parentheses, ',' ':' and blanks ([\"a\",\"b\"]): then
-     * each string is redacted on its own (redactQuotedStrings()). Anything else in it, a
-     * number, a word, a plain quote, keeps the previous reading.
+     * and bare JSON scalars (JSON_SCALAR) between brackets, braces, parentheses, ',' ':'
+     * and blanks ([\"a\",\"b\"], [\"x\",481516234]): then each string and each scalar
+     * is redacted on its own (redactQuotedStrings()). Anything else in it, a word, a
+     * plain quote, keeps the previous reading.
      */
-    private const ESCAPED_STRINGS_ONLY = '/\A(?:[\s,:\[\]{}()]++|\\\\"'.self::ESCAPED_QUOTED_TEXT.'\\\\")*+\z/';
+    private const ESCAPED_STRINGS_ONLY = '/\A(?:[\s,:\[\]{}()]++|\\\\"'.self::ESCAPED_QUOTED_TEXT.'\\\\"|'.self::JSON_SCALAR.'(?![\w.+-]))*+\z/';
+
+    /**
+     * Each JSON-escaped string and each bare JSON scalar of a value ESCAPED_STRINGS_ONLY
+     * takes, in order: a string is read whole first, so a number in it is not a scalar.
+     */
+    private const ESCAPED_STRING_OR_SCALAR = '/\\\\"'.self::ESCAPED_QUOTED_TEXT.'\\\\"|'.self::JSON_SCALAR.'(?![\w.+-])/';
+
+    /** A bare JSON scalar: true, false, null or a number (-12.5e3). Lower-case, as JSON writes them. */
+    private const JSON_SCALAR = '(?:true|false|null|-?+\d++(?:\.\d++)?+(?:[eE][+-]?+\d++)?+)';
 
     /**
      * Call arguments that hold no bare word, long number or operator next to their quoted
@@ -352,9 +362,20 @@ class MessageHelper
     /**
      * Laravel validation rules and casts. Not "password": Sail's real default DB_PASSWORD is "password".
      * current_password takes a guard name; only a stock one (STOCK_GUARD), lower-case, makes it a rule.
+     * different and same take a field name; only one of COMPARED_FIELD makes them a rule.
      */
     private const LARAVEL_RULE = '(?:required|nullable|sometimes|string|confirmed|hashed|encrypted|bail|filled|present'
-        .'|(?-i:current_password:'.self::STOCK_GUARD.')|current_password|alpha_num|alpha_dash|email|(?:min|max|size|between|digits|digits_between):[\d,]++)';
+        .'|(?-i:current_password:'.self::STOCK_GUARD.')|current_password|(?-i:(?:different|same):'.self::COMPARED_FIELD.')'
+        .'|alpha_num|alpha_dash|email|(?:min|max|size|between|digits|digits_between):[\d,]++)';
+
+    /**
+     * The field a password is compared with by the different and same rules
+     * (different:current_password, same:password_confirmation): an optional current_,
+     * old_, new_ or previous_, then password, email, username or name, then an optional
+     * _confirmation. Lower-case, as the current_password guard is, so another word in its
+     * place (different:hunter2xyz, same:Password) is not a rule: a secret may stand there.
+     */
+    private const COMPARED_FIELD = '(?:current_|old_|new_|previous_)?+(?:password|email|username|name)(?:_confirmation)?+';
 
     /**
      * The guards a stock Laravel app defines (web, api) and the one Sanctum adds, as the
@@ -585,10 +606,60 @@ class MessageHelper
 
     /**
      * A quoted value that is exactly a rule or cast, or a pipe-joined list of them
-     * ('hashed', 'required|string|min:8'), with no literal joined to it
-     * (NO_JOINED_LITERAL). Kept only in the => and quoted-key forms.
+     * ('hashed', 'required|string|min:8'), or a regex rule alone (REGEX_RULE,
+     * 'regex:/[a-z]/'), with no literal joined to it (NO_JOINED_LITERAL). The string is
+     * plain or JSON-escaped ({\"password\":\"required\"}), closed by its own opening
+     * quote. A JSON-escaped one is kept only before what may follow a value in JSON (',',
+     * '}', ']', or the end, after blanks), so nothing is joined, glued or compared to it
+     * (\"required\" . \"x\", \"required\"x\", \"required\" == x). Kept only in the =>
+     * and quoted-key forms.
      */
-    private const RULE_VALUE = '/\G(["\'])'.self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+\1'.self::NO_JOINED_LITERAL.'/Ai';
+    private const RULE_VALUE = '/\G(?:(["\'])(?:'.self::REGEX_RULE.'|'.self::RULE_RUN.')\1'.self::NO_JOINED_LITERAL
+        .'|\\\\"(?:'.self::REGEX_RULE.'|'.self::RULE_RUN.')\\\\"(?=[ \t]*+(?:[,}\]]|\z)))/Ai';
+
+    /**
+     * Laravel's regex or not_regex rule, kept only as a whole string, never in a
+     * pipe-joined run, where a '|' in its pattern would be read as the end of the rule:
+     * a pattern delimited by '/', '#' or '~', the same character opening and closing it,
+     * with optional modifiers after it, whose body holds at least one regex
+     * metacharacter or a backslash (REGEX_BODY_SLASH and the others). A plain word as the
+     * pattern ('regex:/hunter2xyz/', 'regex:hunter2xyz') is not a rule: a secret may
+     * stand there. The body holds no quote, so it never runs past the string's own.
+     * Case-sensitive.
+     */
+    private const REGEX_RULE = '(?-i:(?:not_)?+regex:(?:\\/'.self::REGEX_BODY_SLASH.'\\/|\#'.self::REGEX_BODY_HASH.'\#|~'.self::REGEX_BODY_TILDE.'~)[imsxuADUJn]*+)';
+
+    /**
+     * A regex rule's body between its '/' delimiters: plain text, then one
+     * metacharacter (REGEX_META), then anything but the delimiter, a quote, a line
+     * break or an ESC, each backslash escaping the character after it. Each repeat is possessive
+     * and the plain text cannot hold the metacharacter, so a body is read once.
+     */
+    private const REGEX_BODY_SLASH = '[^\\/"\'\\\\\r\n\x1B\[\]^$*+?{}()|]*+'.self::REGEX_META.'(?:[^\\/"\'\\\\\r\n\x1B]++|\\\\[^"\'\r\n\x1B])*+';
+
+    /** A regex rule's body between '#' delimiters, as REGEX_BODY_SLASH. */
+    private const REGEX_BODY_HASH = '[^\#"\'\\\\\r\n\x1B\[\]^$*+?{}()|]*+'.self::REGEX_META.'(?:[^\#"\'\\\\\r\n\x1B]++|\\\\[^"\'\r\n\x1B])*+';
+
+    /** A regex rule's body between '~' delimiters, as REGEX_BODY_SLASH. */
+    private const REGEX_BODY_TILDE = '[^~"\'\\\\\r\n\x1B\[\]^$*+?{}()|]*+'.self::REGEX_META.'(?:[^~"\'\\\\\r\n\x1B]++|\\\\[^"\'\r\n\x1B])*+';
+
+    /** A regex metacharacter, or a backslash and the character it escapes (not a quote, a line break or an ESC). */
+    private const REGEX_META = '(?:[\[\]^$*+?{}()|]|\\\\[^"\'\r\n\x1B])';
+
+    /**
+     * A list of nothing but quoted strings with no backslash, ESC or line break in them,
+     * all plain (['x', 'regex:/[a-z]/'], ("a", 'b')) or all JSON-escaped ([\"x\",\"y\"]),
+     * ','-separated, closed by the bracket that opens it. The list value of KEYED_VALUE
+     * ends at the first bracket, also one inside a string, which would leave the rest of
+     * the string after the marker ('***[a-z]/'); one of these lists is redacted whole
+     * instead (redactValueAt()). Any other entry (a key, a "=>", a bare word, an escape)
+     * keeps the previous reading. Every repeat is possessive and each alternative starts
+     * with its own byte, so a list is read once.
+     */
+    private const QUOTED_STRING_LIST = '/\G(?:\[\s*+(?&plainString)(?:\s*+,\s*+(?&plainString))*+(?:\s*+,)?+\s*+\]'
+        .'|\(\s*+(?&plainString)(?:\s*+,\s*+(?&plainString))*+(?:\s*+,)?+\s*+\)'
+        .'|\[\s*+(?&escapedString)(?:\s*+,\s*+(?&escapedString))*+(?:\s*+,)?+\s*+\])'
+        .'(?(DEFINE)(?<plainString>"[^"\\\\\r\n\x1B]*+"|\'[^\'\\\\\r\n\x1B]*+\')(?<escapedString>\\\\"[^"\\\\\r\n\x1B]*+\\\\"))/A';
 
     /**
      * A list whose every entry is a kept rule (RULE_ENTRY): bracketed (['required', 'string'],
@@ -599,32 +670,64 @@ class MessageHelper
      * compatibility floor reads "=" as the separator and takes ">['required'" as the
      * value, so the list is redacted as before (redactValueAt()). The entry grammar is a
      * named subpattern, compiled once; every repeat is possessive and each entry starts
-     * with its own byte, so a list is read once.
+     * with its own byte, so a list is read once. The blanks between its parts are
+     * whitespace (ruleGap).
      */
-    private const RULE_LIST = '/\G(?:\[\s*+(?&ruleEntries)\s*+\]|array[ \t]*+\(\s*+(?&ruleEntries)\s*+\))'.self::NO_JOINED_LITERAL.'(?![ \t]*+\.[ \t]*+\\\\")'
-        .'(?(DEFINE)(?<ruleEntries>(?&ruleEntry)(?:\s*+,\s*+(?&ruleEntry))*+(?:\s*+,)?+)(?<ruleEntry>'.self::RULE_ENTRY.'))/Ai';
+    private const RULE_LIST = '/\G'.self::RULE_LIST_SHAPE.self::NO_JOINED_LITERAL.'(?![ \t]*+\.[ \t]*+\\\\")'
+        .'(?(DEFINE)(?<ruleGap>\s*+)'.self::RULE_LIST_DEFINE.')/Ai';
+
+    /**
+     * RULE_LIST as read in a guard view (guardView()), where a colour code between two
+     * parts of the list is gone or left as a lone ESC ("array(\e'required', 'string')"):
+     * the blanks between its parts may hold a lone ESC (not one that opens a CSI or a
+     * string sequence, whose bytes would then be read as the list's), and no '.' follows
+     * the list, also after blanks and ESC bytes, so a literal joined to it is never read past.
+     */
+    private const VIEW_RULE_LIST = '/\G'.self::RULE_LIST_SHAPE.self::NO_JOINED_LITERAL.'(?![ \t\x1B]*+\.)'
+        .'(?(DEFINE)(?<ruleGap>(?:\s|\x1B(?![\[\]PX^_]))*+)'.self::RULE_LIST_DEFINE.')/Ai';
+
+    /**
+     * A comparison ('==', '===', '!=', '!==') right after a rule or rule list, also after
+     * blanks and escape sequences. Under an unquoted key (password => [...] == x), and for
+     * a list kept only as read without its colour codes (VIEW_RULE_LIST), the rule is then
+     * not kept, so the value is read as before and the operand, which may be a secret, is
+     * hidden as the previous release hid it (redactValueAt()). Under a quoted key a kept
+     * rule leaves the operand as before ('required' == x). Each repeat
+     * starts with its own byte and is possessive.
+     */
+    private const COMPARISON_AFTER = '/\G(?:[ \t]++|\x1B(?:\[[\d;]*+[A-Za-z])?+)*+[=!]==?+/';
+
+    /** A rule list's brackets or array( ... ) around its entries (RULE_LIST). */
+    private const RULE_LIST_SHAPE = '(?:\[(?&ruleGap)(?&ruleEntries)(?&ruleGap)\]|array[ \t]*+\((?&ruleGap)(?&ruleEntries)(?&ruleGap)\))';
+
+    /** A rule list's entries, ','-separated with an optional trailing ',', as named subpatterns (RULE_LIST). */
+    private const RULE_LIST_DEFINE = '(?<ruleEntries>(?&ruleEntry)(?:(?&ruleGap),(?&ruleGap)(?&ruleEntry))*+(?:(?&ruleGap),)?+)(?<ruleEntry>'.self::RULE_ENTRY.')';
 
     /**
      * One entry of a kept rule list (RULE_LIST): a quoted rule or pipe-joined rules, each
      * string closed by its own opening quote, plain or JSON-escaped ('required',
-     * "required|string", \"required\"), or a Password rule object (RULE_OBJECT).
+     * "required|string", \"required\", 'regex:/[a-z]/'), or a Password rule object (RULE_OBJECT).
      */
-    private const RULE_ENTRY = '(?:"'.self::RULE_RUN.'"|\''.self::RULE_RUN.'\'|\\\\"'.self::RULE_RUN.'\\\\"|'.self::RULE_OBJECT.')';
+    private const RULE_ENTRY = '(?:"'.self::RULE_STRING.'"|\''.self::RULE_STRING.'\'|\\\\"'.self::RULE_STRING.'\\\\"|'.self::RULE_OBJECT.')';
+
+    /** The text of a rule string in a kept rule list: a regex rule alone (REGEX_RULE), or a RULE_RUN. */
+    private const RULE_STRING = '(?:'.self::REGEX_RULE.'|'.self::RULE_RUN.')';
 
     /** One or more LARAVEL_RULE joined by '|'. */
     private const RULE_RUN = self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+';
 
     /**
      * Laravel's Password rule object in a rule list: Password::name(...) or
-     * new Password(...), optionally fully qualified (\Illuminate\Validation\Rules\Password),
+     * new Password(...), the parentheses optional after new (new Password), optionally fully qualified (\Illuminate\Validation\Rules\Password),
      * then any ->name(...) (Password::min(8)->mixedCase()->uncompromised()), each name a
      * method of the rule's API (PASSWORD_RULE_METHOD). Each call's
-     * argument is empty or a number of up to three digits (a longer one may be a PIN),
+     * argument is empty or one number (RULE_OBJECT_ARGUMENTS),
      * so a call holding a string, a word or a variable (Password::min('hunter2xyz'),
      * Rule::in([...])) is not one, and the list is redacted as before. The class name is
      * case-sensitive.
      */
-    private const RULE_OBJECT = '(?:new[ \t]++'.self::PASSWORD_RULE_CLASS.'|'.self::PASSWORD_RULE_CLASS.'[ \t]*+::[ \t]*+'.self::PASSWORD_RULE_METHOD.')[ \t]*+'.self::RULE_OBJECT_ARGUMENTS
+    private const RULE_OBJECT = '(?:new[ \t]++'.self::PASSWORD_RULE_CLASS.'(?:[ \t]*+'.self::RULE_OBJECT_ARGUMENTS.')?+'
+        .'|'.self::PASSWORD_RULE_CLASS.'[ \t]*+::[ \t]*+'.self::PASSWORD_RULE_METHOD.'[ \t]*+'.self::RULE_OBJECT_ARGUMENTS.')'
         .'(?:[ \t]*+->[ \t]*+'.self::PASSWORD_RULE_METHOD.'[ \t]*+'.self::RULE_OBJECT_ARGUMENTS.')*+';
 
     /**
@@ -637,8 +740,13 @@ class MessageHelper
     /** Laravel's Password rule class, optionally fully qualified. Case-sensitive. */
     private const PASSWORD_RULE_CLASS = '(?-i:(?:\\\\?+Illuminate\\\\Validation\\\\Rules\\\\)?+Password)';
 
-    /** A call's arguments in a RULE_OBJECT: none, or one number of up to three digits. */
-    private const RULE_OBJECT_ARGUMENTS = '\([ \t]*+(?:\d{1,3}+[ \t]*+)?+\)';
+    /**
+     * A call's arguments in a RULE_OBJECT: none, or one number of up to four digits
+     * (max(1000); a longer one may be a PIN), optionally named (uncompromised(threshold: 3))
+     * by a lower-camelCase label of letters only; a label needs its number
+     * (min(hunter:) is not one). Case-sensitive.
+     */
+    private const RULE_OBJECT_ARGUMENTS = '\([ \t]*+(?:(?:(?-i:[a-z][a-zA-Z]*+)[ \t]*+:[ \t]*+)?+\d{1,4}+[ \t]*+)?+\)';
 
     /** A ${NAME} placeholder naming an environment variable (docker compose, shell). */
     private const ENV_PLACEHOLDER = '\$\{(?-i:[A-Z][A-Z0-9_]*+)\}';
@@ -1563,13 +1671,18 @@ class MessageHelper
      */
     private static function textOffset(array $runs, int $viewOffset): int
     {
-        $offset = $viewOffset;
+        // The runs are in order, so those that end in the view by $viewOffset come first:
+        // the last of them, found by halving, places the offset.
+        [$low, $high] = [0, count($runs)];
 
-        foreach ($runs as [, $end, , $viewEnd]) {
-            $offset = $viewEnd <= $viewOffset ? $viewOffset - $viewEnd + $end : $offset;
+        while ($low < $high) {
+            $middle = intdiv($low + $high, 2);
+            [$low, $high] = $runs[$middle][3] <= $viewOffset ? [$middle + 1, $high] : [$low, $middle];
         }
 
-        return $offset;
+        $last = $runs[$low - 1] ?? null;
+
+        return $last === null ? $viewOffset : $viewOffset - $last[3] + $last[1];
     }
 
     /**
@@ -2051,7 +2164,7 @@ class MessageHelper
                 : ($open === '' ? self::quoteBefore($message, $start) : '');
             $outcome = $names === true && ! $escaped && $close === '' && ! str_contains($sep, '=')
                 ? self::keptOutcome($message, $valueStart, $open === '' ? $enclosing : ltrim($open, '[')) : null;
-            $redaction = $names === true ? $outcome ?? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart, $sequences, $enclosing) : null;
+            $redaction = $names === true ? $outcome ?? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart, $runs, $sequences, $enclosing) : null;
             // A key read as one only after a keyed value (user=bob password: x) was prose
             // before, so its value is taken only when it hides something and, unless it is
             // bounded (isBoundedValue()), holds no other key, which then stays that key's to
@@ -2348,11 +2461,12 @@ class MessageHelper
      * guardView() gives it, at $viewOffset, so an escape sequence in a sentence does
      * not make it a value; the value itself is matched in the message.
      *
+     * @param list<array{int, int, int, int}> $runs the runs guardView() removed to make $view
      * @param array{list<int>, list<int>} $sequences stringSequences() of the message
      *
      * @return array{0: int, 1: string, 2?: true}|false|null
      */
-    private static function redactKeyedValue(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start, string $view, int $viewOffset, array $sequences, string $enclosing): array|false|null
+    private static function redactKeyedValue(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start, string $view, int $viewOffset, array $runs, array $sequences, string $enclosing): array|false|null
     {
         // Each check below fails closed: a pattern that fails to run reads as "not
         // prose" or "not a rule", so the value goes on to be redacted.
@@ -2414,7 +2528,7 @@ class MessageHelper
         // bytes; they are kept in front of the replacement and removed later.
         $skip = self::escapePrefixLength($message, $offset);
         $viewAt = $viewOffset + ($skip > 0 ? strspn($view, " \t\x1B", $viewOffset) : 0);
-        $redaction = self::redactValueAt($message, $offset + $skip, $open, $key, $close, $sep, $start, $sequences, $view, $viewAt, $enclosing);
+        $redaction = self::redactValueAt($message, $offset + $skip, $open, $key, $close, $sep, $start, $sequences, $view, $viewAt, $runs, $enclosing);
 
         return is_array($redaction) ? [$skip + $redaction[0], substr($message, $offset, $skip).$redaction[1]] : $redaction;
     }
@@ -2473,15 +2587,16 @@ class MessageHelper
     /**
      * Redact the value itself, at $offset, once redactKeyedValue() has found it is not
      * prose: the same return as redactKeyedValue(). The guards for a constant, a dump
-     * value and a hash algorithm read $view at $viewOffset, so a colour code around one
-     * does not make it a value. $enclosing is the quote of the string around the key
+     * value, a hash algorithm and a rule list read $view at $viewOffset, so a colour code
+     * around one does not make it a value. $enclosing is the quote of the string around the key
      * (enclosingQuote()).
      *
      * @param array{list<int>, list<int>} $sequences stringSequences() of the message
+     * @param list<array{int, int, int, int}> $runs the runs guardView() removed to make $view
      *
      * @return array{int, string}|false|null
      */
-    private static function redactValueAt(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start, array $sequences, string $view, int $viewOffset, string $enclosing): array|false|null
+    private static function redactValueAt(string $message, int $offset, string $open, string $key, string $close, string $sep, int $start, array $sequences, string $view, int $viewOffset, array $runs, string $enclosing): array|false|null
     {
         // A variable expression that reads as code ($this->apiKey, $token), with any
         // quoted default or fallback in it redacted.
@@ -2500,13 +2615,27 @@ class MessageHelper
         // => or quoted-key form ('hashed', {"password":"validation.required"}), also as a
         // list of them (['required', 'string'], RULE_LIST). A rule list is kept whole, so
         // the scan does not read a chain of guard rules in it again from each
-        // current_password: inside.
+        // current_password: inside. A list with colour codes in it
+        // ("array(\e[31m'required'\e[0m, 'string')") is read without them, in $view
+        // (VIEW_RULE_LIST), and kept up to where its end falls in the message; the codes
+        // are removed later. In the second pass, where removing them left a lone ESC
+        // between two parts of the list, the view is the message itself, and the ESC is
+        // dropped from the kept list, which it would otherwise split with a space.
         if (str_contains($sep, '=>') || ($close !== '' && str_contains($sep, ':'))) {
             $floorTakesList = $close === '' && str_ends_with($sep, '=>');
 
-            if (preg_match(self::RULE_VALUE, $message, $rules, 0, $offset) === 1
-                || (! $floorTakesList && preg_match(self::RULE_LIST, $message, $rules, 0, $offset) === 1)) {
+            if ((preg_match(self::RULE_VALUE, $message, $rules, 0, $offset) === 1
+                || (! $floorTakesList && preg_match(self::RULE_LIST, $message, $rules, 0, $offset) === 1))
+                && ($close !== '' || preg_match(self::COMPARISON_AFTER, $message, $unused, 0, $offset + strlen($rules[0])) !== 1)) {
                 return [strlen($rules[0]), $rules[0]];
+            }
+
+            if (! $floorTakesList && preg_match(self::VIEW_RULE_LIST, $view, $rules, 0, $viewOffset) === 1
+                && preg_match(self::COMPARISON_AFTER, $view, $unused, 0, $viewOffset + strlen($rules[0])) !== 1) {
+                $length = self::textOffset($runs, $viewOffset + strlen($rules[0])) - $offset;
+                $list = substr($message, $offset, $length);
+
+                return [$length, $runs === [] ? str_replace("\x1B", '', $list) : $list];
             }
 
             if (preg_match(self::TRANSLATION_KEY_VALUE, $message, $unused, 0, $offset) === 1) {
@@ -2529,6 +2658,12 @@ class MessageHelper
         if (preg_match(self::HASH_ALGORITHM, $message, $unused, 0, $offset) !== 1 && preg_match(self::HASH_ALGORITHM, $view, $unused, 0, $viewOffset) === 1
             && preg_match('/\G((?:[^,)\r\n\x1B]++|'.self::FIRST_ESCAPE.'|\x1B)*+)((?:[^)\r\n\x1B]++|'.self::FIRST_ESCAPE.'|\x1B)*+\)?)/', $message, $call, 0, $offset) === 1) {
             return [strlen($call[0]), $call[1].self::redactCallArguments($call[2])];
+        }
+
+        // A list of quoted strings only, with a bracket inside one ('regex:/[a-z]/'), is
+        // redacted whole (QUOTED_STRING_LIST); the list value below ends at that bracket.
+        if (preg_match(self::QUOTED_STRING_LIST, $message, $strings, 0, $offset) === 1 && strpbrk(substr($strings[0], 1, -1), '[]()') !== false) {
+            return [strlen($strings[0]), self::redactQuotedStrings($strings[0])];
         }
 
         $matched = preg_match(self::KEYED_VALUE, $message, $value, PREG_UNMATCHED_AS_NULL, $offset);
@@ -3003,15 +3138,19 @@ class MessageHelper
     /**
      * Redact every quoted string, keeping its quotes; a quoted string followed by ':'
      * is an object key and is kept whole, and an unterminated one is redacted to the end.
-     * A value of JSON-escaped strings only (ESCAPED_STRINGS_ONLY, [\"a\",\"b\"] in a JSON
-     * string) has each string redacted on its own, keys too, so the closing bracket
-     * after them is kept; any other value with one is read as before, where its first
+     * A value of JSON-escaped strings and bare scalars only (ESCAPED_STRINGS_ONLY,
+     * [\"a\",\"b\"] or [\"x\",481516234] in a JSON string) has each string and scalar
+     * redacted on its own, keys too, so the closing bracket after them is kept; any other value with one is read as before, where its first
      * quote opens a string that runs to the end.
      */
     private static function redactQuotedStrings(string $value): string
     {
         if (str_contains($value, '\\"') && preg_match(self::ESCAPED_STRINGS_ONLY, $value) === 1) {
-            return preg_replace('/\\\\"'.self::ESCAPED_QUOTED_TEXT.'\\\\"/', '\\\\"***\\\\"', $value) ?? '***'; // Fail closed: drop the whole value.
+            return preg_replace_callback(
+                self::ESCAPED_STRING_OR_SCALAR,
+                static fn (array $match): string => $match[0][0] === '\\' ? '\\"***\\"' : '***',
+                $value
+            ) ?? '***'; // Fail closed: drop the whole value.
         }
 
         // The key branch skips past a key whole, so the scan does not restart at its
