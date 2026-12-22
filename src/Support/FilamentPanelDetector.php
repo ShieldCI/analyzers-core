@@ -15,15 +15,18 @@ use ShieldCI\AnalyzersCore\Contracts\RecordingParserInterface;
  * All three have to hold, and false says only "not all three". A provider that does not parse is
  * not one of the three: its class name is read straight out of the source instead, because
  * reporting "no panel provider" for an application that plainly has one skips every check gated
- * on this, on a panel that may be unprotected.
+ * on this, on a panel that may be unprotected. panelProviders() is the second of the three on
+ * its own, for a caller that has to name the providers rather than only know one is there.
  *
  * The verdict is recovered that way, not the file, which is why the parser is a constructor
  * dependency rather than a trailing argument: after the call, the parser you passed says how the
  * answer was reached.
  *
  *     $parser = new AstParser();
+ *     $detector = new FilamentPanelDetector($parser);
  *
- *     $configured = (new FilamentPanelDetector($parser))->isConfigured($basePath);
+ *     $configured = $detector->isConfigured($basePath);
+ *     $providers = $detector->panelProviders($basePath);   // [['path' => ..., 'class' => ...], ...]
  *
  *     $parser->failures();     // empty => every provider file was read
  *     $parser->recoveries();   // non-empty => a provider came out of a file that would not parse
@@ -112,31 +115,53 @@ final class FilamentPanelDetector
      */
     public function isConfigured(string $basePath): bool
     {
+        // Asked first, so an application without Filament costs no walk
         if (! PackageDetector::hasFilament($basePath)) {
             return false;
         }
 
-        $providersBaseDir = $basePath.DIRECTORY_SEPARATOR.'app'.DIRECTORY_SEPARATOR.'Providers';
+        $panelProviders = $this->panelProviders($basePath);
 
-        if (! QuietProbe::run(static fn (): bool => is_dir($providersBaseDir))) {
+        if ($panelProviders === []) {
             return false;
         }
 
-        $foundPanelProviders = [];
+        return PackageDetector::isServiceProviderRegistered(array_column($panelProviders, 'class'), $basePath);
+    }
+
+    /**
+     * Every panel provider anywhere under app/Providers, registered or not, in the walk's
+     * sorted order: the file as the walk reached it, and the fully qualified class it declares.
+     *
+     * A question about files, so Filament need not be installed for a provider to be listed:
+     * one left behind after Filament was removed is still there to report. isConfigured() is
+     * this list with the install and registration checks added.
+     *
+     * Read exactly as isConfigured() reads them, parser bookkeeping included: a provider that
+     * came out of a file that would not parse is on the parser's recoveries() afterwards. An
+     * app/Providers this process may not look at lists nothing, and is asked quietly (#124).
+     *
+     * @return list<array{path: string, class: string}>
+     */
+    public function panelProviders(string $basePath): array
+    {
+        $providersBaseDir = $basePath.DIRECTORY_SEPARATOR.'app'.DIRECTORY_SEPARATOR.'Providers';
+
+        if (! QuietProbe::run(static fn (): bool => is_dir($providersBaseDir))) {
+            return [];
+        }
+
+        $panelProviders = [];
 
         foreach (self::phpFilesUnder($providersBaseDir, $basePath) as $file) {
             $panelProviderClass = $this->panelProviderClassName($file);
 
             if ($panelProviderClass !== null) {
-                $foundPanelProviders[] = $panelProviderClass;
+                $panelProviders[] = ['path' => $file, 'class' => $panelProviderClass];
             }
         }
 
-        if ($foundPanelProviders === []) {
-            return false;
-        }
-
-        return PackageDetector::isServiceProviderRegistered($foundPanelProviders, $basePath);
+        return $panelProviders;
     }
 
     /**

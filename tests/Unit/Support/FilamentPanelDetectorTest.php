@@ -2350,6 +2350,128 @@ class {$className} extends PanelProvider
 PHP;
     }
 
+    public function test_panel_providers_is_empty_without_a_providers_directory(): void
+    {
+        $detector = new FilamentPanelDetector(new AstParser());
+
+        $this->assertSame([], $detector->panelProviders($this->testDir));
+
+        mkdir($this->testDir.'/app/Providers', 0755, true);
+
+        $this->assertSame([], $detector->panelProviders($this->testDir));
+    }
+
+    /**
+     * make:filament-panel writes app/Providers/Filament/AdminPanelProvider.php; older providers
+     * sit in app/Providers and an application may group them deeper. Each is listed with its
+     * path and the class it declares, registered or not, and nothing else under app/Providers.
+     */
+    public function test_panel_providers_lists_every_provider_at_any_depth_by_path(): void
+    {
+        $this->createComposerLock(['filament/filament']);
+        $root = $this->writePanelProvider('', 'RootPanelProvider');
+        $nested = $this->writePanelProvider('Filament/Panels/Billing', 'BillingPanelProvider');
+        $admin = $this->writePanelProvider('Filament', 'AdminPanelProvider');
+        file_put_contents($this->testDir.'/app/Providers/AppServiceProvider.php', self::NOT_A_PANEL_PROVIDER);
+        $this->registerProviderInBootstrap('App\\Providers\\AppServiceProvider');
+
+        $this->assertSame([
+            ['path' => $admin, 'class' => 'App\\Providers\\Filament\\AdminPanelProvider'],
+            ['path' => $nested, 'class' => 'App\\Providers\\Filament\\Panels\\Billing\\BillingPanelProvider'],
+            ['path' => $root, 'class' => 'App\\Providers\\RootPanelProvider'],
+        ], (new FilamentPanelDetector(new AstParser()))->panelProviders($this->testDir));
+    }
+
+    /**
+     * The list answers a question about files, so a provider left behind after Filament was
+     * removed is still listed; isConfigured() is the one that asks about the install.
+     */
+    public function test_panel_providers_lists_a_provider_without_filament_installed(): void
+    {
+        $this->createComposerLock(['laravel/framework']);
+        $admin = $this->writePanelProvider('Filament', 'AdminPanelProvider');
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $detector = new FilamentPanelDetector(new AstParser());
+
+        $this->assertSame(
+            [['path' => $admin, 'class' => 'App\\Providers\\Filament\\AdminPanelProvider']],
+            $detector->panelProviders($this->testDir)
+        );
+        $this->assertFalse($detector->isConfigured($this->testDir));
+    }
+
+    public function test_panel_providers_lists_a_provider_that_does_not_parse_and_records_the_recovery(): void
+    {
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+        $providerFile = $filamentDir.'/AdminPanelProvider.php';
+        file_put_contents($providerFile, "<?php\n\nnamespace App\\Providers\\Filament;\n\nuse Filament\\PanelProvider;\n\nclass AdminPanelProvider extends PanelProvider\n{\n    public function panel(\n}\n");
+
+        $parser = new AstParser();
+
+        $this->assertSame(
+            [['path' => $providerFile, 'class' => 'App\\Providers\\Filament\\AdminPanelProvider']],
+            (new FilamentPanelDetector($parser))->panelProviders($this->testDir)
+        );
+        $this->assertTrue($parser->hasFailure($providerFile));
+        $this->assertSame([$providerFile], $parser->recoveries());
+    }
+
+    /**
+     * isConfigured() is the list plus the install and registration checks: the same provider
+     * listed both times, configured only once it is registered.
+     */
+    public function test_is_configured_is_the_listed_providers_installed_and_registered(): void
+    {
+        $this->createComposerLock(['filament/filament']);
+        $admin = $this->writePanelProvider('Filament', 'AdminPanelProvider');
+        $this->registerProviderInBootstrap('App\\Providers\\AppServiceProvider');
+
+        $detector = new FilamentPanelDetector(new AstParser());
+        $listed = [['path' => $admin, 'class' => 'App\\Providers\\Filament\\AdminPanelProvider']];
+
+        $this->assertSame($listed, $detector->panelProviders($this->testDir));
+        $this->assertFalse($detector->isConfigured($this->testDir));
+
+        PackageDetector::clearCache();
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $this->assertSame($listed, $detector->panelProviders($this->testDir));
+        $this->assertTrue($detector->isConfigured($this->testDir));
+    }
+
+    /**
+     * The list is asked as quietly as the verdict (#124): a base outside open_basedir, or an
+     * app/Providers linked out of it, lists nothing rather than warning out to a host handler
+     * that throws, and the same application inside lists its provider.
+     */
+    public function test_panel_providers_lists_nothing_outside_open_basedir(): void
+    {
+        $root = $this->makeOpenBasedirFixture(self::configuredApplication('out/') + self::configuredApplication('in/control/'));
+
+        try {
+            mkdir($root.'/in/linked/app', 0777, true);
+            $this->assertTrue(symlink($root.'/out/app/Providers', $root.'/in/linked/app/Providers'));
+
+            $cases = [];
+
+            foreach (['control' => '/in/control', 'linked' => '/in/linked', 'outside' => '/out'] as $label => $base) {
+                $cases[$label] = 'array_column((new \\'.FilamentPanelDetector::class.'(new \\'.AstParser::class.'()))->panelProviders('.var_export($root.$base, true).'), \'class\')';
+            }
+
+            foreach (['laravel', 'strict'] as $handler) {
+                $this->assertSame(
+                    ['control' => (string) json_encode(['App\\Providers\\Filament\\AdminPanelProvider']), 'linked' => '[]', 'outside' => '[]', '(printed)' => ''],
+                    $this->evaluateUnderOpenBasedir($cases, $handler, [$root.'/in']),
+                    $handler
+                );
+            }
+        } finally {
+            $this->removeOpenBasedirFixture($root);
+        }
+    }
+
     /**
      * A base path outside open_basedir, or an app/Providers that links out of it, reads as an
      * application with no panel provider (#124): false under a host handler that throws on
