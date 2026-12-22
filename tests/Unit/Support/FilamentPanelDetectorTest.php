@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ShieldCI\AnalyzersCore\Tests\Unit\Support;
 
+use PhpParser\Node\Name\FullyQualified;
+use PhpParser\Node\Stmt\Class_;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ShieldCI\AnalyzersCore\Enums\ParseFailureCause;
@@ -1226,7 +1228,79 @@ PHP);
             'Filament\Panel\PanelProvider written relative, as this always read it' => ['', 'Filament\Panel\PanelProvider', true],
             'Filament\PanelProvider written relative to the namespace' => ['', 'Filament\PanelProvider', false],
             'Filament\PanelProvider written relative through namespace\\' => ['', 'namespace\Filament\PanelProvider', false],
+            // A name written as Filament's always was counts only where nothing redirected it (#350)
+            'Filament\Panel\PanelProvider imported under its own name' => ['use Filament\Panel\PanelProvider;', 'PanelProvider', true],
+            'PanelProvider with no import, in another case' => ['', 'PANELPROVIDER', true],
+            'another class called PanelProvider, imported' => ['use Acme\PanelProvider;', 'PanelProvider', false],
+            'another class called PanelProvider, imported and written in another case' => ['use Acme\PanelProvider;', 'panelprovider', false],
+            'a global PanelProvider, fully qualified' => ['', '\PanelProvider', false],
+            'Filament\Panel\PanelProvider through an alias for another namespace' => ['use Acme as Filament;', 'Filament\Panel\PanelProvider', false],
+            'Filament\Panel\PanelProvider through an alias in another case' => ['use Acme as FILAMENT;', 'Filament\Panel\PanelProvider', false],
         ];
+    }
+
+    /**
+     * A file with no namespace resolves a name to itself, so a bare or fully qualified
+     * PanelProvider there is the name as written, never redirected -- parsed or recovered.
+     */
+    #[DataProvider('legacyBasesInTheGlobalNamespace')]
+    public function test_a_legacy_base_in_a_file_with_no_namespace_is_still_found(string $extends, bool $broken): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $providerFile = $filamentDir.'/AdminPanelProvider.php';
+        $body = $broken ? "{\n    public function panel(\n}\n" : "{\n}\n";
+        file_put_contents($providerFile, "<?php\n\nclass AdminPanelProvider extends {$extends}\n{$body}");
+
+        $this->registerProviderInBootstrap('AdminPanelProvider');
+
+        $parser = new AstParser();
+
+        $this->assertTrue((new FilamentPanelDetector($parser))->isConfigured($this->testDir));
+        $this->assertSame($broken, $parser->hasFailure($providerFile));
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function legacyBasesInTheGlobalNamespace(): array
+    {
+        return [
+            'PanelProvider, parsed' => ['PanelProvider', false],
+            '\PanelProvider, parsed' => ['\PanelProvider', false],
+            'Filament\Panel\PanelProvider, parsed' => ['Filament\Panel\PanelProvider', false],
+            'PanelProvider, recovered' => ['PanelProvider', true],
+            '\PanelProvider, recovered' => ['\PanelProvider', true],
+            'Filament\Panel\PanelProvider, recovered' => ['Filament\Panel\PanelProvider', true],
+        ];
+    }
+
+    /**
+     * A parser that resolves the base but names no namespace for its class leaves no way to tell
+     * whether an import redirected a legacy spelling, so the name as written is judged as it
+     * always was -- the same as for a parser that resolves nothing.
+     */
+    public function test_a_legacy_base_whose_class_has_no_namespace_on_record_is_judged_as_written(): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        file_put_contents($filamentDir.'/AdminPanelProvider.php', "<?php\n\nnamespace App\\Providers\\Filament;\n\nclass AdminPanelProvider extends PanelProvider\n{\n}\n");
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        // Resolved, but never through a name resolver, so the class has no namespacedName
+        $ast = (new AstParser())->parseCode("<?php\nclass AdminPanelProvider extends PanelProvider {}\n");
+        $this->assertInstanceOf(Class_::class, $ast[0]);
+        $this->assertNotNull($ast[0]->extends);
+        $ast[0]->extends->setAttribute('resolvedName', new FullyQualified('Acme\\PanelProvider'));
+
+        $this->assertTrue((new FilamentPanelDetector(new FakeRecordingParser(null, $ast)))->isConfigured($this->testDir));
     }
 
     /**
@@ -1412,6 +1486,159 @@ PHP);
             'an alias imported between two classes' => ["class Helper extends Base {}\nuse Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}", true],
             "a trait's use in an earlier class" => ["class Helper { use Filament\Panel; }\nclass AdminPanelProvider extends Panel\PanelProvider{$broken}", false],
             "a closure's use before the import" => ["\$f = function () use (\$x) {};\nuse Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}", true],
+            // Which brace is stray is anyone's guess, so a use with an unmatched } after it in
+            // its namespace may sit inside a class, and is not read as an import (#351)
+            "a trait's use followed by a stray closing brace" => ["class H {\n public function a() { } }\n use Filament;\n}\nclass AdminPanelProvider extends Filament\PanelProvider{$broken}", false],
+            "a trait's use of a namespace followed by a stray closing brace" => ["class H {\n public function a() { } }\n use Filament\Panel;\n}\nclass AdminPanelProvider extends Panel\PanelProvider{$broken}", false],
+            "a trait's use left without its semicolon before a stray closing brace" => ["class H {\n public function a() { } }\n use Filament\n}\nclass AdminPanelProvider extends Filament\PanelProvider{$broken}", false],
+            "a trait's use before another left without its semicolon before a stray closing brace" => ["class H {\n public function a() { } }\n use Filament\Panel;\n use Foo\n}\nclass AdminPanelProvider extends Panel\PanelProvider{$broken}", false],
+            'an import with nothing stray after it' => ["use Filament\PanelProvider;\nclass AdminPanelProvider extends PanelProvider{$broken}", true],
+            'an import after a stray closing brace' => ["class H { function a() {} } }\nuse Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}", true],
+            'an import under its own name after a stray closing brace' => ["class H { function a() {} } }\nuse Filament\PanelProvider;\nclass AdminPanelProvider extends PanelProvider{$broken}", true],
+            'a group import' => ["use Filament\{PanelProvider as Base};\nclass AdminPanelProvider extends Base{$broken}", true],
+            'an import after a stray brace in an earlier namespace' => ["}\nnamespace App\Providers\Filament;\nuse Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}", true],
+            'an import before a stray brace in a later namespace' => ["use Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base{$broken}namespace Other;\n}\n", true],
+            // A spare } after a declaration leaves the imports above the declaration standing:
+            // a trait's use could not have sat there
+            'an alias import before a spare brace at the end of the file' => ["use Filament\PanelProvider as Base;\nclass AdminPanelProvider extends Base\n{\n    public function panel() { }\n}\n}\n", true],
+            'an import of another PanelProvider before a spare brace at the end of the file' => ["use Acme\PanelProvider;\nclass AdminPanelProvider extends PanelProvider\n{\n    public function panel() { }\n}\n}\n", false],
+            'an import of a namespace before a spare brace at the end of the file' => ["use Filament;\nclass AdminPanelProvider extends Filament\PanelProvider\n{\n    public function panel() { }\n}\n}\n", true],
+            'an import before an interface and a stray brace' => ["use Filament\PanelProvider as Base;\ninterface I {}\n}\nclass AdminPanelProvider extends Base{$broken}", true],
+            "a trait's use before an anonymous class, a ::class and a stray brace" => ["class H {\n public function a() { } }\n use Filament;\n \$x = new class {};\n \$y = Foo::class;\n}\nclass AdminPanelProvider extends Filament\PanelProvider{$broken}", false],
+        ];
+    }
+
+    /**
+     * A braced namespace's closing brace closes its own opening one, so it is no stray brace and
+     * the imports inside the namespace stand -- for a file that does not parse, and for one
+     * that does read by a parser that throws.
+     */
+    #[DataProvider('providersInBracedNamespaces')]
+    public function test_the_fallback_reads_the_imports_of_a_braced_namespace(string $source, string $registered, bool $isPanelProvider): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $providerFile = $filamentDir.'/AdminPanelProvider.php';
+        file_put_contents($providerFile, $source);
+
+        $this->registerProviderInBootstrap($registered);
+
+        $parser = new AstParser();
+
+        $this->assertSame($isPanelProvider, (new FilamentPanelDetector($parser))->isConfigured($this->testDir));
+        $this->assertTrue($parser->hasFailure($providerFile));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function providersInBracedNamespaces(): array
+    {
+        $registered = 'App\Providers\Filament\AdminPanelProvider';
+
+        return [
+            'an alias import' => ['<?php namespace App\Providers\Filament { use Filament\PanelProvider as Base; class AdminPanelProvider extends Base { public function panel( } }', $registered, true],
+            'an import of another PanelProvider' => ['<?php namespace App\Providers\Filament { use Acme\PanelProvider; class AdminPanelProvider extends PanelProvider { public function panel( } }', $registered, false],
+            'an alias for another namespace' => ['<?php namespace App\Providers\Filament { use Acme as Filament; class AdminPanelProvider extends Filament\Panel\PanelProvider { public function panel( } }', $registered, false],
+            'an import of a namespace' => ['<?php namespace App\Providers\Filament { use Filament; class AdminPanelProvider extends Filament\PanelProvider { public function panel( } }', $registered, true],
+            'two braced namespaces' => ['<?php namespace Legacy { class Dummy {} } namespace App\Providers\Filament { use Filament\PanelProvider as Base; class AdminPanelProvider extends Base { public function panel( } }', $registered, true],
+            'two braced namespaces apart across a close tag' => ["<?php namespace Legacy { class Dummy {} } ?>\n<?php namespace App\\Providers\\Filament { use Filament\\PanelProvider as Base; class AdminPanelProvider extends Base { public function panel( } } ?>\n", $registered, true],
+            'the global namespace' => ['<?php namespace { use Filament\PanelProvider as Base; class AdminPanelProvider extends Base { public function panel( } }', 'AdminPanelProvider', true],
+            "a trait's use after the namespace's brace" => ["<?php namespace App\\Providers\\Filament { class H { function a() { } } } use Filament;\n}\nclass AdminPanelProvider extends Filament\\PanelProvider { public function panel( }", $registered, false],
+        ];
+    }
+
+    public function test_a_throwing_parser_still_reads_the_imports_of_a_braced_namespace(): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        file_put_contents($filamentDir.'/AdminPanelProvider.php', '<?php namespace App\Providers\Filament { use Filament\PanelProvider as Base; class AdminPanelProvider extends Base { public function panel() {} } }');
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $this->assertTrue((new FilamentPanelDetector(new FakeRecordingParser(new \RuntimeException('x'))))->isConfigured($this->testDir));
+    }
+
+    /**
+     * A trait's use followed by a stray `}` is no import however the code between them reads:
+     * a member named after a class-like keyword declares nothing, and a `}` with code after it
+     * did not close a braced namespace, since PHP allows nothing after that but another one.
+     * Read by the recovery after a parse that fails and after a parser that throws.
+     */
+    #[DataProvider('traitUsesBeforeAStrayBrace')]
+    public function test_the_fallback_reads_no_import_out_of_a_traits_use_before_a_stray_brace(string $source): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        $providerFile = $filamentDir.'/AdminPanelProvider.php';
+        file_put_contents($providerFile, $source);
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $parser = new AstParser();
+
+        $this->assertFalse((new FilamentPanelDetector($parser))->isConfigured($this->testDir));
+        $this->assertTrue($parser->hasFailure($providerFile));
+        $this->assertFalse((new FilamentPanelDetector(new FakeRecordingParser(new \RuntimeException('x'))))->isConfigured($this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function traitUsesBeforeAStrayBrace(): array
+    {
+        $trait = static fn (string $between): string => "<?php\nnamespace App\\Providers\\Filament;\nclass H { public function a() { } } use Filament; {$between} } class AdminPanelProvider extends Filament\\PanelProvider { public function panel( }";
+
+        return [
+            'a method named interface' => [$trait('public function interface() {}')],
+            'a method named class' => [$trait('public function class() {}')],
+            'a constant named trait' => [$trait('const TRAIT = 1;')],
+            'an attribute argument named class' => [$trait('#[A(class: 1)] public function b() {}')],
+            'a braced namespace' => ["<?php namespace App\\Providers\\Filament { class H { public function a() { } } use Filament; } class AdminPanelProvider extends Filament\\PanelProvider { public function panel( } }"],
+            'a braced namespace, then a declare' => ["<?php namespace App\\Providers\\Filament { class H { public function a() { } } use Filament; } declare(ticks=1);\nclass AdminPanelProvider extends Filament\\PanelProvider { public function panel( }"],
+            'a braced namespace, then a close and an open tag' => ["<?php namespace App\\Providers\\Filament { class H { public function a() { } } use Filament; } ?>\n<?php class AdminPanelProvider extends Filament\\PanelProvider { public function panel( }"],
+            'a braced namespace, then HTML' => ["<?php namespace App\\Providers\\Filament { class H { public function a() { } } use Filament; } ?>\n<p>x</p>\n<?php class AdminPanelProvider extends Filament\\PanelProvider { public function panel( }"],
+        ];
+    }
+
+    /**
+     * A declaration still counts behind a modifier or an attribute, so the import above it
+     * stands despite a spare brace after it.
+     */
+    #[DataProvider('declarationsBeforeASpareBrace')]
+    public function test_the_fallback_keeps_an_import_above_a_modified_declaration(string $declaration): void
+    {
+        $this->createComposerLock(['filamentphp/filament']);
+
+        $filamentDir = $this->testDir.'/app/Providers/Filament';
+        mkdir($filamentDir, 0755, true);
+
+        file_put_contents($filamentDir.'/AdminPanelProvider.php', "<?php\nnamespace App\\Providers\\Filament;\nuse Filament\\PanelProvider as Base;\n{$declaration} AdminPanelProvider extends Base { public function panel() { } } }\n");
+
+        $this->registerProviderInBootstrap('App\\Providers\\Filament\\AdminPanelProvider');
+
+        $this->assertTrue((new FilamentPanelDetector(new AstParser()))->isConfigured($this->testDir));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function declarationsBeforeASpareBrace(): array
+    {
+        return [
+            'final' => ['final class'],
+            'abstract' => ['abstract class'],
+            'readonly' => ['readonly class'],
+            'an attribute' => ['#[Panel] class'],
         ];
     }
 
