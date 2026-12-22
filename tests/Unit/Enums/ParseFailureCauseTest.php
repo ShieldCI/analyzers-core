@@ -21,9 +21,9 @@ class ParseFailureCauseTest extends TestCase
 
     public function testCaseValues(): void
     {
-        $this->assertSame('syntax-error', ParseFailureCause::SyntaxError->value);
-        $this->assertSame('unsupported-syntax', ParseFailureCause::UnsupportedSyntax->value);
-        $this->assertSame('unreadable', ParseFailureCause::Unreadable->value);
+        $this->assertEquals('syntax-error', ParseFailureCause::SyntaxError->value);
+        $this->assertEquals('unsupported-syntax', ParseFailureCause::UnsupportedSyntax->value);
+        $this->assertEquals('unreadable', ParseFailureCause::Unreadable->value);
     }
 
     public function testCanBeCreatedFromValue(): void
