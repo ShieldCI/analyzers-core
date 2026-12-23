@@ -5770,7 +5770,7 @@ class MessageHelperTest extends TestCase
             '#368 regex with an unknown flag' => ["'password' => 'regex:/[a-z]/q'", "'password' => '***'"],
             '#368 regex with mismatched delimiters' => ["'password' => 'regex:/[a-z]#'", "'password' => '***'"],
             '#368 regex with text after its closing delimiter' => ["'password' => 'regex:/[a-z]/hunter2xyz'", "'password' => '***'"],
-            '#368 regex in a pipe run' => ["'password' => 'required|regex:/[a-z]/'", "'password' => '***'"],
+            '#368 regex in a pipe run beside a secret' => ["'password' => 'required|regex:/[a-z]/|hunter2xyz'", "'password' => '***'"],
             '#368 regex beside a secret, redacted whole' => ["'password' => ['x', 'regex:/[a-z]/']", "'password' => ['***', '***']"],
             '#368 bracket in a secret, redacted whole' => ["'password' => ['x', 'hunter[2]xyz']", "'password' => ['***', '***']"],
             '#367 new password before a secret' => ["'password' => ['required', new Password, 'hunter2xyz']", "'password' => ['***', new Password, '***']"],
@@ -5920,6 +5920,414 @@ class MessageHelperTest extends TestCase
     public function testKeepsThePreviousReadingOfAStringGluedToAQuotedBracket(): void
     {
         $this->assertSame("token: ['***'hunter2xyz']", MessageHelper::sanitizeErrorMessage("token: ['a]'hunter2xyz']", 1000));
+    }
+
+    // ---------------------------------------------------------------------
+    // #374, #375, #381: an outcome word before a closing console tag, a kept
+    // message under a coloured key, and a regex rule in a pipe-joined run
+    // ---------------------------------------------------------------------
+
+    /**
+     * An outcome word before a whole closing console tag, the bare "</>" and Symfony's
+     * style tags included.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function outcomeWordBeforeACloserRows(): array
+    {
+        $kept = [
+            '#374 bare closing tag' => '<info>token: expired</>',
+            '#374 bare closing tag under an api key' => '<info>api_key: refreshed</>',
+            '#374 bare closing tag before words' => '<info>token: expired</> retry',
+            '#374 bare closing tag after a full stop' => '<info>token: expired.</>',
+            '#374 bare closing tag after a style tag' => '<fg=red>token: expired</>',
+            '#374 style closing tag' => '<fg=red;options=bold>token: expired</fg=red;options=bold>',
+            '#374 two closing tags' => '<info><b>password: changed</b></>',
+        ];
+
+        return array_map(static fn (string $message): array => [$message, $message], $kept);
+    }
+
+    #[DataProvider('outcomeWordBeforeACloserRows')]
+    public function testKeepsAnOutcomeWordBeforeAClosingTag(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Values near those, which stay as they were: a secret before the same closers, text
+     * glued to a closing tag, and the shapes left out of #374 (a brace, a quote and colon,
+     * and a JSON escape of a line break or tab after the word, redacted as on master).
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function outcomeWordBeforeACloserControls(): array
+    {
+        $bs = chr(92);
+        $q = $bs.'"';
+
+        return [
+            'secret before a bare closing tag' => ['<info>token: hunter2xyz</>', '<info>token: ***'],
+            'secret before a style closing tag' => ['<fg=red>token: hunter2xyz</fg=red>', '<fg=red>token: ***'],
+            'secret before an escaped line break' => ['{"message":"token: hunter2xyz'.$bs.'nretry"}', '{"message":"token: ***"}'],
+            'text glued to a closing tag' => ['token: expired</a>hunter2xyz', 'token: ***'],
+            'text glued to a bare closing tag' => ['token: expired</>hunter2xyz', 'token: ***'],
+            'text glued to a style closing tag' => ['token: expired</fg=red>hunter2xyz', 'token: ***'],
+            'quote glued to a bare closing tag' => ['token: expired</>"hunter2xyz', 'token: ***'],
+            'unclosed tag' => ['token: expired</fg=red hunter2xyz', 'token: *** hunter2xyz'],
+            'escaped line break outside a string' => ['token: expired'.$bs.'nretry', 'token: ***'],
+            'escaped line break in a single-quoted string' => ["'token: expired".$bs."nretry'", "'token: ***'"],
+            'escaped line break in an escaped JSON string' => ['{'.$q.'message'.$q.':'.$q.'token: expired'.$bs.'nretry'.$q.'}', '{'.$q.'message'.$q.':'.$q.'token: ***'.$q.'}'],
+            'other escape' => ['{"message":"token: expired'.$bs.'xhunter"}', '{"message":"token: ***"}'],
+            'escaped quote and text (shown on master)' => ['{"message":"token: expired'.$bs.'"hunter2xyz"}', '{"message":"token: ***"hunter2xyz"}'],
+            'brace (dropped from #374)' => ['{token: expired}', '{token: ***}'],
+            'quote and colon (dropped from #374)' => ['"token: expired": retry', '"token: ***": retry'],
+            'coloured, before a bare closing tag' => ["<info>token: \e[31mexpired\e[0m</>", '<info>token: ***'],
+            // Left out of #374: a word before a JSON escape is redacted with what follows it.
+            'escaped line break' => ['{"message":"token: refreshed'.$bs.'nretry"}', '{"message":"token: ***"}'],
+            'escaped carriage return and line break' => ['{"message":"token: expired'.$bs.'r'.$bs.'nretry"}', '{"message":"token: ***"}'],
+            'escaped tab' => ['{"message":"token: expired'.$bs.'tretry"}', '{"message":"token: ***"}'],
+            'escaped line break after a full stop' => ['{"message":"token: expired.'.$bs.'nretry"}', '{"message":"token: ***"}'],
+            'escaped line break after a pair' => ['{"message":"user=bob password: changed'.$bs.'nretry"}', '{"message":"user=bob password: ***"}'],
+            'escaped line break before a word' => ['{"message":"token: expired'.$bs.'nhunter2xyz"}', '{"message":"token: ***"}'],
+            'HTTP client exception body' => [
+                "HTTP request returned status code 401:\n".'{"message":"token: expired'.$bs.'nplease re-authenticate"}',
+                'HTTP request returned status code 401: {"message":"token: *** re-authenticate"}',
+            ],
+            // A key right after the escape is not read: its value shows, on master too.
+            'key after an escaped line break (shown on master)' => ['{"message":"token: expired'.$bs.'npassword: hunter2xyz"}', '{"message":"token: *** hunter2xyz"}'],
+        ];
+    }
+
+    #[DataProvider('outcomeWordBeforeACloserControls')]
+    public function testStillRedactsNearAnOutcomeWordBeforeACloser(string $input, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        if (! str_contains($expected, 'hunter2xyz')) {
+            $this->assertStringNotContainsString('hunter2xyz', $output);
+        }
+
+        $this->assertSame($expected, $output);
+    }
+
+    /**
+     * A kept message after a key or a key=value pair that a colour code starts reads as it
+     * does without the code: passed over whole, so its last word and closing quote are not
+     * a key, and what follows is judged as in the uncoloured message.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function keptMessageUnderAColourCodeRows(): array
+    {
+        return [
+            '#375 colour code glued to the key' => ["\e[31mpassword: \"Wrong password\": login failed\e[0m", 'password: "Wrong password": login failed'],
+            '#375 colour code before a pair' => ["\e[31muser=bob password: \"Wrong password\": login failed\e[0m", 'user=bob password: "Wrong password": login failed'],
+            'single-quoted message under a coloured key' => ["\e[31mtoken: 'Invalid token': retry\e[0m", "token: 'Invalid token': retry"],
+            'stock message under a coloured key' => ["\e[1mpassword: \"These credentials do not match our records.\": bob\e[22m", 'password: "These credentials do not match our records.": bob'],
+            'colour code glued to a pair key after a word' => ["Login \e[33muser=bob password: \"Wrong password\": login failed", 'Login user=bob password: "Wrong password": login failed'],
+            'colour code before two pairs' => ["\e[31mlevel=error user=bob password: \"Wrong password\": login failed\e[0m", 'level=error user=bob password: "Wrong password": login failed'],
+            // By decision (#373), the text after a kept message is shown, as without the code.
+            'colour code glued to the key, before a value' => ["\e[31mpassword: \"Wrong password\": hunter2xyz\e[0m", 'password: "Wrong password": hunter2xyz'],
+            'colour code before a pair, before a value' => ["\e[31muser=bob password: \"Wrong password\": hunter2xyz\e[0m", 'user=bob password: "Wrong password": hunter2xyz'],
+        ];
+    }
+
+    #[DataProvider('keptMessageUnderAColourCodeRows')]
+    public function testKeepsAMessageUnderAColourCodeAsWithoutIt(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+        $this->assertSame(MessageHelper::sanitizeErrorMessage((string) preg_replace('/\x1B\[[\d;]*+m/', '', $input), 1000), $expected);
+    }
+
+    /**
+     * Secrets under a coloured key or pair that the kept-message rule must not pass over.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function keptMessageUnderAColourCodeControls(): array
+    {
+        return [
+            'secret under a coloured key' => ["\e[31mpassword: hunter2xyz\e[0m", 'password: ***'],
+            'secret after a coloured pair' => ["\e[31muser=bob password: hunter2xyz\e[0m", 'user=bob password: ***'],
+            'quoted secret under a coloured key' => ["\e[31mpassword: \"hunter2xyz\"\e[0m", 'password: "***"'],
+            'sentence under a coloured key' => ["\e[31mpassword: \"The password is hunter2xyz.\"\e[0m", 'password: "***"'],
+            'key after a kept message under a coloured key' => ["\e[31mpassword: \"Wrong password\" token: hunter2xyz", 'password: "Wrong password" token: ***'],
+            'colour code inside the message' => ["\e[31mpassword: \"Wrong \e[1mpassword\": hunter2xyz", 'password: "Wrong password": ***'],
+            'prose before a coloured key' => ["x \e[31mpassword: \"Wrong password\": hunter2xyz", 'x password: "Wrong password": ***'],
+            'coloured word that is no pair' => ["\e[31mbob password: \"Wrong password\": hunter2xyz", 'bob password: "Wrong password": ***'],
+            'coloured key parted from its separator (as master)' => ["\e[31mpassword\e[0m: \"Wrong password\": hunter2xyz", 'password: "Wrong password": ***'],
+            'compound key glued to a colour code' => ["\e[31mxpassword: \"Wrong password\": hunter2xyz", 'xpassword: "Wrong password": ***'],
+        ];
+    }
+
+    #[DataProvider('keptMessageUnderAColourCodeControls')]
+    public function testStillRedactsNearAMessageUnderAColourCode(string $input, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertStringNotContainsString('hunter2xyz', $output);
+        $this->assertSame($expected, $output);
+    }
+
+    /**
+     * A pipe-joined rule string under a secret key whose every segment is a kept rule, a
+     * regex: or not_regex: one among them as #368 keeps one alone.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function pipedRegexRuleRows(): array
+    {
+        $bs = chr(92);
+        $q = $bs.'"';
+
+        $kept = [
+            '#381 regex rule after a rule' => "'password' => 'required|regex:/[a-z]/'",
+            '#381 regex rule in a list entry' => "'password' => ['required|regex:/^[a-z]+$/']",
+            '#381 regex rule before a rule' => "'password' => 'regex:/[a-z]/|required'",
+            '#381 not_regex rule between rules' => "'password' => 'required|not_regex:/^[0-9]+$/|min:8'",
+            '#381 hash delimiter and flags' => "'password' => 'required|regex:#[A-Z]#iu'",
+            '#381 tilde delimiter and an escape' => "\"password\" => \"required|regex:~{$bs}d~\"",
+            '#381 two regex rules' => "'password' => 'required|regex:/[a-z]/|regex:/[0-9]/'",
+            '#381 under a quoted json key' => '{"password":"required|regex:/[a-z]/"}',
+            '#381 json list entry' => '{"password":["required","string|regex:/[0-9]/"]}',
+            '#381 escaped json value' => '{'.$q.'password'.$q.':'.$q.'required|regex:/[a-z]/'.$q.'}',
+            '#381 second list entry' => "'password' => ['required', 'string|regex:/[0-9]/']",
+            // A pipe inside a pattern is fine where the rule is the whole string (#368).
+            'regex rule alone with an alternation' => "'password' => 'regex:/a|b/'",
+        ];
+
+        return array_map(static fn (string $message): array => [$message, $message], $kept);
+    }
+
+    #[DataProvider('pipedRegexRuleRows')]
+    public function testKeepsARegexRuleInAPipeJoinedRun(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Pipe-joined strings that hold a secret, or a regex: rule that a '|' in its pattern
+     * makes ambiguous to split: redacted as before.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function pipedRegexRuleControls(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'secret after a rule' => ["'password' => 'required|hunter2xyz'", "'password' => '***'"],
+            'plain regex pattern' => ["'password' => 'required|regex:hunter2xyz'", "'password' => '***'"],
+            'delimited plain word' => ["'password' => 'required|regex:/hunter2xyz/'", "'password' => '***'"],
+            'delimited plain word in a list entry' => ["'password' => ['required|regex:/hunter2xyz/']", "'password' => ['***']"],
+            'secret after a regex rule' => ["'password' => 'regex:/[a-z]/|hunter2xyz'", "'password' => '***'"],
+            'secret between rules' => ["'password' => 'required|hunter2xyz|regex:/[a-z]/'", "'password' => '***'"],
+            'alternation in a run' => ["'password' => 'required|regex:/a|hunter2xyz/'", "'password' => '***'"],
+            'escaped pipe in a run' => ["'password' => 'required|regex:/a{$bs}|hunter2xyz/'", "'password' => '***'"],
+            'alternation in a run, in a list entry' => ["'password' => ['required|regex:/(a|hunter2xyz)/']", "'password' => ['***']"],
+            'empty segment' => ["'password' => 'required||regex:/[a-z]/hunter2xyz'", "'password' => '***'"],
+            'text after the pattern' => ["'password' => 'required|regex:/[a-z]/hunter2xyz'", "'password' => '***'"],
+            'upper-case rule name' => ["'password' => 'required|REGEX:/[a-z]hunter2xyz/'", "'password' => '***'"],
+        ];
+    }
+
+    #[DataProvider('pipedRegexRuleControls')]
+    public function testStillRedactsAnUnkeptPipeJoinedRun(string $input, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertStringNotContainsString('hunter2xyz', $output);
+        $this->assertSame($expected, $output);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function closerColourAndPipedRuleRuns(): array
+    {
+        return [
+            'outcome words before bare closing tags' => ['', '<info>token: expired</> ', ''],
+            'outcome words before style closing tags' => ['', '<fg=red>token: expired</fg=red;options=bold> ', ''],
+            'outcome words before closing tags and text' => ['', 'token: expired</></>x ', ''],
+            'long run of closing tags after an outcome word' => ['token: expired', '</fg=red>', 'x'],
+            'kept messages after coloured pairs' => ['', "\e[31muser=bob password: \"Wrong password\": x\e[0m ", ''],
+            'colour codes glued to unkept keys' => ['', "\e[31mpassword: hunter2zz\e[0m ", ''],
+            'many piped regex rules' => ['', "'password' => 'required|regex:/^[a-z]+$/|min:8', ", ''],
+            'long piped run of regex rules' => ["'password' => '", 'regex:/[a-z]/|', "hunter2zz'"],
+            'long piped regex body' => ["'password' => 'required|regex:/[", 'a', "]/'"],
+            'long piped regex body with an alternation at the end' => ["'password' => 'required|regex:/[", 'a', "]|hunter2zz/'"],
+            // Review round 1 of #374, #375, #381
+            'long style closing tag' => ['token: expired</fg=red', ';options=bold', '>'],
+            'long style closing tag ending badly' => ['token: expired</fg=red', ';options=bold', ';x>'],
+            'many glued arrows before piped regex rules' => ['', "password=>'required|regex:/(x)/' ", ''],
+            // Review round 4
+            'many literals joined after piped regex rules' => ['', "'password' => 'required|regex:/[a-z]/' . 'x': ", ''],
+            'many piped regex rule lists before a comma' => ['', "'password' => ['required|regex:/[a-z]/'], ", ''],
+        ];
+    }
+
+    #[DataProvider('closerColourAndPipedRuleRuns')]
+    public function testCloserColourAndPipedRuleRunsScaleLinearly(string $before, string $unit, string $after): void
+    {
+        $build = static fn (int $bytes): string => $before.str_repeat($unit, intdiv($bytes, strlen($unit))).$after;
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertStringNotContainsString('hunter2zz', $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
+    /**
+     * A kept message under a colour code glued to its key is read as the uncoloured
+     * message is ("password: \"Wrong password\": x" repeated), whose run time with JIT
+     * jumps between 128 KB and 512 KB on master too and grows linearly after. So it is
+     * measured from 512 KB to 2 MB, where it stays linear with JIT on and off.
+     */
+    public function testKeptMessagesUnderColourCodesScaleLinearly(): void
+    {
+        $unit = "\e[31mpassword: \"Wrong password\": x\e[0m ";
+        $build = static fn (int $bytes): string => str_repeat($unit, intdiv($bytes, strlen($unit)));
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(524288));
+        [$large, $largeResult] = $this->fastestOfTwo($build(2097152));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('512 KB: %.3fs, 2 MB: %.3fs', $small, $large));
+    }
+
+    /**
+     * Review round 1 of #374, #375 and #381: a call after an outcome word and escaped
+     * blanks, a value inside a closing tag, and a rule string after a glued "=>". Each row:
+     * input, the secret that must stay hidden, and the exact output or null where only the
+     * secret is asserted.
+     *
+     * @return array<string, array{string, string, ?string}>
+     */
+    public static function closerColourAndPipedRuleReviewControls(): array
+    {
+        $b = chr(92);
+
+        return [
+            'H1 call after two escaped tabs' => ['{"message":"token: expired'.$b.'t'.$b."t('hunter2xyz')\"}", 'hunter2xyz', null],
+            'H1 call after an escaped tab and a blank' => ['"token: expired'.$b."t ('hunter2xyz')\"", 'hunter2xyz', null],
+            'H1 call after an escaped line break' => ['"token: expired'.$b."n('hunter2xyz')\"", 'hunter2xyz', null],
+            'H1 call after an escaped carriage return and line break' => ['"token: expired'.$b.'r'.$b."n('hunter2xyz')\"", 'hunter2xyz', null],
+            'H1 call after a capitalised word under an api key' => ['msg="api_key: Rejected'.$b.'t ("hunter2xyz")', 'hunter2xyz', null],
+            'H2 value as a tag attribute' => ['password: expired</a=hunter2xyz>', 'hunter2xyz', 'password: ***'],
+            'H2 value as a colour' => ['token: changed</fg=hunter2xyz;bg=x>', 'hunter2xyz', null],
+            'H2 value as an option' => ['token: changed</options=hunter2xyz>', 'hunter2xyz', null],
+            // The value stops at the ';' and the rest shows, on master too.
+            'H2 value after a style (as master)' => ['token: changed</fg=red;hunter2xyz>', '', 'token: ***;hunter2xyz>'],
+            'H2 link closing tag' => ['token: changed</href=hunter2xyz>', 'hunter2xyz', null],
+            'H2 style closing tag still accepted' => ['<fg=red;options=bold>token: expired</fg=red;options=bold>', '', '<fg=red;options=bold>token: expired</fg=red;options=bold>'],
+            'H2 bright colour and hex closing tags accepted' => ['<info>token: expired</fg=bright-cyan;bg=#ff0000;options=bold,underscore>', '', '<info>token: expired</fg=bright-cyan;bg=#ff0000;options=bold,underscore>'],
+            'M1 piped regex rule after a glued arrow' => ["password=>'required|regex:/(x)/'", '', "password=>'***'"],
+            'M1 piped hash regex rule after a glued arrow' => ["password=>'required|regex:#[a-z]#'", '', "password=>'***'"],
+            // The second string is shown on master too: after a glued "=>" only the first is the value.
+            'M1 piped regex rule and a string after a glued arrow (as master)' => ["password=>'regex:/(x)/|required', 'hunter2xyz'", '', "password=>'***', 'hunter2xyz'"],
+        ];
+    }
+
+    #[DataProvider('closerColourAndPipedRuleReviewControls')]
+    public function testHidesTheSecretAroundACloserColourOrPipedRule(string $input, string $secret, ?string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        if ($secret !== '') {
+            $this->assertStringNotContainsString($secret, $output);
+        }
+
+        if ($expected !== null) {
+            $this->assertSame($expected, $output);
+        }
+    }
+
+    /**
+     * Review round 2 of #374, #375 and #381: a key, or an Authorization scheme, after a JSON
+     * escape that follows an outcome word, which reads as on master (the word is not kept
+     * there), and a regex rule with a backslash after a glued "=>". Each row: input, the
+     * secret that must stay hidden ('' where master shows it too), and the exact output or
+     * null where only the secret is asserted.
+     *
+     * @return array<string, array{string, string, ?string}>
+     */
+    public static function closerColourAndPipedRuleSecondReviewControls(): array
+    {
+        $bs = chr(92);
+        $e = "\e";
+
+        return [
+            'H1 token pair after an escaped line break' => ['{"message":"token: expired'.$bs.'ntoken=hunter2xyz"}', 'hunter2xyz', '{"message":"token: ***"}'],
+            // Shown on master too: the scheme or key glued to the escape is not read.
+            'H1 Bearer token after an escaped line break (shown on master)' => ['{"message":"password: expired'.$bs.'nBearer hunter2xyz"}', '', '{"message":"password: *** hunter2xyz"}'],
+            'H1 password after an escaped line break (shown on master)' => ['{"message":"token: expired'.$bs.'npassword: hunter2xyz"}', '', '{"message":"token: *** hunter2xyz"}'],
+            'H1 token pair after an escaped tab' => ['{"message":"token: expired'.$bs.'ttoken=hunter2xyz"}', 'hunter2xyz', null],
+            'H1 token pair after an escaped carriage return and line break' => ['{"message":"secret: rotated'.$bs.'r'.$bs.'ntoken=hunter2xyz"}', 'hunter2xyz', null],
+            'H1 token pair after an escaped line break and tab' => ['{"message":"token: expired'.$bs.'n'.$bs.'ttoken=hunter2xyz"}', 'hunter2xyz', null],
+            'H1 Basic credentials after an escaped line break (shown on master)' => ['["password: changed'.$bs.'nAuthorization: Basic hunter2xyz"]', '', '["password: *** Basic hunter2xyz"]'],
+            'H1 spaced key after an escaped line break' => ['Error: "token: refreshed'.$bs.'n token = hunter2xyz"', 'hunter2xyz', null],
+            'H1 later key after prose after an escaped line break' => ['{"message":"token: expired'.$bs.'nretry with password=hunter2xyz"}', 'hunter2xyz', null],
+            'H1 URL credentials after an escaped line break' => ['{"message":"token: expired'.$bs.'nhttps://bob:hunter2xyz@h/"}', 'hunter2xyz', null],
+            'H1 coloured, token pair after an escaped line break' => ["{$e}[31m".'{"message":"token: expired'.$bs.'ntoken=hunter2xyz"}'."{$e}[0m", 'hunter2xyz', null],
+            'H2 api key pair after an escaped line break' => ['{"message":"api_key: expired'.$bs.'napi_key=hunter2xyz"}', 'hunter2xyz', '{"message":"api_key: ***"}'],
+            'H2 auth token pair after an escaped line break' => ['{"message":"auth_token: revoked'.$bs.'nauth_token=hunter2xyz"}', 'hunter2xyz', null],
+            'H2 camelCase api key after an escaped line break' => ['{"message":"api_key: expired'.$bs.'napiKey=hunter2xyz"}', 'hunter2xyz', null],
+            'H2 api key colon after an escaped line break' => ['{"message":"api_key: expired'.$bs.'napi_key:hunter2xyz"}', 'hunter2xyz', null],
+            'H2 api key pair after an escaped tab' => ['{"message":"api_key: expired'.$bs.'tapi_key=hunter2xyz"}', 'hunter2xyz', null],
+            'redacted before an escaped line break and prose' => ['{"message":"token: refreshed'.$bs.'nretry"}', '', '{"message":"token: ***"}'],
+            'redacted before an escaped line break, prose and another string' => ['{"message":"token: expired'.$bs.'nplease re-authenticate","code":401}', '', '{"message":"token: *** re-authenticate","code":401}'],
+            'H1 quoted value after an escaped line break' => ['["auth_token: failed!'.$bs.'n token:"hunter2xyz""]', 'hunter2xyz', '["auth_token: *** token:"***""]'],
+            'H1 two keys in a string a quote with text ends' => ['{"m":"token: expired'.$bs.'n x api_key: expired'.$bs.'n token=hunter2xyz "y z', 'hunter2xyz', '{"m":"token: *** x api_key: *** token=*** "y z'],
+            'M backslash regex rule after a glued arrow' => ["password=>'required|regex:/".$bs."d/'", '', "password=>'***'"],
+            'M backslash not_regex rule after a glued arrow' => ["password=>'required|not_regex:#".$bs."d#'", '', "password=>'***'"],
+            'M plain regex rule after a glued arrow' => ["password=>'required|regex:/x+/'", '', "password=>'***'"],
+        ];
+    }
+
+    #[DataProvider('closerColourAndPipedRuleSecondReviewControls')]
+    public function testHidesTheSecretAfterAnEscapeOrAGluedArrow(string $input, string $secret, ?string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        if ($secret !== '') {
+            $this->assertStringNotContainsString($secret, $output);
+        }
+
+        if ($expected !== null) {
+            $this->assertSame($expected, $output);
+        }
+    }
+
+    /**
+     * Review round 4 of #374, #375 and #381: a literal joined after a rule string that holds
+     * a piped regex rule, before a key separator, is redacted as the previous release did.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function joinedLiteralAfterPipedRegexRows(): array
+    {
+        $e = "\e";
+
+        return [
+            'before a colon' => ["'password' => 'required|regex:/[a-z]/' . 'hunter2xyz':", "'password' => '***' . '***':"],
+            'before an arrow' => ["password => 'required|regex:/[a-z]/' . 'hunter2xyz' => x", "password => '***' . '***' => x"],
+            'coloured, before a colon' => ["{$e}[33mpassword{$e}[0m => {$e}[32m'required|regex:/[a-z]/'{$e}[0m . {$e}[32m'hunter2xyz'{$e}[0m:", "password => '***' . '***':"],
+            'regex rule first, before a colon' => ["'password' => 'regex:/[a-z]/|required' . 'hunter2xyz':", "'password' => '***' . '***':"],
+            // After a list the joined literal shows on master too; the list is read as there.
+            'in a list, before a colon (as master)' => ["'password' => ['required|regex:/[a-z]/'] . 'hunter2xyz':", "'password' => ['***'] . 'hunter2xyz':"],
+            'plain rules, before a colon (as master)' => ["'password' => 'required|min:8' . 'x':", "'password' => 'required|min:8' . 'x':"],
+        ];
+    }
+
+    #[DataProvider('joinedLiteralAfterPipedRegexRows')]
+    public function testRedactsALiteralJoinedAfterAPipedRegexRule(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
     }
 
     private static function previousReleasePattern(int $index): string
