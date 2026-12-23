@@ -17,6 +17,15 @@ class MessageHelper
     private const REDACTION_FAILED = '[error message withheld: redaction failed]';
 
     /**
+     * Whether an outcome word may be kept before a JSON escape and prose (OUTCOME_JSON_TAIL);
+     * off for the run of sanitizeErrorMessage() that gives the message as before.
+     */
+    private static bool $keepJsonTails = true;
+
+    /** Whether a run kept an outcome word, or a floor value, before such an escape and prose. */
+    private static bool $keptJsonTail = false;
+
+    /**
      * The previous release's seven redaction patterns, each with the number of the
      * group that holds the text it replaced. The pattern text is the previous
      * release's VERBATIM, except that the value part of the four key patterns and of
@@ -1060,14 +1069,35 @@ class MessageHelper
      * token: please log in", BARE_COLON_PROSE), which stays prose. It must be the whole value, with any sentence punctuation after
      * it: before a blank, a character that ends a plain value, the end, a closing tag
      * (OUTCOME_CLOSING_TAG, "</>" included), or the quote or backtick that closes the string around the key (as
-     * ENCLOSING_END reads one, see endsWith()); not before blanks and '(', where the word
+     * ENCLOSING_END reads one, see endsWith()), also after a JSON escape and prose up to a double
+     * quote (OUTCOME_JSON_TAIL, captured as "tail"); not before blanks and '(', where the word
      * may name a call whose strings the keyed rule redacts ("token: expired ("x")"). The first letters are checked apart, so
      * EXPIRED is redacted, as a phrase in capitals is (PHRASE_WORDS).
      */
     private const OUTCOME_VALUE = '/\G(?=[A-Za-z][a-z]++(?![A-Za-z]))(?i:refreshed|changed|updated|rotated|expired|revoked|rejected|denied|failed'
         .'|regenerated|generated|created|deleted|removed|renewed|reset|sent|verified|validated|accepted'
         .'|unauthori[sz]ed|unauthenticated|forbidden|mismatch)(?:\.{1,3}+|[!?]{1,3}+|:|\xE2\x80\xA6)?+(?![ \t]*+\()'
-        .'(?=[\s&;,)\]]|\z|'.self::OUTCOME_CLOSING_TAG.'|(?<enclosing>\\\\?["\']|`)'.self::AFTER_CLOSING_QUOTE.')/A';
+        .'(?=[\s&;,)\]]|\z|'.self::OUTCOME_CLOSING_TAG.'|(?<tail>'.self::OUTCOME_JSON_TAIL.')?+(?<enclosing>\\\\?["\']|`)'.self::AFTER_CLOSING_QUOTE.')/A';
+
+    /**
+     * What may stand between an outcome word and the double quote that closes the JSON string
+     * around its key, as Laravel's HTTP client shows an API's body in its exception
+     * ({"message":"token: expired\nPlease log in again"}): a JSON escape of a line break,
+     * carriage return or tab right after the word, then only prose: words of letters,
+     * spaces, more of those escapes, and . , ! ? ' ; only where a space, an escape or the
+     * closing quote follows them ("again.", "Oops, retry!"), never between two letters, so
+     * not in a word ("Pa!ss?word", "we're") nor a dotted token ("eyJabc.eyJdef.sig").
+     * Nothing else: a secret glued after the escape
+     * ("expired\nsk-proj-...", "expired\nhttps:\/\/u:pw@h") holds a digit, '-', '_', '/', '@',
+     * '=', ':', '<', '(' or another escape, and the word is then redacted with it, as is one
+     * whose string never closes. A capitalised word after the escape ("\nPlease") starts the
+     * next line, not the value, so BARE_COLON_PROSE, which reads the word itself, is not asked
+     * about it. The caller takes the quote only as the one of the string around the key
+     * (endsWith()), never an escaped one (\"), which the tail cannot reach; and only in a
+     * message where nothing else is redacted (sanitizeErrorMessage()).
+     * Possessive and stopped by its first other byte, so it is read once per key.
+     */
+    private const OUTCOME_JSON_TAIL = '(?:\\\\[nrt])++(?:[A-Za-z ]++|[.,!?\';]++(?=[ "]|\\\\[nrt])|\\\\[nrt])*+(?=")';
 
     /**
      * The bytes at which the previous release's patterns stop a value ([^\s&;,)\]]+,
@@ -1255,8 +1285,23 @@ class MessageHelper
      */
     public static function sanitizeErrorMessage(string $error, int $maxLength = 200): string
     {
-        // First, redact sensitive information
-        $sanitized = self::redactSensitiveInfo($error) ?? self::REDACTION_FAILED;
+        // First, redact sensitive information. An outcome word kept before a JSON escape
+        // and prose ({"message":"token: expired\nPlease log in again"}) is kept only in a
+        // message where nothing else is redacted: the prose after the escape may hold a
+        // copy of a secret that a rule hid elsewhere, in whatever form that rule read it.
+        // Otherwise, and when the message already holds a marker, it is redacted again
+        // without that keep, as before; so at most twice, only when one was kept.
+        self::$keepJsonTails = true;
+        self::$keptJsonTail = false;
+        $sanitized = self::redactSensitiveInfo($error);
+
+        if (self::keptJsonTail() && ($sanitized === null || str_contains($sanitized, '***') || str_contains($error, '***'))) {
+            self::$keepJsonTails = false;
+            $sanitized = self::redactSensitiveInfo($error);
+            self::$keepJsonTails = true;
+        }
+
+        $sanitized ??= self::REDACTION_FAILED;
 
         // Then truncate if needed. A negative length would make substr() count from
         // the end and keep text instead of dropping it, so treat it as zero.
@@ -1895,7 +1940,9 @@ class MessageHelper
      *   rule keeps (api_key: "Invalid API key", isPhraseValue());
      * - in the colon form only, an outcome word ("api_key: expired", OUTCOME_VALUE), before
      *   any closing quote, as only the word and quotes are then shown; the keyed rule still
-     *   redacts one whose quote closes no string around the key. Not after a path
+     *   redacts one whose quote closes no string around the key. After a JSON escape and
+     *   prose (OUTCOME_JSON_TAIL) only where such a keep is allowed (keepsTail()); the
+     *   message then gets the keyed rule's "***", and so its redaction as before. Not after a path
      *   ("x/api_key: expired", PATH_KEY), whose key that rule does not read, nor in text that
      *   holds an ESC ($escaped), nor when it starts a sentence, as in keptOutcome().
      * $before is the matched text in front of the value: the key and its separator.
@@ -1923,7 +1970,7 @@ class MessageHelper
         $key = rtrim($before, " \t:");
 
         return self::isPhraseValue($message, $at, $key, '', true)
-            || (! $escaped && preg_match(self::OUTCOME_VALUE, $message, $unused, 0, $at) === 1
+            || (! $escaped && preg_match(self::OUTCOME_VALUE, $message, $outcome, 0, $at) === 1 && self::keepsTail($outcome)
                 && preg_match(self::BARE_COLON_PROSE, $message, $unused, 0, $at) === 0
                 && preg_match(self::PATH_KEY, substr($message, max(0, $at - self::QUOTE_BEFORE_REACH), min($at, self::QUOTE_BEFORE_REACH))) === 0)
             || (preg_match(self::FLOOR_CODE_VARIABLE, $message, $variable, 0, $at) === 1 && $variable[0] === $value
@@ -1934,7 +1981,10 @@ class MessageHelper
      * The compatibility floor, part 2: replace every captured value still present
      * with "***". Values made only of letters, digits and '_' are replaced as whole
      * words, so a value "pass" leaves "password" alone; any other value is replaced
-     * wherever it occurs. strtr() takes the longest match first, and runs before the
+     * wherever it occurs. A JSON escape of a line break, carriage return or tab right
+     * before a word also ends the word in front of it, so a copy glued after one
+     * ({"message":"Login failed\nhunter2xyz"}) is replaced and the escape kept
+     * (scrubbedWord()). strtr() takes the longest match first, and runs before the
      * word pass, so a longer value is never cut short by a shorter one inside it.
      *
      * A newer rule may have redacted only part of a value the previous release hid
@@ -2015,13 +2065,46 @@ class MessageHelper
         $message = $splitValues === [] ? $message : self::scrubSplitCopies($message, array_values(array_unique($splitValues)), false);
         $message = $message === null || $innerSplitValues === [] ? $message : self::scrubSplitCopies($message, array_values(array_unique($innerSplitValues)), true);
 
+        $text = $message;
         $message = $message === null || $words === [] ? $message : preg_replace_callback(
             '/[A-Za-z0-9_]++/',
-            static fn (array $match): string => isset($words[$match[0]]) ? '***' : $match[0],
-            $message
+            static fn (array $match): string => self::scrubbedWord($text ?? '', $match[0][0], $match[0][1], $words),
+            $message,
+            -1,
+            $count,
+            PREG_OFFSET_CAPTURE
         );
 
         return $message === null || $ordinary === [] ? $message : self::scrubAfterPreviousReleaseKeys($message, $ordinary);
+    }
+
+    /**
+     * A word of the message as the floor's word pass leaves it (scrubPreviousReleaseValues()):
+     * "***" when it is one of $words; the letter of a JSON escape and "***" when it starts
+     * with the n, r or t of a "\n", "\r" or "\t" in front of the rest, which is one of
+     * $words ("\nhunter2xyz" gives "\n***"); itself otherwise. The escape is one only after
+     * an odd run of backslashes: "\\nhunter2xyz" is a backslash, then the word nhunter2xyz.
+     * A backslash run stands before one word only, so counting it keeps the pass linear.
+     *
+     * @param array<string, true> $words
+     */
+    private static function scrubbedWord(string $text, string $word, int $at, array $words): string
+    {
+        if (isset($words[$word])) {
+            return '***';
+        }
+
+        if (strlen($word) < 2 || ! str_contains('nrt', $word[0]) || ! isset($words[substr($word, 1)])) {
+            return $word;
+        }
+
+        $backslashes = 0;
+
+        while ($at - $backslashes > 0 && $text[$at - $backslashes - 1] === '\\') {
+            $backslashes++;
+        }
+
+        return $backslashes % 2 === 1 ? $word[0].'***' : $word;
     }
 
     /**
@@ -2681,12 +2764,38 @@ class MessageHelper
      * ("Invalid \e]8;;\x07token: expired password\e[0m: x"). A second pass
      * whose input holds none may keep the word ("\e[33mapi_key\e[0m: refreshed ok").
      *
+     * A word before a JSON escape and prose only where keepsTail() allows it.
+     *
      * @return array{int, string, true}|null
      */
     private static function keptOutcome(string $message, int $offset, string $around): ?array
     {
         return preg_match(self::OUTCOME_VALUE, $message, $outcome, 0, $offset) === 1 && self::endsWith($outcome, $around)
-            && preg_match(self::BARE_COLON_PROSE, $message, $unused, 0, $offset) === 0 ? [strlen($outcome[0]), $outcome[0], true] : null;
+            && preg_match(self::BARE_COLON_PROSE, $message, $unused, 0, $offset) === 0 && self::keepsTail($outcome) ? [strlen($outcome[0]), $outcome[0], true] : null;
+    }
+
+    /** Whether the run just made kept an outcome word or a floor value before a JSON escape and prose (keepsTail()). */
+    private static function keptJsonTail(): bool
+    {
+        return self::$keptJsonTail;
+    }
+
+    /**
+     * Whether a match of OUTCOME_VALUE may be kept: always without a JSON escape and prose
+     * after the word (OUTCOME_JSON_TAIL), and with one only in the run of
+     * sanitizeErrorMessage() that allows it, which then learns that one was kept.
+     *
+     * @param array<array-key, string> $outcome
+     */
+    private static function keepsTail(array $outcome): bool
+    {
+        if (($outcome['tail'] ?? '') === '') {
+            return true;
+        }
+
+        self::$keptJsonTail = self::$keptJsonTail || self::$keepJsonTails;
+
+        return self::$keepJsonTails;
     }
 
     /**

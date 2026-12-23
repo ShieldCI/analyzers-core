@@ -5957,7 +5957,7 @@ class MessageHelperTest extends TestCase
     /**
      * Values near those, which stay as they were: a secret before the same closers, text
      * glued to a closing tag, and the shapes left out of #374 (a brace, a quote and colon,
-     * and a JSON escape of a line break or tab after the word, redacted as on master).
+     * and a JSON escape of a line break before anything but prose, redacted as on master).
      *
      * @return array<string, array{string, string}>
      */
@@ -5983,12 +5983,8 @@ class MessageHelperTest extends TestCase
             'brace (dropped from #374)' => ['{token: expired}', '{token: ***}'],
             'quote and colon (dropped from #374)' => ['"token: expired": retry', '"token: ***": retry'],
             'coloured, before a bare closing tag' => ["<info>token: \e[31mexpired\e[0m</>", '<info>token: ***'],
-            // Left out of #374: a word before a JSON escape is redacted with what follows it.
-            'escaped line break' => ['{"message":"token: refreshed'.$bs.'nretry"}', '{"message":"token: ***"}'],
-            'escaped carriage return and line break' => ['{"message":"token: expired'.$bs.'r'.$bs.'nretry"}', '{"message":"token: ***"}'],
-            'escaped tab' => ['{"message":"token: expired'.$bs.'tretry"}', '{"message":"token: ***"}'],
-            'escaped line break after a full stop' => ['{"message":"token: expired.'.$bs.'nretry"}', '{"message":"token: ***"}'],
-            'escaped line break after a pair' => ['{"message":"user=bob password: changed'.$bs.'nretry"}', '{"message":"user=bob password: ***"}'],
+            // A word before a JSON escape and anything but prose is redacted with what follows it
+            // (the prose after one is kept, see outcomeWordBeforeAJsonEscapeRows()).
             'escaped line break before a word' => ['{"message":"token: expired'.$bs.'nhunter2xyz"}', '{"message":"token: ***"}'],
             'HTTP client exception body' => [
                 "HTTP request returned status code 401:\n".'{"message":"token: expired'.$bs.'nplease re-authenticate"}',
@@ -6009,6 +6005,350 @@ class MessageHelperTest extends TestCase
         }
 
         $this->assertSame($expected, $output);
+    }
+
+    /**
+     * An outcome word in a double-quoted JSON string before a JSON escape of a line break,
+     * carriage return or tab, when only prose follows up to the string's closing quote
+     * (OUTCOME_JSON_TAIL): Laravel's HTTP client puts a JSON API body in its exception
+     * message ("HTTP request returned status code 401:\n{...}").
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function outcomeWordBeforeAJsonEscapeRows(): array
+    {
+        $bs = chr(92);
+        $kept = [
+            '#374 line break' => '{"message":"token: refreshed'.$bs.'nretry"}',
+            '#374 carriage return and line break' => '{"message":"token: expired'.$bs.'r'.$bs.'nretry"}',
+            '#374 tab' => '{"message":"token: expired'.$bs.'tretry"}',
+            '#374 after a full stop' => '{"message":"token: expired.'.$bs.'nretry"}',
+            '#374 after a question mark' => '{"message":"token: expired?'.$bs.'nretry"}',
+            '#374 after a pair' => '{"message":"user=bob password: changed'.$bs.'nretry"}',
+            '#374 capitalised sentence after it' => '{"message":"token: expired'.$bs.'nPlease log in again"}',
+            '#374 capitalised word' => '{"message":"token: Expired'.$bs.'nPlease log in again"}',
+            '#374 under an api key' => '{"message":"api_key: expired'.$bs.'nPlease rotate it."}',
+            '#374 trailing line break' => '{"message":"token: expired'.$bs.'n"}',
+            '#374 prose with punctuation over lines' => '{"message":"token: expired'.$bs.'n'.$bs.'nPlease log in again, or ask an admin; we are sorry!'.$bs.'n"}',
+            '#374 before another member' => '{"message":"token: expired'.$bs.'nretry","code":401}',
+            '#374 in a JSON array' => '["token: expired'.$bs.'nretry"]',
+            '#374 sentence with a full stop' => '{"message":"token: expired'.$bs.'nPlease log in again."}',
+            '#374 comma and exclamation mark' => '{"message":"token: expired'.$bs.'nOops, retry!"}',
+            '#374 ellipsis before a word' => '{"message":"token: expired'.$bs.'nretry... later"}',
+            '#374 exclamation mark before an escape' => '{"message":"token: expired'.$bs.'nretry!'.$bs.'nok"}',
+        ];
+
+        return array_map(static fn (string $message): array => [$message, $message], $kept) + [
+            '#374 HTTP client exception' => [
+                "HTTP request returned status code 401:\n".'{"message":"token: expired'.$bs.'nPlease log in again"}'."\n",
+                'HTTP request returned status code 401: {"message":"token: expired'.$bs.'nPlease log in again"} ',
+            ],
+        ];
+    }
+
+    #[DataProvider('outcomeWordBeforeAJsonEscapeRows')]
+    public function testKeepsAnOutcomeWordBeforeAJsonEscapeAndProse(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Values near those, which stay as on master byte for byte: a secret or anything but
+     * prose after the escape, any other escape, no closing quote, and a string that is not
+     * a double-quoted one (an escaped JSON string, a single-quoted one, bare text), or a
+     * message with an ESC in it.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function outcomeWordBeforeAJsonEscapeControls(): array
+    {
+        $bs = chr(92);
+        $q = $bs.'"';
+        $redacted = '{"message":"token: ***"}';
+
+        return [
+            'secret glued after the escape' => ['{"message":"token: expired'.$bs.'nsk-proj-abcdefghijklmnopqrstuvwx"}', $redacted],
+            'URL with a password after the escape' => ['{"message":"token: expired'.$bs.'nhttps:'.$bs.'/'.$bs.'/u:hunter2xyz@h"}', $redacted],
+            'secret before the escape' => ['{"message":"token: hunter2xyz'.$bs.'nretry"}', $redacted],
+            'digit in the tail' => ['{"message":"token: expired'.$bs.'nhunter2xyz"}', $redacted],
+            'pair in the tail' => ['{"message":"token: expired'.$bs.'npassword=hunter2xyz"}', $redacted],
+            'key in the tail (shown on master)' => ['{"message":"token: expired'.$bs.'npassword: hunter2xyz"}', '{"message":"token: *** hunter2xyz"}'],
+            'hyphen in the tail' => ['{"message":"token: expired'.$bs.'nplease re-authenticate"}', '{"message":"token: *** re-authenticate"}'],
+            'underscore in the tail' => ['{"message":"token: expired'.$bs.'nhunter_xyz"}', $redacted],
+            'slash in the tail' => ['{"message":"token: expired'.$bs.'nhunter/xyz"}', $redacted],
+            'at sign in the tail' => ['{"message":"token: expired'.$bs.'nhunter@xyz"}', $redacted],
+            'colon in the tail' => ['{"message":"token: expired'.$bs.'nhunter:xyz"}', $redacted],
+            'tag in the tail' => ['{"message":"token: expired'.$bs.'n<b>hunterxyz"}', $redacted],
+            'parenthesis in the tail' => ['{"message":"token: expired'.$bs.'n(hunterxyz)"}', '{"message":"token: ***)"}'],
+            'escaped slash in the tail' => ['{"message":"token: expired'.$bs.'nhunter'.$bs.'/xyz"}', $redacted],
+            'escaped quote in the tail (shown on master)' => ['{"message":"token: expired'.$bs.'nhunter'.$bs.'"xyz"}', '{"message":"token: ***"xyz"}'],
+            'escaped backslash in the tail' => ['{"message":"token: expired'.$bs.'nhunter'.$bs.$bs.'xyz"}', $redacted],
+            'unicode escape in the tail' => ['{"message":"token: expired'.$bs.'nhunter'.$bs.'u0041xyz"}', $redacted],
+            'other escape first' => ['{"message":"token: expired'.$bs.'bhunterxyz"}', $redacted],
+            'ESC in the tail' => ['{"message":"token: expired'.$bs."nhunter\e[31mxyz\"}", $redacted],
+            'ESC elsewhere in the message' => ["\e[31m".'{"message":"token: expired'.$bs.'nretry"}', $redacted],
+            'no closing quote' => ['{"message":"token: expired'.$bs.'nretry', '{"message":"token: ***'],
+            'quote and text after the tail' => ['{"message":"token: expired'.$bs.'nretry"hunterxyz"}', '{"message":"token: ***"hunterxyz"}'],
+            'escaped JSON string' => ['{'.$q.'message'.$q.':'.$q.'token: expired'.$bs.'nretry'.$q.'}', '{'.$q.'message'.$q.':'.$q.'token: ***'.$q.'}'],
+            'JSON string inside a JSON string' => ['{"message":"{'.$q.'m'.$q.':'.$q.'token: expired'.$bs.'nretry'.$q.'}"}', '{"message":"{'.$q.'m'.$q.':'.$q.'token: ***'.$q.'}"}'],
+            'single-quoted string' => ["'token: expired".$bs."nretry'", "'token: ***'"],
+            'bare' => ['token: expired'.$bs.'nretry', 'token: ***'],
+            'bare before a stray quote' => ['token: expired'.$bs.'nretry"', 'token: ***'],
+            'bare before a stray quote under an api key' => ['api_key: expired'.$bs.'nretry"', 'api_key: ***'],
+            'bare before a stray quote under an api key, with a copy' => ['api_key: expired'.$bs.'nretry" then expired'.$bs.'nretry again', 'api_key: *** then ***'.$bs.'*** again'],
+            'capitals' => ['{"message":"token: EXPIRED'.$bs.'nretry"}', $redacted],
+            'path key' => ['{"message":"x/api_key: expired'.$bs.'nretry"}', '{"message":"x/api_key: ***'],
+            'assignment' => ['{"message":"token=expired'.$bs.'nretry"}', '{"message":"token=***"}'],
+            'quoted key' => ['{"token":"expired'.$bs.'nretry"}', '{"token":"***"}'],
+            // Anything else redacted in the message: the whole message is redacted as on master.
+            'before a secret member' => ['{"message":"token: expired'.$bs.'n","password":"hunter2xyz"}', '{"message":"token: ***","password":"***"}'],
+            'before a key after the string' => ['{"m":"token: expired'.$bs.'nretry"} password: hunter2xyz', '{"m":"token: ***"} password: ***'],
+            'before a pair after the string, under an api key' => ['{"m":"api_key: expired'.$bs.'nretry"} api_key=hunter2xyz', '{"m":"api_key: ***"} api_key=***'],
+            'a marker in the message already' => ['password=*** {"message":"token: expired'.$bs.'nretry"}', 'password=*** {"message":"token: ***"}'],
+            'dotted token after the escape' => ['{"message":"token: expired'.$bs.'neyJabcdefghijkl.eyJabcdefgh.sigsigsig"}', $redacted],
+        ];
+    }
+
+    #[DataProvider('outcomeWordBeforeAJsonEscapeControls')]
+    public function testStillRedactsAnOutcomeWordBeforeAJsonEscapeAndNoProse(string $input, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        foreach (['hunter2xyz', 'hunterxyz', 'hunter_xyz', 'sk-proj'] as $secret) {
+            if (! str_contains($expected, $secret)) {
+                $this->assertStringNotContainsString($secret, $output);
+            }
+        }
+
+        $this->assertSame($expected, $output);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function outcomeWordBeforeAJsonEscapeRuns(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'outcome words and escapes in one string' => ['{"message":"', 'token: expired'.$bs.'n', '"}'],
+            'outcome words and escapes in one unclosed string' => ['{"message":"', 'token: expired'.$bs.'n', ''],
+            'a long prose tail' => ['{"message":"token: expired'.$bs.'n', 'please log in again'.$bs.'n', '"}'],
+            'a long prose tail with no closing quote' => ['{"message":"token: expired'.$bs.'n', 'please log in again'.$bs.'n', ''],
+            'a long prose tail under an api key' => ['{"message":"api_key: expired'.$bs.'n', 'please log in again ', '"}'],
+            'kept words in strings' => ['', '{"m":"token: expired'.$bs.'nretry now"} ', ''],
+        ];
+    }
+
+    #[DataProvider('outcomeWordBeforeAJsonEscapeRuns')]
+    public function testOutcomeWordBeforeAJsonEscapeScalesLinearly(string $before, string $unit, string $after): void
+    {
+        $build = static fn (int $bytes): string => $before.str_repeat($unit, intdiv($bytes, strlen($unit))).$after;
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
+    }
+
+    /**
+     * Review rounds 1 to 3 of #374: a copy of a value redacted elsewhere in the message,
+     * after a JSON escape and prose an outcome word would be kept before, stays hidden: a
+     * message where anything else is redacted, by any rule, in either pass, is redacted as
+     * on master, byte for byte. Each row: input, the secret, master's exact output.
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function copyAfterAKeptJsonEscapeRows(): array
+    {
+        $bs = chr(92);
+        $e = "\e";
+        $m = static fn (string $tail): string => '{"message":"token: expired'.$bs.'n'.$tail.'"}';
+
+        return [
+            'pair before' => ['password=sunshine {"message":"token: expired'.$bs.'nsunshine"}', 'sunshine', 'password=*** {"message":"token: ***"}'],
+            'colon pair before' => ['password: sunshine; {"message":"token: expired'.$bs.'nsunshine"}', 'sunshine', 'password: ***; {"message":"token: ***"}'],
+            'command-line flag before' => ['--password=sunshine {"message":"token: expired'.$bs.'nsunshine"}', 'sunshine', '--password=*** {"message":"token: ***"}'],
+            'api key before, carriage return' => ['api_key=sunshine {"message":"token: revoked'.$bs.'r'.$bs.'nsunshine"}', 'sunshine', 'api_key=*** {"message":"token: ***"}'],
+            'Bearer token before' => ['Authorization: Bearer abcdefghij {"message":"token: expired'.$bs.'nabcdefghij"}', 'abcdefghij', 'Authorization: Bearer *** {"message":"token: ***"}'],
+            'JSON member before' => ['{"password":"sunshine","message":"token: expired'.$bs.'nsunshine"}', 'sunshine', '{"password":"***","message":"token: ***"}'],
+            'JSON member after' => ['{"message":"token: expired'.$bs.'nsunshine","password":"sunshine"}', 'sunshine', '{"message":"token: ***","password":"***"}'],
+            'R3 colour code before the key' => ['password: hunterxyzq {"message":"'.$e.'[1mtoken: expired'.$bs.'nhunterxyzq"}', 'hunterxyzq', 'password: *** {"message":"token: ***"}'],
+            'R3 colour code after the key' => ['password: hunterxyzq {"message":"token'.$e.'[0m: expired'.$bs.'nhunterxyzq"}', 'hunterxyzq', 'password: *** {"message":"token: ***"}'],
+            'R3 coloured key after a JSON member' => ['{"password":"hunterxyzq"} {"message":"'.$e.'[31mtoken'.$e.'[0m: expired'.$bs.'nhunterxyzq"}', 'hunterxyzq', '{"password":"***"} {"message":"token: ***"}'],
+            'R3 hyperlink around the key' => ['password: hunterxyzq {"message":"'.$e.']8;;https://x'.$e.$bs.'token'.$e.']8;;'.$e.$bs.': expired'.$bs.'nhunterxyzq"}', 'hunterxyzq', 'password: *** {"message":"token: ***"}'],
+            'R3 mysql password flag' => ['mysql -u root -phunterxyzq '.$m('hunterxyzq'), 'hunterxyzq', 'mysql -u root -p*** {"message":"token: ***"}'],
+            'R3 password flag and a space' => ['--password hunterxyzq '.$m('hunterxyzq'), 'hunterxyzq', '--password *** {"message":"token: ***"}'],
+            'R3 Authorization Token' => ['Authorization: Token hunterxyzq '.$m('hunterxyzq'), 'hunterxyzq', 'Authorization: Token *** {"message":"token: ***"}'],
+            'R3 Authorization Basic, decoded password' => ['Authorization: Basic dXNlcjpodW50ZXJ4eXpx '.$m('hunterxyzq'), 'hunterxyzq', 'Authorization: Basic *** {"message":"token: ***"}'],
+            'R3 cookie after' => [$m('hunterxyzq').' Cookie: laravel_session=hunterxyzq', 'hunterxyzq', '{"message":"token: ***"} Cookie: laravel_session=***'],
+            'R3 Digest response after' => [$m('hunterxyzq').' Authorization: Digest username="u", response="hunterxyzq"', 'hunterxyzq', '{"message":"token: ***"} Authorization: Digest ***'],
+            'R3 PEM body' => ["-----BEGIN PRIVATE KEY-----\nhunterxyzq\n-----END PRIVATE KEY----- ".$m('hunterxyzq'), 'hunterxyzq', '-----BEGIN PRIVATE KEY----- *** -----END PRIVATE KEY----- {"message":"token: ***"}'],
+            'R3 copy in other case' => ['password: HUNTERXYZQ '.$m('hunterxyzq'), 'hunterxyzq', 'password: *** {"message":"token: ***"}'],
+            'R3 copy inside a longer word' => ['password: hunterxyzq {"message":"token: expired'.$bs.'thunterxyzqs"}', 'hunterxyzq', 'password: *** {"message":"token: ***"}'],
+            'R3 dotted token after the escape, with a copy' => ['jwt eyJabcdefghijkl.eyJabcdefgh.sigsigsig '.$m('eyJabcdefghijkl.eyJabcdefgh.sigsigsig'), 'abcdefghijkl', 'jwt eyJ*** {"message":"token: ***"}'],
+            'two kept words, one with a copy' => ['{"a":"token: expired'.$bs.'nretry","password":"sunshine","b":"token: expired'.$bs.'nsunshine"}', 'sunshine', '{"a":"token: ***","password":"***","b":"token: ***"}'],
+        ];
+    }
+
+    /**
+     * Review round 4 of #374: punctuation between two letters after the escape
+     * ("Pa!ss?word", "we're", "ab.cd") makes it no prose (OUTCOME_JSON_TAIL), so the word
+     * is redacted with what follows it, as on master. Each row: input, the secret, master's
+     * exact output.
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function punctuationInsideAWordAfterAJsonEscapeRows(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'exclamation and question marks' => ['{"message":"token: expired'.$bs.'nPa!ss?word"}', 'ss?word', '{"message":"token: ***"}'],
+            'every mark under an api key' => ['{"message":"api_key: expired'.$bs.'nab!cd?ef\'gh;ij"}', 'ef\'gh', '{"message":"api_key: ***;ij"}'],
+            'apostrophe and full stop in a string' => ['"token: expired'.$bs.'nPa\'ss."', 'Pa\'ss', '"token: ***"'],
+            'contraction' => ['{"message":"token: expired'.$bs.'nwe\'re sorry"}', 'we\'re', '{"message":"token: *** sorry"}'],
+            'full stop between letters' => ['{"message":"token: expired'.$bs.'nab.cd"}', 'ab.cd', '{"message":"token: ***"}'],
+        ];
+    }
+
+    #[DataProvider('punctuationInsideAWordAfterAJsonEscapeRows')]
+    public function testRedactsAnOutcomeWordBeforePunctuationInsideAWord(string $input, string $secret, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertStringNotContainsString($secret, $output);
+        $this->assertSame($expected, $output);
+    }
+
+    #[DataProvider('copyAfterAKeptJsonEscapeRows')]
+    public function testHidesACopyAfterAKeptJsonEscape(string $input, string $secret, string $expected): void
+    {
+        $output = MessageHelper::sanitizeErrorMessage($input, 1000);
+
+        $this->assertStringNotContainsString($secret, $output);
+        $this->assertSame($expected, $output);
+    }
+
+    /**
+     * Review round 1 of #374: the floor scrubs a copy of a value it knows glued after a
+     * JSON escape of a line break, carriage return or tab ("\nhunter2xyz"), and keeps the
+     * escape.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function floorCopyAfterAJsonEscapeRows(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'line break' => ['password=hunter2xyz {"message":"hello'.$bs.'nhunter2xyz"}', 'password=*** {"message":"hello'.$bs.'n***"}'],
+            'tab' => ['password=hunter2xyz {"message":"Login failed'.$bs.'thunter2xyz'.$bs.'n"}', 'password=*** {"message":"Login failed'.$bs.'t***'.$bs.'n"}'],
+            'carriage return and line break' => ['password=hunter2xyz {"message":"Login failed'.$bs.'r'.$bs.'nhunter2xyz"}', 'password=*** {"message":"Login failed'.$bs.'r'.$bs.'n***"}'],
+            'after an escaped backslash' => ['password=hunter2xyz {"message":"Login failed'.$bs.$bs.$bs.'nhunter2xyz"}', 'password=*** {"message":"Login failed'.$bs.$bs.$bs.'n***"}'],
+            'Bearer token' => ['Authorization: Bearer abcdefghij x'.$bs.'nabcdefghij', 'Authorization: Bearer *** x'.$bs.'n***'],
+            'value of word pieces' => ['password=hunter2xyz/abcdefgh {"message":"x'.$bs.'nabcdefgh"}', 'password=*** {"message":"x'.$bs.'n***"}'],
+        ];
+    }
+
+    #[DataProvider('floorCopyAfterAJsonEscapeRows')]
+    public function testScrubsAFloorCopyAfterAJsonEscape(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * Values near those, which stay as on master: a backslash and then n (an even run of
+     * backslashes), another escape, a longer word, a value that starts with the escape's
+     * letter, a value no floor pattern takes, and prose with no copy.
+     *
+     * @return array<string, array{string, string}>
+     */
+    public static function floorCopyAfterAJsonEscapeControls(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'escaped backslash, then n' => ['password=hunter2xyz {"message":"Login failed'.$bs.$bs.'nhunter2xyz"}', 'password=*** {"message":"Login failed'.$bs.$bs.'nhunter2xyz"}'],
+            'other escape' => ['password=hunter2xyz {"message":"hello'.$bs.'bhunter2xyz"}', 'password=*** {"message":"hello'.$bs.'bhunter2xyz"}'],
+            'longer word' => ['password=sunshine {"message":"hello'.$bs.'nsunshiney"}', 'password=*** {"message":"hello'.$bs.'nsunshiney"}'],
+            'value with the escape letter' => ['password=nsunshine {"message":"hello'.$bs.'nsunshine"}', 'password=*** {"message":"hello'.$bs.'***"}'],
+            'value with the escape letter, bare copy' => ['password=sunshine {"message":"hello nsunshine"}', 'password=*** {"message":"hello nsunshine"}'],
+            'no floor pattern (shown on master, also after a space)' => ['{"password":"hunter2xyz","message":"Login failed'.$bs.'nhunter2xyz"}', '{"password":"***","message":"Login failed'.$bs.'nhunter2xyz"}'],
+            'copy after a space' => ['password=sunshine {"message":"token: expired sunshine"}', 'password=*** {"message":"token: expired ***"}'],
+            // The word takes its redaction as on master, which shows a copy after a space.
+            'copy in later prose (shown on master)' => ['{"password":"sunshine","message":"token: expired'.$bs.'nPlease use sunshine"}', '{"password":"***","message":"token: *** use sunshine"}'],
+            'prose with no copy, a secret elsewhere (as master)' => ['{"password":"sunshine","message":"token: expired'.$bs.'nPlease log in again"}', '{"password":"***","message":"token: *** log in again"}'],
+        ];
+    }
+
+    #[DataProvider('floorCopyAfterAJsonEscapeControls')]
+    public function testFloorCopyAfterAJsonEscapeControls(string $input, string $expected): void
+    {
+        $this->assertSame($expected, MessageHelper::sanitizeErrorMessage($input, 1000));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function copyAfterAKeptJsonEscapeRuns(): array
+    {
+        $bs = chr(92);
+
+        return [
+            'kept words with copies' => ['{"password":"sunshine","m":"token: expired'.$bs.'nsunshine"} '],
+            'floor copies after escapes' => ['password=hunter2xyz x'.$bs.'nhunter2xyz '],
+            'escapes after backslash runs' => [str_repeat($bs, 7).'nhunter2xyz password=hunter2xyz '],
+        ];
+    }
+
+    /**
+     * Review round 2 of #374: many kept outcome words before JSON escapes, alone or with a
+     * secret that makes the message take its redaction as before, cost linear time: at most
+     * two runs (sanitizeErrorMessage()). 128 KB against 2 MB, so a cost that grows with the
+     * square of the kept words (2 MB in 22 s against 1.3 s) cannot pass under the floor.
+     *
+     * @return array<string, array{string, string, string}>
+     */
+    public static function manyKeptJsonTailRuns(): array
+    {
+        $bs = chr(92);
+        $unit = '"token: expired'.$bs.'nretry",';
+
+        return [
+            'kept words' => ['[', $unit, '""]'],
+            'kept words and a secret before them' => ['password=hunter2xyz [', $unit, '""]'],
+            'kept words and a secret after them' => ['[', $unit, '""] password=hunter2xyz'],
+        ];
+    }
+
+    #[DataProvider('manyKeptJsonTailRuns')]
+    public function testManyKeptJsonTailsScaleLinearly(string $before, string $unit, string $after): void
+    {
+        $build = static fn (int $bytes): string => $before.str_repeat($unit, intdiv($bytes, strlen($unit))).$after;
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(2097152));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertStringNotContainsString('hunter2xyz', $largeResult);
+        $this->assertSame($before === '[' && $after === '""]', str_contains($largeResult, 'expired'));
+        $this->assertLessThan(max(40 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 2 MB: %.3fs', $small, $large));
+    }
+
+    #[DataProvider('copyAfterAKeptJsonEscapeRuns')]
+    public function testCopyAfterAJsonEscapeScalesLinearly(string $unit): void
+    {
+        $build = static fn (int $bytes): string => str_repeat($unit, intdiv($bytes, strlen($unit)));
+
+        [$small, $smallResult] = $this->fastestOfTwo($build(131072));
+        [$large, $largeResult] = $this->fastestOfTwo($build(524288));
+
+        $this->assertNotSame(self::REDACTION_FAILED, $smallResult);
+        $this->assertNotSame(self::REDACTION_FAILED, $largeResult);
+        $this->assertLessThan(max(10 * $small, 1.0), $large, sprintf('128 KB: %.3fs, 512 KB: %.3fs', $small, $large));
     }
 
     /**
@@ -6279,7 +6619,8 @@ class MessageHelperTest extends TestCase
             'H2 camelCase api key after an escaped line break' => ['{"message":"api_key: expired'.$bs.'napiKey=hunter2xyz"}', 'hunter2xyz', null],
             'H2 api key colon after an escaped line break' => ['{"message":"api_key: expired'.$bs.'napi_key:hunter2xyz"}', 'hunter2xyz', null],
             'H2 api key pair after an escaped tab' => ['{"message":"api_key: expired'.$bs.'tapi_key=hunter2xyz"}', 'hunter2xyz', null],
-            'redacted before an escaped line break and prose' => ['{"message":"token: refreshed'.$bs.'nretry"}', '', '{"message":"token: ***"}'],
+            // Kept by the #374 decision: only prose follows the escape (OUTCOME_JSON_TAIL).
+            'kept before an escaped line break and prose' => ['{"message":"token: refreshed'.$bs.'nretry"}', '', '{"message":"token: refreshed'.$bs.'nretry"}'],
             'redacted before an escaped line break, prose and another string' => ['{"message":"token: expired'.$bs.'nplease re-authenticate","code":401}', '', '{"message":"token: *** re-authenticate","code":401}'],
             'H1 quoted value after an escaped line break' => ['["auth_token: failed!'.$bs.'n token:"hunter2xyz""]', 'hunter2xyz', '["auth_token: *** token:"***""]'],
             'H1 two keys in a string a quote with text ends' => ['{"m":"token: expired'.$bs.'n x api_key: expired'.$bs.'n token=hunter2xyz "y z', 'hunter2xyz', '{"m":"token: *** x api_key: *** token=*** "y z'],
