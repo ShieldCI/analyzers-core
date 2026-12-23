@@ -164,6 +164,30 @@ class MessageHelper
 
     private const CLOSING_TAG_TEXT = '<\/[A-Za-z][\w-]*+>(?:<\/[A-Za-z]?[\w-]*+>|\x1B\[[\x30-\x3F]*+[\x20-\x2F]*+[\x40-\x7E])*+(?=\s|\z)';
 
+    /**
+     * A closing tag after an outcome word (OUTCOME_VALUE), as Symfony's console writes one: a
+     * named tag, the bare "</>" or a style tag ("</fg=red;options=bold>", CONSOLE_CLOSER), then
+     * any further closing tags and colour codes, then whitespace or the end, as CLOSING_TAG
+     * reads one. Only there: a secret may end in "</>" ("hunter2xyz</>"), so a value is
+     * not cut at one. A tag with anything else after it ("expired</>x") is not one.
+     */
+    private const OUTCOME_CLOSING_TAG = self::CONSOLE_CLOSER.'(?:'.self::CONSOLE_CLOSER.'|\x1B\[[\x30-\x3F]*+[\x20-\x2F]*+[\x40-\x7E])*+(?=\s|\z)';
+
+    /**
+     * One closing console tag: "</>", a named one ("</info>"), or a style one in Symfony's own
+     * grammar ("</fg=red;options=bold>", CONSOLE_STYLE). Nothing else may stand after the
+     * '/': a value may ("</a=hunter2xyz>", "</fg=hunter2xyz>").
+     */
+    private const CONSOLE_CLOSER = '<\/(?:'.self::CONSOLE_STYLE.'(?:;'.self::CONSOLE_STYLE.')*+|[A-Za-z][\w-]*+)?+>';
+
+    /**
+     * One part of a Symfony console style tag: fg= or bg= with a colour Symfony names
+     * (bright- variants included) or a #hex colour, or options= with its options, ','-separated.
+     * Not href=, whose link may hold anything.
+     */
+    private const CONSOLE_STYLE = '(?:[fb]g=(?:(?:bright-)?+(?:black|red|green|yellow|blue|magenta|cyan|white|gray|default)|\#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3}))'
+        .'|options=(?:bold|underscore|blink|reverse|conceal)(?:,(?:bold|underscore|blink|reverse|conceal))*+)';
+
     /** A run of escape sequences that holds a string sequence (OSC, DCS, SOS, PM, APC), whose text a guard must still see. */
     private const STRING_SEQUENCE = '/\x1B[\]PX^_]/';
 
@@ -606,8 +630,8 @@ class MessageHelper
 
     /**
      * A quoted value that is exactly a rule or cast, or a pipe-joined list of them
-     * ('hashed', 'required|string|min:8'), or a regex rule alone (REGEX_RULE,
-     * 'regex:/[a-z]/'), with no literal joined to it (NO_JOINED_LITERAL). The string is
+     * ('hashed', 'required|string|min:8', 'required|regex:/[a-z]/', RULE_RUN), or a regex
+     * rule alone (REGEX_RULE, 'regex:/a|b/'), with no literal joined to it (NO_JOINED_LITERAL). The string is
      * plain or JSON-escaped ({\"password\":\"required\"}), closed by its own opening
      * quote. A JSON-escaped one is kept only before what may follow a value in JSON (',',
      * '}', ']', or the end, after blanks), so nothing is joined, glued or compared to it
@@ -618,9 +642,8 @@ class MessageHelper
         .'|\\\\"(?:'.self::REGEX_RULE.'|'.self::RULE_RUN.')\\\\"(?=[ \t]*+(?:[,}\]]|\z)))/Ai';
 
     /**
-     * Laravel's regex or not_regex rule, kept only as a whole string, never in a
-     * pipe-joined run, where a '|' in its pattern would be read as the end of the rule:
-     * a pattern delimited by '/', '#' or '~', the same character opening and closing it,
+     * Laravel's regex or not_regex rule as a whole string, where a '|' in its pattern is
+     * part of it (in a pipe-joined run only without one, PIPED_REGEX_RULE): a pattern delimited by '/', '#' or '~', the same character opening and closing it,
      * with optional modifiers after it, whose body holds at least one regex
      * metacharacter or a backslash (REGEX_BODY_SLASH and the others). A plain word as the
      * pattern ('regex:/hunter2xyz/', 'regex:hunter2xyz') is not a rule: a secret may
@@ -645,6 +668,27 @@ class MessageHelper
 
     /** A regex metacharacter, or a backslash and the character it escapes (not a quote, a line break or an ESC). */
     private const REGEX_META = '(?:[\[\]^$*+?{}()|]|\\\\[^"\'\r\n\x1B])';
+
+    /**
+     * A regex or not_regex rule as one segment of a pipe-joined run (RULE_RUN,
+     * 'required|regex:/[a-z]/'), as REGEX_RULE reads one alone, except that its pattern
+     * holds no '|', also not an escaped one: Laravel splits such a run at every '|', so
+     * a pattern with one would be split too, and where the rule ends is not known
+     * ('required|regex:/a|hunter2xyz/' is redacted, as before).
+     */
+    private const PIPED_REGEX_RULE = '(?-i:(?:not_)?+regex:(?:\\/'.self::PIPED_REGEX_BODY_SLASH.'\\/|\#'.self::PIPED_REGEX_BODY_HASH.'\#|~'.self::PIPED_REGEX_BODY_TILDE.'~)[imsxuADUJn]*+)';
+
+    /** A piped regex rule's body between '/' delimiters: REGEX_BODY_SLASH without a '|'. */
+    private const PIPED_REGEX_BODY_SLASH = '[^\\/"\'\\\\\r\n\x1B\[\]^$*+?{}()|]*+'.self::PIPED_REGEX_META.'(?:[^\\/"\'\\\\\r\n\x1B|]++|\\\\[^"\'\r\n\x1B|])*+';
+
+    /** A piped regex rule's body between '#' delimiters: REGEX_BODY_HASH without a '|'. */
+    private const PIPED_REGEX_BODY_HASH = '[^\#"\'\\\\\r\n\x1B\[\]^$*+?{}()|]*+'.self::PIPED_REGEX_META.'(?:[^\#"\'\\\\\r\n\x1B|]++|\\\\[^"\'\r\n\x1B|])*+';
+
+    /** A piped regex rule's body between '~' delimiters: REGEX_BODY_TILDE without a '|'. */
+    private const PIPED_REGEX_BODY_TILDE = '[^~"\'\\\\\r\n\x1B\[\]^$*+?{}()|]*+'.self::PIPED_REGEX_META.'(?:[^~"\'\\\\\r\n\x1B|]++|\\\\[^"\'\r\n\x1B|])*+';
+
+    /** REGEX_META without '|', also an escaped one. */
+    private const PIPED_REGEX_META = '(?:[\[\]^$*+?{}()]|\\\\[^"\'\r\n\x1B|])';
 
     /**
      * A list of nothing but quoted strings with no backslash, ESC or line break in them,
@@ -697,6 +741,20 @@ class MessageHelper
      */
     private const COMPARISON_AFTER = '/\G(?:[ \t]++|\x1B(?:\[[\d;]*+[A-Za-z])?+)*+[=!]==?+/';
 
+    /**
+     * A regex or not_regex rule in a pipe-joined run (PIPED_REGEX_RULE), after or before a
+     * '|' ('required|regex:/[a-z]/', 'regex:/[a-z]/|required'), as kept since #381; not one
+     * alone ('regex:/a|b/'), which the previous release kept too.
+     */
+    private const PIPED_REGEX_SEGMENT = '/\|(?:not_)?+regex:|'.self::PIPED_REGEX_RULE.'\|/';
+
+    /**
+     * A '.' right after a rule or rule list, also after blanks and escape sequences, as
+     * COMPARISON_AFTER reads them. (*NO_START_OPT) changes no match; see CLOSING_TAG: without
+     * it JIT scans to the end of the message for the '.' from each rule it is tried after.
+     */
+    private const JOINED_AFTER = '/(*NO_START_OPT)\G(?:[ \t]++|\x1B(?:\[[\d;]*+[A-Za-z])?+)*+\./';
+
     /** A rule list's brackets or array( ... ) around its entries (RULE_LIST). */
     private const RULE_LIST_SHAPE = '(?:\[(?&ruleGap)(?&ruleEntries)(?&ruleGap)\]|array[ \t]*+\((?&ruleGap)(?&ruleEntries)(?&ruleGap)\))';
 
@@ -713,8 +771,14 @@ class MessageHelper
     /** The text of a rule string in a kept rule list: a regex rule alone (REGEX_RULE), or a RULE_RUN. */
     private const RULE_STRING = '(?:'.self::REGEX_RULE.'|'.self::RULE_RUN.')';
 
-    /** One or more LARAVEL_RULE joined by '|'. */
-    private const RULE_RUN = self::LARAVEL_RULE.'(?:\|'.self::LARAVEL_RULE.')*+';
+    /**
+     * One or more rules joined by '|', each a LARAVEL_RULE or a regex rule whose pattern
+     * holds no '|' (PIPED_REGEX_RULE).
+     */
+    private const RULE_RUN = self::RULE_SEGMENT.'(?:\|'.self::RULE_SEGMENT.')*+';
+
+    /** One rule of a RULE_RUN. */
+    private const RULE_SEGMENT = '(?:'.self::LARAVEL_RULE.'|'.self::PIPED_REGEX_RULE.')';
 
     /**
      * Laravel's Password rule object in a rule list: Password::name(...) or
@@ -995,7 +1059,7 @@ class MessageHelper
      * (valid, ok, changeme), and not a capitalised one that starts a sentence ("token: Expired
      * token: please log in", BARE_COLON_PROSE), which stays prose. It must be the whole value, with any sentence punctuation after
      * it: before a blank, a character that ends a plain value, the end, a closing tag
-     * (CLOSING_TAG), or the quote or backtick that closes the string around the key (as
+     * (OUTCOME_CLOSING_TAG, "</>" included), or the quote or backtick that closes the string around the key (as
      * ENCLOSING_END reads one, see endsWith()); not before blanks and '(', where the word
      * may name a call whose strings the keyed rule redacts ("token: expired ("x")"). The first letters are checked apart, so
      * EXPIRED is redacted, as a phrase in capitals is (PHRASE_WORDS).
@@ -1003,7 +1067,13 @@ class MessageHelper
     private const OUTCOME_VALUE = '/\G(?=[A-Za-z][a-z]++(?![A-Za-z]))(?i:refreshed|changed|updated|rotated|expired|revoked|rejected|denied|failed'
         .'|regenerated|generated|created|deleted|removed|renewed|reset|sent|verified|validated|accepted'
         .'|unauthori[sz]ed|unauthenticated|forbidden|mismatch)(?:\.{1,3}+|[!?]{1,3}+|:|\xE2\x80\xA6)?+(?![ \t]*+\()'
-        .'(?=[\s&;,)\]]|\z|'.self::CLOSING_TAG_TEXT.'|(?<enclosing>\\\\?["\']|`)'.self::AFTER_CLOSING_QUOTE.')/A';
+        .'(?=[\s&;,)\]]|\z|'.self::OUTCOME_CLOSING_TAG.'|(?<enclosing>\\\\?["\']|`)'.self::AFTER_CLOSING_QUOTE.')/A';
+
+    /**
+     * The bytes at which the previous release's patterns stop a value ([^\s&;,)\]]+,
+     * PREVIOUS_RELEASE_PATTERNS), so the floor takes no more of a value than up to one.
+     */
+    private const FLOOR_VALUE_STOPS = " \t\n\r\v\f&;,)]";
 
     /** A key and ':' before a value, right after a '/' or '\' ("x/api_key: "), as in a file path. */
     private const PATH_KEY = '/[\/\\\\][\w.-]++[ \t]*+:[ \t]*+\z/';
@@ -2165,6 +2235,8 @@ class MessageHelper
             $outcome = $names === true && ! $escaped && $close === '' && ! str_contains($sep, '=')
                 ? self::keptOutcome($message, $valueStart, $open === '' ? $enclosing : ltrim($open, '[')) : null;
             $redaction = $names === true ? $outcome ?? self::redactKeyedValue($message, $valueStart, $open, $key, $close, $sep, $start, $view, $viewStart, $runs, $sequences, $enclosing) : null;
+            $redaction = $names === false && $runs !== [] && $open === '' && $close === ''
+                ? self::keptMessageInView($message, $start, $key, $sep, $valueStart, $view, $viewStart, $runs, $run, $sequences) : $redaction;
             // A key read as one only after a keyed value (user=bob password: x) was prose
             // before, so its value is taken only when it hides something and, unless it is
             // bounded (isBoundedValue()), holds no other key, which then stays that key's to
@@ -2534,6 +2606,19 @@ class MessageHelper
     }
 
     /**
+     * Whether a rule string or list ($rules, read in $text up to $end) that holds a piped
+     * regex rule (PIPED_REGEX_SEGMENT) has a '.' after it (JOINED_AFTER): a literal may be
+     * joined there, which NO_JOINED_LITERAL lets through before a key separator
+     * ('required|regex:/[a-z]/' . 'x':), so the rule is not kept and the value is read as
+     * the previous release read it. Rules without one keep their reading. A pattern that
+     * fails to run reads as joined (fails closed).
+     */
+    private static function isJoinedPipedRegex(string $rules, string $text, int $end): bool
+    {
+        return preg_match(self::JOINED_AFTER, $text, $unused, 0, $end) !== 0 && preg_match(self::PIPED_REGEX_SEGMENT, $rules) !== 0;
+    }
+
+    /**
      * The result of redactKeyedValue() for a kept message at $offset: a complete quoted
      * string (KEPT_STRING) is consumed unchanged, so its last word and closing quote are not
      * read as a key (password: "Wrong password": login failed), also where the key is one only
@@ -2547,6 +2632,42 @@ class MessageHelper
     private static function keptMessage(string $message, int $offset): ?array
     {
         return preg_match(self::KEPT_STRING, $message, $string, 0, $offset) === 1 ? [strlen($string[0]), $string[0], true] : null;
+    }
+
+    /**
+     * The result of redactKeyedSecrets() for an unquoted key that names no secret as read
+     * in the message, only because of an escape run: one that the key starts in
+     * ("\e[31mpassword: x", where the key read is "31mpassword"), or one in the word before
+     * it, which makes a key=value pair read as prose ("\e[31muser=bob password: x"). Read in
+     * the guard view, without the run ($view, from $runs, $run the last run before
+     * $valueStart), the key is judged as namesSecret() judges any. Only a kept message
+     * (keptMessage(), password: "Wrong password": x) is then taken, passed over whole as
+     * without the run, so its last word and closing quote are not read as a key; the second
+     * pass, over the text without escapes, judges the rest as it would there. Null for any
+     * other value, which is left as it was, or false when a pattern failed.
+     *
+     * @param list<array{int, int, int, int}> $runs
+     * @param array{int, int, int, int}|null $run
+     * @param array{list<int>, list<int>} $sequences
+     *
+     * @return array{0: int, 1: string, 2?: true}|false|null
+     */
+    private static function keptMessageInView(string $message, int $start, string $key, string $sep, int $valueStart, string $view, int $viewStart, array $runs, ?array $run, array $sequences): array|false|null
+    {
+        // The key and separator hold no ESC past the run the key starts in, if any, so the
+        // key's start in the view lies as far before the value's as in the message.
+        // Only a complete quoted string is ever kept here (keptMessage()), so the key is not
+        // judged again before any other value: most keys a colour code starts hold one.
+        if (preg_match(self::KEPT_STRING, $message, $unused, 0, $valueStart) !== 1) {
+            return null;
+        }
+
+        $keyStart = $run !== null && $run[0] < $start && $run[1] > $start ? $run[1] : $start;
+        $afterValue = false;
+        $names = self::namesSecret($view, $viewStart - ($valueStart - $keyStart), '', substr($key, $keyStart - $start), '', $sep, [], -1, $afterValue);
+        $redaction = $names === true ? self::redactKeyedValue($message, $valueStart, '', substr($key, $keyStart - $start), '', $sep, $keyStart, $view, $viewStart, $runs, $sequences, self::quoteBefore($message, $keyStart)) : null;
+
+        return $names === null || $redaction === false ? false : (is_array($redaction) && isset($redaction[2]) ? $redaction : null);
     }
 
     /**
@@ -2622,16 +2743,24 @@ class MessageHelper
         // between two parts of the list, the view is the message itself, and the ESC is
         // dropped from the kept list, which it would otherwise split with a space.
         if (str_contains($sep, '=>') || ($close !== '' && str_contains($sep, ':'))) {
+            // There the floor also takes a rule string only up to a byte that stops its value
+            // ("password=>'required|regex:/(x)/'" up to the ')'), so one holding such a byte is
+            // redacted as before, not left as the floor's residue (FLOOR_VALUE_STOPS); and so is
+            // a regex rule, which the previous release never kept there either, so its
+            // quotes stay as they were ("password=>'***'").
             $floorTakesList = $close === '' && str_ends_with($sep, '=>');
 
-            if ((preg_match(self::RULE_VALUE, $message, $rules, 0, $offset) === 1
+            if (((preg_match(self::RULE_VALUE, $message, $rules, 0, $offset) === 1
+                    && (! $floorTakesList || (strcspn($rules[0], self::FLOOR_VALUE_STOPS) === strlen($rules[0]) && ! str_contains($rules[0], 'regex:'))))
                 || (! $floorTakesList && preg_match(self::RULE_LIST, $message, $rules, 0, $offset) === 1))
-                && ($close !== '' || preg_match(self::COMPARISON_AFTER, $message, $unused, 0, $offset + strlen($rules[0])) !== 1)) {
+                && ($close !== '' || preg_match(self::COMPARISON_AFTER, $message, $unused, 0, $offset + strlen($rules[0])) !== 1)
+                && ! self::isJoinedPipedRegex($rules[0], $message, $offset + strlen($rules[0]))) {
                 return [strlen($rules[0]), $rules[0]];
             }
 
             if (! $floorTakesList && preg_match(self::VIEW_RULE_LIST, $view, $rules, 0, $viewOffset) === 1
-                && preg_match(self::COMPARISON_AFTER, $view, $unused, 0, $viewOffset + strlen($rules[0])) !== 1) {
+                && preg_match(self::COMPARISON_AFTER, $view, $unused, 0, $viewOffset + strlen($rules[0])) !== 1
+                && ! self::isJoinedPipedRegex($rules[0], $view, $viewOffset + strlen($rules[0]))) {
                 $length = self::textOffset($runs, $viewOffset + strlen($rules[0])) - $offset;
                 $list = substr($message, $offset, $length);
 
